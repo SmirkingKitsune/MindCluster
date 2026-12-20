@@ -1,0 +1,72 @@
+.intelligence-page :is(h2, h3, p) {
+  margin: 0;
+}
+.intelligence-tabs {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: var(--space-2);
+}
+.intelligence-tabs .item {
+  width: auto;
+}
+.intelligence-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+  gap: var(--space-4);
+  align-items: start;
+}
+.intelligence-panel,
+.intelligence-card {
+  min-width: 0;
+  padding: var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.intelligence-panel {
+  background: var(--bg-000);
+}
+.intelligence-card,
+.intelligence-tabs .item[aria-current="page"] {
+  background: var(--bg-100);
+}
+.intelligence-panel meter {
+  width: 100%;
+  height: 0.65rem;
+}
+.intelligence-fact {
+  display: contents;
+}
+.intelligence-fieldset {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.intelligence-fieldset legend {
+  padding-inline: var(--space-2);
+}
+.intelligence-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: var(--space-3);
+}
+.intelligence-metrics dt {
+  color: var(--ink-muted);
+}
+.intelligence-metrics dd {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.intelligence-chart {
+  display: block;
+  width: 100%;
+  height: 230px;
+}
+.intelligence-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+.intelligence-table :is(th, td) {
+  text-align: left;
+  padding: var(--space-2);
+  border-bottom: 1px solid var(--line);
+}

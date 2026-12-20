@@ -1,0 +1,227 @@
+export type Data = Record<string, any>;
+export type Worker = Data & {
+  id: string;
+  node: string;
+  state: string;
+  online: boolean;
+  active: number;
+  capacity: number;
+  gpus: number[];
+};
+export type Card = {
+  index: number;
+  name: string;
+  total: number;
+  free: number;
+  worker?: Worker;
+};
+export type Peer = Data & {
+  id: string;
+  online: boolean;
+  local: boolean;
+  cards: Card[];
+  workers: Worker[];
+};
+export type View =
+  | "Home"
+  | "Cluster"
+  | "Intelligence"
+  | "Models"
+  | "Library"
+  | "Card"
+  | "Conversations"
+  | "Agents"
+  | "Memory"
+  | "Settings"
+  | "Deploy";
+export type ModelCard = {
+  id: string;
+  name: string;
+  family: string;
+  repo: string;
+  revision: string;
+  quantization: string;
+  implementation: string;
+  adapters?: string[];
+  max_rank?: number;
+  default_adapter?: string;
+  draft?: string;
+  algorithm?: string;
+  specforge?: boolean;
+  gguf?: string;
+  tokenizer?: { repo: string; revision: string };
+  dllm?: string;
+  media_kind?: "auto" | "image" | "video";
+  parts?: Record<string, ModelCard>;
+};
+export const omniFamily = (family: string) =>
+  ["omni", "audio", "tts", "asr"].includes(family);
+export const specialFamily = (family: string) =>
+  omniFamily(family) || family === "diffusion-media";
+export type Preset = {
+  node?: string;
+  gpus?: number[];
+  worker?: Worker;
+  card?: ModelCard;
+  family?: string;
+  cardId?: string;
+  cardTab?: "Deployment";
+  downloads?: boolean;
+};
+export type App = {
+  run: (method: string, data?: Data) => Promise<any>;
+  go: (view: View, preset?: Preset) => void;
+  status: Data;
+  peers: Peer[];
+  online: Peer[];
+  workers: Worker[];
+  tick: number;
+};
+
+declare global {
+  interface Window {
+    mind: {
+      invoke: (method: string, data?: Data) => Promise<any>;
+      listen: (callback: (stream: string, text: string) => void) => () => void;
+    };
+  }
+}
+export const call = window.mind.invoke;
+// Runs `request` now, then again `ms` after each run settles, until the
+// returned function is called. Each run waits for the one before, so a slow
+// daemon isn't sent a backlog. `request` handles its own errors.
+export function poll(request: () => Promise<unknown>, ms: number) {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout>;
+  const run = () =>
+    Promise.resolve()
+      .then(request)
+      .catch(() => {})
+      .finally(() => {
+        if (!stopped) timer = setTimeout(run, ms);
+      });
+  run();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+  };
+}
+export const reason = (e: unknown) =>
+  String((e as Error)?.message ?? e).replace(/^.*?Error: /, "");
+
+// Weight sizes are estimates used to warn before a download that cannot fit.
+export const PROFILES: Record<
+  string,
+  { name: string; gib: number; about: string; first: string }
+> = {
+  qwen3: {
+    name: "Qwen3 8B",
+    gib: 15,
+    about: "Tools, reasoning and JSON Schema output",
+    first: "Supports tools, reasoning and JSON Schema output.",
+  },
+  "qwen3-small": {
+    name: "Qwen3 0.6B",
+    gib: 1.5,
+    about: "Small validation model with an 8K context window",
+    first:
+      "A small download for testing deployment, tools and structured output.",
+  },
+  "gpt-oss": {
+    name: "GPT-OSS 120B",
+    gib: 61,
+    about: "Tools and reasoning, no JSON Schema",
+    first:
+      "The larger model. Supports tools and reasoning, but not JSON Schema output.",
+  },
+};
+export const STATES: Record<string, [label: string, dot: string]> = {
+  provisioning: ["Provisioning", "loading"],
+  updating: ["Updating", "loading"],
+  starting: ["Starting", "loading"],
+  ready: ["Ready", "ready"],
+  draining: ["Draining", "idle"],
+  unhealthy: ["Not responding", "error"],
+  stopped: ["Stopped", "idle"],
+  failed: ["Failed", "error"],
+  member: ["Part of a group", "idle"],
+};
+
+// The same states the daemon ignores when it reserves GPUs and ports.
+export const holds = (w: Worker) =>
+  !["stopped", "failed", "staged"].includes(w.state);
+export const short = (id = "") => id.slice(0, 8);
+export const size = (bytes: number) =>
+  bytes === 0
+    ? "0 bytes"
+    : bytes < 1024 ** 3
+      ? (bytes / 1024 ** 2).toFixed(1) + " MiB"
+      : (bytes / 1024 ** 3).toFixed(1) + " GiB";
+export const gib = (mib: number) => (mib / 1024).toFixed(1);
+export const count = (n = 0) => Math.round(n).toLocaleString("en-US");
+export const plural = (n: number, one: string) =>
+  `${count(n)} ${one}${n === 1 ? "" : "s"}`;
+const WORDS =
+  "no one two three four five six seven eight nine ten eleven twelve".split(
+    " ",
+  );
+export const word = (n: number) => WORDS[n] ?? String(n);
+export const capital = (s: string) => s[0].toUpperCase() + s.slice(1);
+export const list = (items: (string | number)[]) =>
+  items.length < 2
+    ? items.join("")
+    : items.slice(0, -1).join(", ") + " and " + items.at(-1);
+export const gpuList = (gpus: number[] = []) =>
+  (gpus.length === 1 ? "GPU " : "GPUs ") + gpus.join(", ");
+export const day = (seconds: number) =>
+  new Date(seconds * 1000).toLocaleDateString("en-GB", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+export function lastSeen(ms: number) {
+  if (!ms) return "not seen since this daemon started";
+  const minutes = Math.floor((Date.now() - ms) / 60000);
+  if (minutes < 1) return "last seen just now";
+  if (minutes < 60) return `last seen ${minutes} min ago`;
+  if (minutes < 1440) return `last seen ${Math.floor(minutes / 60)} h ago`;
+  return "last seen " + day(ms / 1000);
+}
+
+export function peersOf(status: Data): Peer[] {
+  const peers = Object.entries<Data>(status.peers || {}).map(([id, n]) => {
+    const workers = Object.entries<Data>(n.workers || {}).map(
+      ([alias, w]) =>
+        ({
+          active: 0,
+          capacity: 1,
+          gpus: [],
+          ...w,
+          state: w.state,
+          id: alias,
+          node: id,
+          online: n.online,
+        }) as Worker,
+    );
+    const hw = n.hardware || {};
+    // Unified-memory GPUs report no memory of their own, so use the system's.
+    const cards = (hw.gpus || []).map((g: Data) => ({
+      index: g.index,
+      name: g.name,
+      total: g.total_mib || (hw.unified ? hw.ram_mib : 0),
+      free: g.total_mib ? g.free_mib : hw.unified ? hw.available_mib : 0,
+      worker: workers.find((w) => holds(w) && w.gpus.includes(g.index)),
+    }));
+    return { ...n, id, cards, workers } as Peer;
+  });
+  const rank = (p: Peer) => (p.local ? 0 : p.online ? 1 : 2);
+  return peers.sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id));
+}
+export const sum = <T>(items: T[], value: (item: T) => number) =>
+  items.reduce((total, item) => total + (value(item) || 0), 0);
+export const modelName = (w: Worker) =>
+  w.fake
+    ? "Simulated model"
+    : w.external
+      ? "External server"
+      : (w.card?.name ?? PROFILES[w.profile]?.name ?? w.profile);

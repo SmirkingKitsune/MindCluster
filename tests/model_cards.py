@@ -1,0 +1,1228 @@
+"""Operator catalog, worker launch contracts and routing with no GPU or Hub access."""
+
+import asyncio
+import hashlib
+import json
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from common import Node, tmp, wait
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import cards
+import diagnostics
+import downloads
+import lora_server
+import provisioning
+import worker
+
+recorded = []
+
+
+class Serving:
+    tokenizer_manager = SimpleNamespace(
+        lora_registry=SimpleNamespace(get_all_adapters=lambda: {"a": {}, "b": {}})
+    )
+
+    def _resolve_lora_path(self, model, _):
+        return model.partition(":")[2] or None
+
+    async def create_responses(self, request, raw_request):
+        # Like 1.0.0, every request goes through the method the fix wraps.
+        generator = self._generate_with_builtin_tools(
+            request.request_id, "prompt", request, raw_request=raw_request
+        )
+        return [item async for item in generator]
+
+    async def _generate_with_builtin_tools(
+        self, request_id, request_prompt, adapted_request, *, raw_request=None
+    ):
+        await asyncio.sleep(0)
+        yield adapted_request.lora_path
+
+
+async def test_response_adapters():
+    lora_server.bind_response_adapter(Serving)
+    server = Serving()
+
+    async def generate(model, chosen=None):
+        async def body():
+            return {"model": model}
+
+        return [
+            adapter
+            async for adapter in server._generate_with_builtin_tools(
+                "request",
+                "test",
+                SimpleNamespace(lora_path=chosen),
+                raw_request=SimpleNamespace(json=body),
+            )
+        ]
+
+    assert await asyncio.gather(
+        generate("target:a"), generate("target:b"), generate("target")
+    ) == [["a"], ["b"], [None]]
+    # An adapter SGLang chose itself stays, as it would on a release with a fix.
+    assert await generate("target:a", "b") == ["b"]
+    try:
+        await generate("target:missing")
+    except ValueError as exc:
+        assert "Unknown LoRA adapter" in str(exc)
+    else:
+        raise AssertionError("Unregistered adapter accepted")
+
+
+asyncio.run(test_response_adapters())
+
+
+# A release whose Responses code differs stops the worker, unpatched, instead of
+# serving the base model under an adapter's name.
+class Direct(Serving):
+    async def create_responses(self, request, raw_request):
+        return self.tokenizer_manager.generate_request(request, raw_request)
+
+
+class Renamed(Serving):
+    async def _generate_with_builtin_tools(self, rid, prompt, request, *, raw_request):
+        yield request.lora_path
+
+
+class Missing:
+    _resolve_lora_path = Serving._resolve_lora_path
+    create_responses = Serving.create_responses
+
+
+namespace = {}
+exec("async def create_responses(self, request, raw_request): pass", namespace)
+for serving, problem in (
+    (Direct, "create_responses can start a generation another way"),
+    (Renamed, "_generate_with_builtin_tools takes different arguments"),
+    (Missing, "it has no _generate_with_builtin_tools generator"),
+    (
+        type("Hidden", (Serving,), {"create_responses": namespace["create_responses"]}),
+        "the source of create_responses can't be read",
+    ),
+):
+    original = serving.__dict__.get("_generate_with_builtin_tools")
+    try:
+        lora_server.bind_response_adapter(serving)
+    except RuntimeError as exc:
+        assert problem in str(exc) and "Deploy LoRA cards with SGLang 1.0.0" in str(exc)
+    else:
+        raise AssertionError(f"{serving.__name__} was patched")
+    assert serving.__dict__.get("_generate_with_builtin_tools") is original
+
+# SGLang 1.0.0 fuses every model's q_proj, k_proj and v_proj adapter weights, so
+# the layout rule applies whatever the base model is.
+layout = worker.native.check_lora_layout
+for modules in (
+    ["q_proj", "v_proj"],
+    ["q_proj", "k_proj", "v_proj", "o_proj"],
+    ["self_attn.q_proj", "self_attn.v_proj"],
+    ["o_proj", "gate_proj", "up_proj", "down_proj"],
+    ["qkv_proj", "o_proj"],
+    "all-linear",
+):
+    layout("a", {"target_modules": modules}, "1.0.0")
+both = {"target_modules": ["q_proj", "v_proj"]}
+for found, message in (
+    ({"target_modules": ["v_proj"]}, "Adapter a targets v_proj. SGLang 1.0.0"),
+    ({"target_modules": ["k_proj", "v_proj"]}, "targets k_proj, v_proj."),
+    ({"target_modules": ["q_proj"]}, "needs both q_proj and v_proj"),
+    ({"target_modules": ["q_proj", "k_proj"]}, "targets k_proj, q_proj."),
+    ({"target_modules": ["model.layers.0.self_attn.v_proj"]}, "targets v_proj."),
+    ({"target_modules": ".*v_proj"}, "in a list, or use all-linear"),
+    ({}, "in a list, or use all-linear"),
+    (both | {"use_dora": True}, "uses DoRA"),
+    (both | {"modules_to_save": ["lm_head", "score"]}, "copies of lm_head, score."),
+):
+    try:
+        layout("a", found, "1.0.0")
+    except ValueError as exc:
+        assert message in str(exc), str(exc)
+    else:
+        raise AssertionError(f"SGLang 1.0.0 can’t serve {found}")
+# Post releases of 1.0.0 keep its limits. Other releases aren't assumed to.
+try:
+    layout("a", {"target_modules": ["v_proj"]}, "1.0.0.post1")
+except ValueError as exc:
+    assert "targets v_proj" in str(exc), str(exc)
+else:
+    raise AssertionError("1.0.0.post1 accepted an adapter without q_proj")
+layout("a", {"target_modules": ["v_proj"], "use_dora": True}, "1.1.0")
+
+
+def launched(version, adapter):
+    """The command spawn starts for a LoRA card on this SGLang release."""
+    base = Path(tmp.name) / ("spawn-" + version)
+    folder, root = base / "models/lora", base / "runtimes/env"
+    weights = folder / "parts/adapter-a/weights"
+    weights.mkdir(parents=True)
+    root.mkdir(parents=True)
+    environment = {
+        "version": version,
+        "path": "runtimes/env",
+        "cuda": "13.0",
+        "arch": worker.platform.machine(),
+    }
+    (root / "ready.json").write_text(json.dumps(environment))
+    (weights / "adapter_config.json").write_text(json.dumps(adapter))
+    spec = {"id": "lora", "gpus": [0], "port": 0, "rank": 1}
+    spec.update(environment=environment, card={"adapters": ["a"]})
+    with (
+        patch.object(worker.native, "detect", return_value="13.0"),
+        patch.object(worker.native, "identity", return_value="token"),
+        patch.object(worker.native.subprocess, "Popen") as popen,
+    ):
+        popen.return_value.pid = 4242
+        worker.native.spawn(spec, folder, ["--enable-lora"])
+    return popen.call_args.args[0]
+
+
+# Every release starts LoRA cards through the entry point, which applies the fix
+# or stops the worker.
+entry = Path(worker.native.__file__).resolve().with_name("lora_server.py")
+for version in ("1.0.0", "1.0.0.post1", "1.1.0", "0.5.23"):
+    command = launched(version, {"target_modules": ["q_proj", "v_proj"]})
+    assert command[2] == entry and command[-1] == "--enable-lora", command
+try:
+    launched("1.0.0.post2", {"target_modules": ["v_proj"]})
+except ValueError as exc:
+    assert "targets v_proj" in str(exc), str(exc)
+else:
+    raise AssertionError("1.0.0.post2 launched an adapter without q_proj")
+
+
+class Backend(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        if self.path == "/metrics":
+            self.wfile.write(
+                b'sglang:spec_accept_rate{model_name="target"} 0.75\n'
+                b'sglang:spec_accept_length{model_name="target"} 2.5\n'
+            )
+        else:
+            self.wfile.write(b"{}")
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        recorded.append(data["model"])
+        content = data["input"][-1]["content"]
+        if content == "record-failure" or (
+            isinstance(content, list) and content[0]["text"] == "record-failure"
+        ):
+            self.send_response(502)
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"private upstream body"}}')
+            return
+        self.send_response(200)
+        self.end_headers()
+        result = {
+            "id": "resp_1",
+            "status": "completed",
+            "output": [],
+            "usage": {"output_tokens": 3},
+        }
+        if data.get("stream"):
+            for event in [
+                {"type": "response.output_text.delta", "delta": "Text"},
+                {"type": "response.completed", "response": result},
+            ]:
+                self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
+        else:
+            self.wfile.write(json.dumps(result).encode())
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Backend)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+url = f"http://127.0.0.1:{server.server_port}"
+node = Node(
+    fake=False,
+    extract=False,
+    workers=[
+        {
+            "id": "target",
+            "url": url,
+            "card": {"adapters": ["a", "b"], "default_adapter": "a"},
+        },
+        {"id": "speech", "url": url, "chat_capable": False},
+    ],
+)
+wait(lambda: len(node.call("/v1/models")["data"]) == 3)
+node.respond(model="target")
+node.respond(model="target:b")
+node.call("/v1/responses", {"model": "target:no", "input": "x"}, status=404)
+node.call("/v1/responses", {"model": "speech", "input": "x"}, status=404)
+assert recorded == ["target:a", "target:b"]
+assert diagnostics.read_metrics(
+    "sglang:spec_accept_rate 0\nsglang:spec_accept_length 0\n"
+) == {"length": 0}
+assert "rate" not in diagnostics.read_metrics(
+    'sglang:spec_accept_rate{rank="0"} 0.1\nsglang:spec_accept_rate{rank="1"} 0.2\n'
+)
+host = Node(fake=False, extract=False)
+host.stop()
+revision_1 = "1" * 40
+revision_2 = "2" * 40
+managed_card = {"id": "lifecycle", "draft": "demo", "default_adapter": ""}
+host.root.joinpath("workers.json").write_text(
+    json.dumps(
+        {
+            "demo": {
+                "id": "demo",
+                "state": "ready",
+                "managed": True,
+                "revision": revision_2,
+                "url": url,
+                "port": server.server_port,
+                "capacity": 4,
+                "gpus": [],
+                "card": managed_card,
+            }
+        }
+    )
+)
+for directory, commit in (("models", revision_2), ("previous", revision_1)):
+    instance = host.root / directory / "demo"
+    instance.mkdir(parents=True)
+    (instance / "manifest.json").write_text(
+        json.dumps(
+            {
+                "revision": commit,
+                "files": {"model.safetensors": {"size": 7}},
+            }
+        )
+    )
+    (instance / "server.log").write_text("test startup log")
+host.start()
+node.admin("pair", host.admin("invite"))
+wait(lambda: host.call("/v1/models/demo")["id"] == "demo")
+wait(lambda: host.id in node.admin("status")["peers"])
+detail = {"id": "demo", "node": host.id, "card_id": "lifecycle"}
+assert (
+    node.admin("worker-details", {**detail, "detail": "weights"})["previous"][
+        "revision"
+    ]
+    == revision_1
+)
+assert node.admin("worker-details", {**detail, "detail": "speculation"}) == {
+    "rate": 0.75,
+    "length": 2.5,
+}
+host.call("/v1/responses", {"model": "demo", "input": "record-failure"}, status=502)
+raw = node.admin("worker-details", {**detail, "detail": "logs"})
+assert raw["startup"] == "test startup log" and raw["errors"][0]["http_status"] == 502
+assert "private upstream body" not in json.dumps(raw)
+node.admin(
+    "worker-details", {**detail, "card_id": "other", "detail": "logs"}, status=404
+)
+host.call("/admin/worker-details", {**detail, "detail": "logs"}, status=401)
+benchmark = node.admin("worker-benchmark", detail)
+assert benchmark["output_tokens"] == 3 and benchmark["first_text_ms"] >= 0
+assert benchmark["revision"] == revision_2 and benchmark["status"] == "completed"
+host.stop()
+host.start()
+assert (
+    host.admin("worker-details", {**detail, "detail": "performance"})["benchmark"]
+    == benchmark
+)
+host.stop()
+server.shutdown()
+
+
+def make(key, family, **extras):
+    return {"id": key, "family": family, "name": key, "repo": "org/" + key, **extras}
+
+
+def save(card, **options):
+    return node.admin("cards", {"action": "save", "card": card, **options})
+
+
+library = node.admin("cards")
+for item in library["examples"]:
+    assert len(item["revision"]) == 40
+    cards.validate({**item, "id": item["repo"].split("/")[1]})
+save(make("a", "lora"))
+save(make("b", "lora"))
+save(make("draft", "draft", algorithm="EAGLE3", specforge=True))
+target = make(
+    "llm",
+    "llm",
+    adapters=["a", "b"],
+    default_adapter="b",
+    max_rank=16,
+    draft="draft",
+    implementation="transformers",
+    quantization="int4",
+)
+library = save(target)
+adapter = library["cards"][0]
+draft = library["cards"][2]
+node.admin(
+    "cards",
+    {"action": "save", "card": dict(draft, algorithm="STANDALONE"), "previous": draft},
+    status=400,
+)
+node.admin("cards", {"action": "resolve", "id": "llm", "card": {}}, status=400)
+node.admin("cards", {"action": "delete", "id": "a", "previous": adapter}, status=400)
+node.admin("cards", {"action": "save", "card": target}, status=400)
+node.admin(
+    "cards", {"action": "save", "card": make("bad", "llm", draft="a")}, status=400
+)
+node.admin(
+    "cards",
+    {
+        "action": "save",
+        "card": make("bad", "llm", quantization="gguf", gguf="../bad.gguf"),
+    },
+    status=400,
+)
+# The maximum LoRA rank is a whole number from 0 to 4096, and the error says so.
+for rank in (8.5, -1, 4097, "16", True, None):
+    refused = node.admin(
+        "cards",
+        {"action": "save", "card": make("ranked", "llm", max_rank=rank)},
+        status=400,
+    )
+    assert "whole number from 0 to 4096" in refused["error"]["message"], refused
+for rank in (0, 64, 4096):
+    assert cards.validate(make("ranked", "llm", max_rank=rank))["max_rank"] == rank
+node.stop()
+node.start()
+assert node.admin("cards") == library
+card = node.admin("cards", {"action": "resolve", "id": "llm"})
+assert card["parts"]["draft"]["specforge"]
+assert cards.deployment(card) == card
+spec = {"id": "qa", "profile": "card", "gpus": [0], "port": 30200, "card": card}
+node.admin("worker", {**spec, "action": "deploy", "card": adapter}, status=400)
+node.admin(
+    "worker",
+    {**spec, "action": "deploy", "runtime": "docker", "card": make("asr", "asr")},
+    status=400,
+)
+node.stop()
+
+args = worker.server_args(spec, "/weights")
+assert args[args.index("--model-impl") + 1] == "transformers"
+assert "--quantization" not in args
+assert "a=/parts/adapter-a/weights" in args and "b=/parts/adapter-b/weights" in args
+assert args[args.index("--max-lora-rank") + 1] == "16"
+assert args[args.index("--speculative-algorithm") + 1] == "EAGLE3"
+assert args[args.index("--speculative-draft-model-path") + 1] == "/parts/draft/weights"
+docker = worker.docker_args(dict(spec, image="test"), Path("/model"), "qa")
+assert "/model/parts:/parts:ro" in docker
+
+
+def kernel(quant, settings=None, sm=90, separate=None):
+    checkpoint = {"settings": settings, "separate": separate, "sm": sm}
+    flags = worker.server_args(
+        dict(spec, card=dict(card, quantization=quant)), "/weights", False, checkpoint
+    )
+    named = dict(zip(flags, flags[1:]))
+    return named.get("--quantization", ""), named.get("--dtype", "")
+
+
+# GPTQ always loads with Marlin, SGLang's only CUDA GPTQ kernel. A card without
+# readable AWQ settings gets the older AWQ kernel, which loads every AWQ layout.
+fp8_flags = worker.server_args(dict(spec, card=dict(card, quantization="fp8")), "/w")
+assert fp8_flags[fp8_flags.index("--quantization") + 1] == "fp8"
+assert "--dtype" not in fp8_flags
+assert kernel("awq", sm=0) == ("awq", "float16")
+awq = {"quant_method": "awq", "bits": 4, "group_size": 128, "zero_point": True}
+gptq = {"quant_method": "gptq", "bits": 4, "group_size": 128, "sym": True}
+gptq["desc_act"] = False
+for checkpoint_settings in (None, gptq, gptq | {"bits": 3}):
+    assert kernel("gptq", checkpoint_settings) == ("gptq_marlin", "")
+    assert kernel("gptq", checkpoint_settings, sm=0) == ("gptq_marlin", "")
+for quant in ("auto", "int4"):
+    assert kernel(quant, gptq) == kernel(quant, {"quant_method": "fp8"}) == ("", "")
+# With AWQ settings in config.json, SGLang picks the kernel: Marlin when the GPUs and
+# the settings allow it, else the older kernel, which needs FP16.
+for quant in ("awq", "auto", "int4"):
+    assert kernel(quant, awq) == ("", "")
+    assert kernel(quant, awq, sm=75) == kernel(quant, awq, sm=0) == ("", "float16")
+    for change in ({"group_size": 256}, {"zero_point": False}, {"bits": 8}):
+        assert kernel(quant, awq | change) == ("", "float16")
+# A separate AutoAWQ file needs --quantization to be found.
+autoawq = {"w_bit": 4, "q_group_size": 128, "zero_point": True}
+assert kernel("awq", separate=autoawq) == ("awq", "float16")
+named = {k: v for k, v in awq.items() if k != "quant_method"}
+assert kernel("awq", separate=named) == ("awq_marlin", "")
+assert kernel("awq", separate=named, sm=75) == ("awq", "float16")
+# The launch reads the staged checkpoint and the assigned GPUs.
+staged = Path(tmp.name) / "staged-kernel"
+staged.mkdir()
+config_text = {"text_config": {"quantization_config": awq}}
+(staged / "config.json").write_text(json.dumps(config_text))
+gpus = "0, 8.9\n1, 7.5\n2, 12.1\n"
+auto_card = dict(spec, card=dict(card, quantization="auto"))
+with patch.object(worker, "command", return_value=gpus):
+    assert worker.compute_capability([0, 2]) == 89
+    assert worker.compute_capability([0, 1]) == 75
+    assert worker.compute_capability([3]) == 0
+    found = worker.checkpoint_kernel(dict(auto_card, gpus=[2]), staged)
+    assert found == {"settings": awq, "separate": None, "sm": 121}
+    assert worker.checkpoint_kernel(auto_card, Path(tmp.name)) is None
+    gptq_card = dict(spec, card=dict(card, quantization="gptq"))
+    assert worker.checkpoint_kernel(gptq_card, Path(tmp.name)) is None
+with patch.object(worker, "command", side_effect=FileNotFoundError("nvidia-smi")):
+    assert worker.compute_capability([0]) == 0
+for family in cards.FAMILIES.keys() - cards.AUXILIARY:
+    model = cards.deployment(make("qa", family))
+    flags = worker.server_args(dict(spec, card=model), "/weights")
+    if family in cards.OMNI:
+        assert "--model-name" in flags and "--tp-size" not in flags
+    if family == "diffusion-media":
+        assert "--num-gpus" in flags
+    if family == "diffusion-language":
+        assert "--dllm-algorithm" in flags
+    if family == "embedding":
+        assert "--is-embedding" in flags
+omni = cards.deployment(make("qa", "omni"))
+assert "--text-only" not in worker.server_args(dict(spec, card=omni), "/weights")
+assert "--text-only" in worker.server_args(
+    dict(spec, card=omni, omni_text_only=True), "/weights"
+)
+
+# Simulate a real multipart snapshot, including per-repository digests.
+revision = "c" * 40
+files = {
+    "org/llm": {
+        "config.json": b'{"quantization_config":{"bits":4}}',
+        "model.safetensors": b"int4",
+    },
+    "org/draft": {"model.safetensors": b"draft"},
+    "org/base": {
+        "config.json": b"{}",
+        "tokenizer.json": b"{}",
+        "model.safetensors": b"unused",
+    },
+    "org/gg": {
+        "q4.gguf": b"selected",
+        "q8.gguf": b"unused",
+        "model.safetensors": b"unused",
+    },
+}
+for adapter_id in ("a", "b"):
+    files["org/" + adapter_id] = {
+        "adapter_config.json": b'{"peft_type":"LORA","r":8}',
+        "adapter_model.safetensors": adapter_id.encode(),
+    }
+
+
+def metadata(repo, _):
+    return {
+        "sha": revision,
+        "siblings": [
+            {
+                "rfilename": name,
+                "size": len(data),
+                "lfs": {"sha256": hashlib.sha256(data).hexdigest()},
+            }
+            for name, data in files[repo].items()
+        ],
+    }
+
+
+def fetch(url, path, *_):
+    repo, name = url.removeprefix("https://huggingface.co/").split(
+        "/resolve/" + revision + "/"
+    )
+    assert files[repo][name] != b"unused"
+    path.write_bytes(files[repo][name])
+
+
+def config(part, _, filename="config.json"):
+    return json.loads(files[part["repo"]].get(filename, b"{}"))
+
+
+with (
+    patch.object(cards, "metadata", side_effect=metadata) as hub,
+    patch.object(provisioning, "model_config", side_effect=config),
+    patch.object(worker, "fetch", fetch),
+):
+    inspected = provisioning.inspect(card, download_only=True)
+    provisioning.pin_revisions(card, inspected)
+    stage = Path(tmp.name) / "inspected"
+    assert worker.prepare_card(card, stage, metadata=inspected) == worker.verify(stage)
+    assert hub.call_count == 4  # One metadata request per pinned repository.
+    for filename, data, message in (
+        ("org/llm", b'{"quantization_config":{"bits":8}}', "four-bit"),
+        (
+            "org/a",
+            b'{"peft_type":"LORA","r":8,"rank_pattern":{"q_proj":32}}',
+            "maximum LoRA rank",
+        ),
+        ("org/b", b'{"peft_type":"LORA","r":0}', "Invalid LoRA rank"),
+    ):
+        key = "config.json" if filename == "org/llm" else "adapter_config.json"
+        with patch.dict(files[filename], {key: data}):
+            try:
+                provisioning.inspect(card, download_only=True)
+            except ValueError as exc:
+                assert message in str(exc)
+            else:
+                raise AssertionError("Invalid checkpoint accepted during inspection")
+
+
+with patch.object(cards, "metadata", metadata), patch.object(worker, "fetch", fetch):
+    stage = Path(tmp.name) / "stage"
+    manifest = worker.prepare_card(card, stage)
+    assert all(part["revision"] == revision for part in card["parts"].values())
+    assert worker.verify(stage) == manifest
+    # Each checkpoint downloaded into the stage records its size, which the
+    # desktop app compares with the weights that have arrived.
+    folders = [stage, *(stage / "parts").iterdir()]
+    assert len(folders) == 4
+    for folder in folders:
+        record = json.loads((folder / "download.json").read_text())
+        listed = worker.verify(folder)["files"].values()
+        arrived = (folder / "weights").rglob("*")
+        assert record == {"bytes": sum(info["size"] for info in listed)}
+        assert record["bytes"] == sum(f.stat().st_size for f in arrived if f.is_file())
+    (stage / "parts/draft/weights/model.safetensors").write_bytes(b"error")
+    try:
+        worker.verify(stage)
+    except ValueError as exc:
+        assert "checksum" in str(exc)
+    else:
+        raise AssertionError("Corrupt draft accepted")
+    gg = cards.deployment(
+        make(
+            "gg",
+            "llm",
+            quantization="gguf",
+            gguf="q4.gguf",
+            tokenizer={"repo": "org/base"},
+        )
+    )
+    manifest = worker.prepare_card(gg, Path(tmp.name) / "gg")
+    assert list(manifest["files"]) == ["q4.gguf"]
+    args = worker.server_args(dict(spec, card=gg), "/weights")
+    assert "/weights/q4.gguf" in args and "/parts/tokenizer/weights" in args
+
+# Cached snapshots are reusable offline. Evicting a cache entry keeps deployed weights.
+base = Path(tmp.name) / "prefetch"
+base.mkdir()
+for part in [*card["parts"].values(), card]:
+    cards.catalog(base, {"action": "save", "card": part})
+with (
+    patch.object(cards, "metadata", side_effect=metadata) as hub,
+    patch.object(provisioning, "model_config", side_effect=config),
+    patch.object(worker, "fetch", fetch),
+):
+    listing = worker.worker("cards", {"action": "download", "id": "llm"}, base)
+    assert hub.call_count == 4
+# Weights are cached per checkpoint: the model, its draft and each adapter.
+assert listing["cache"]["llm"] and len(listing["downloads"]) == 4
+repos = {d["repo"] for d in listing["downloads"]}
+assert repos == {"org/llm", "org/draft", "org/a", "org/b"}
+cached = base / "staging" / "worker"
+with patch.object(worker, "fetch", side_effect=AssertionError("unexpected download")):
+    installed = worker.stage_card(base, card, cached)
+assert installed == worker.verify(cached)
+# Checkpoints linked from the cache weren't downloaded, so they have no record.
+assert not list(cached.rglob("download.json"))
+offline = (
+    patch.object(cards, "metadata", side_effect=AssertionError("unexpected Hub call")),
+    patch.object(worker, "fetch", side_effect=AssertionError("unexpected download")),
+)
+
+# Renaming a card or changing settings that select no files keeps its cached weights.
+saved = next(c for c in listing["cards"] if c["id"] == "llm")
+renamed = dict(
+    saved, name="Renamed", default_adapter="a", max_rank=32, implementation="sglang"
+)
+listing = cards.catalog(base, {"action": "save", "card": renamed, "previous": saved})
+assert listing["cache"]["llm"] and len(listing["downloads"]) == 4
+with offline[0], offline[1]:
+    worker.worker("cards", {"action": "download", "id": "llm"}, base)
+    plan_card = cards.catalog(base, {"action": "resolve", "id": "llm"})
+    parts = set(worker.cached_parts(base, plan_card))
+    assert parts == {"target", "draft", "adapter-a", "adapter-b"}
+    staged = worker.stage_card(base, plan_card, base / "staging" / "renamed")
+    assert staged == worker.verify(base / "staging" / "renamed")
+# Two cards that share a model share its cached files.
+twin = dict(renamed, id="twin", name="Twin", adapters=["a"], default_adapter="a")
+twin.pop("draft")
+listing = cards.catalog(base, {"action": "save", "card": twin})
+assert listing["cache"]["twin"] and len(listing["downloads"]) == 4
+
+# Removing one checkpoint keeps deployed weights, and the next download fetches only it.
+key = next(d["key"] for d in listing["downloads"] if d["repo"] == "org/a")
+listing = worker.worker("cards", {"action": "remove-download", "id": key}, base)
+assert not listing["cache"]["llm"] and not listing["cache"]["twin"]
+assert len(listing["downloads"]) == 3
+assert installed == worker.verify(cached)
+fetched = []
+
+
+def counted(url, path, *_):
+    fetched.append(url)
+    fetch(url, path)
+
+
+with (
+    patch.object(cards, "metadata", side_effect=metadata) as hub,
+    patch.object(provisioning, "model_config", side_effect=config),
+    patch.object(worker, "fetch", counted),
+):
+    listing = worker.worker("cards", {"action": "download", "id": "llm"}, base)
+assert hub.call_count == 1 and fetched and all("/org/a/" in url for url in fetched)
+assert listing["cache"]["llm"] and listing["cache"]["twin"]
+
+# Snapshots from older versions, one folder per card, are split into checkpoints
+# by renaming, so nothing is downloaded again. A paused download keeps its bytes.
+legacy = Path(tmp.name) / "legacy"
+(legacy / "hub").mkdir(parents=True)
+for part in [*card["parts"].values(), card]:
+    cards.catalog(legacy, {"action": "save", "card": part})
+old = cards.legacy_path(legacy, card)
+hub_only = (
+    patch.object(cards, "metadata", side_effect=metadata),
+    patch.object(worker, "fetch", fetch),
+)
+with hub_only[0], hub_only[1]:
+    worker.prepare_card(card, old)
+# The source record of a whole-card snapshot, as older versions wrote it.
+record = {"repo": card["repo"], "revision": card["revision"], "bytes": 1}
+(old / "source.json").write_text(json.dumps(record))
+inode = (old / "weights/model.safetensors").stat().st_ino
+gg_card = cards.deployment(
+    make(
+        "gg",
+        "llm",
+        quantization="gguf",
+        gguf="q4.gguf",
+        tokenizer={"repo": "org/base", "revision": revision},
+        revision=revision,
+    )
+)
+cards.catalog(legacy, {"action": "save", "card": gg_card})
+paused = cards.legacy_path(legacy, gg_card).with_suffix(".partial")
+with hub_only[0], hub_only[1]:
+    worker.prepare_card(dict(gg_card), paused)
+(paused / "parts/tokenizer/weights/tokenizer.json").unlink()
+paused_job = {
+    "key": cards.legacy_path(legacy, gg_card).name,
+    "card": gg_card,
+    "total": 9,
+    "state": "paused",
+    "error": "",
+}
+cards.legacy_path(legacy, gg_card).with_suffix(".job.json").write_text(
+    json.dumps(paused_job)
+)
+with offline[0], offline[1]:
+    listing = cards.catalog(legacy, {})
+assert listing["cache"]["llm"] and not old.exists()
+assert len(listing["downloads"]) == 4
+moved = cards.cache_paths(legacy, card)["target"] / "weights/model.safetensors"
+assert moved.stat().st_ino == inode
+jobs = downloads.listing(legacy, "")["jobs"]
+gg_paths = cards.cache_paths(legacy, gg_card)
+assert [j["key"] for j in jobs] == [cards.download_key(gg_paths)]
+assert (gg_paths["target"].with_suffix(".partial") / "weights/q4.gguf").is_file()
+assert (gg_paths["tokenizer"].with_suffix(".partial") / "weights/config.json").is_file()
+fetched.clear()
+with (
+    patch.object(cards, "metadata", side_effect=metadata),
+    patch.object(provisioning, "model_config", side_effect=config),
+    patch.object(worker, "fetch", counted),
+):
+    worker.cache_download(legacy, gg_card)
+assert [url.rsplit("/", 1)[1] for url in fetched] == ["tokenizer.json"]
+
+# A card's quantization must be able to load the checkpoint. This is checked from
+# config.json before any weights download, and again when planning or deploying.
+files.update(
+    {
+        "org/gptq": {"config.json": json.dumps({"quantization_config": gptq}).encode()},
+        "org/awq": {"config.json": b'{"quantization_config":{"quant_method":"AWQ"}}'},
+        "org/fp8": {"config.json": b'{"quantization_config":{"quant_method":"fp8"}}'},
+        "org/plain": {"config.json": b'{"torch_dtype":"bfloat16"}'},
+        # Vision-language models can keep it in the text config.
+        "org/vlm": {
+            "config.json": json.dumps(
+                {"text_config": {"quantization_config": {"quant_method": "awq"}}}
+            ).encode()
+        },
+        "org/modelopt": {
+            "config.json": b'{"torch_dtype":"bfloat16"}',
+            "hf_quant_config.json": b'{"quantization":{"quant_algo":"FP8"}}',
+        },
+        # Marlin, SGLang's only CUDA GPTQ kernel, can't load three-bit weights.
+        "org/gptq3": {
+            "config.json": json.dumps(
+                {"quantization_config": gptq | {"bits": 3}}
+            ).encode(),
+            "model.safetensors": b"gptq3",
+        },
+        # Older AutoGPTQ checkpoints keep their settings in a separate file.
+        "org/legacy": {
+            "config.json": b'{"torch_dtype":"float16"}',
+            "quantize_config.json": b'{"bits":4}',
+        },
+    }
+)
+for repo in ("gptq", "awq", "fp8", "plain", "vlm", "modelopt", "legacy"):
+    files["org/" + repo]["model.safetensors"] = repo.encode()
+loads = {
+    "gptq": {"gptq", "legacy"},
+    "awq": {"awq", "vlm", "legacy"},
+    "fp8": {"fp8", "plain", "legacy"},
+}
+reasons = {"plain": "isn’t quantized", "modelopt": "quantized with modelopt"}
+checked = Path(tmp.name) / "quantization"
+checked.mkdir()
+with (
+    patch.object(cards, "metadata", side_effect=metadata),
+    patch.object(provisioning, "model_config", side_effect=config),
+    patch.object(worker, "fetch", side_effect=AssertionError("downloaded weights")),
+):
+    for quant, accepted in loads.items():
+        for repo in ("gptq", "awq", "fp8", "plain", "vlm", "modelopt", "legacy"):
+            model = cards.deployment(
+                make(repo, "llm", quantization=quant, revision=revision)
+            )
+            if repo in accepted:
+                provisioning.inspect(model, download_only=True)
+                continue
+            try:
+                worker.cache_download(checked, model)
+            except ValueError as exc:
+                method = "awq" if repo == "vlm" else repo
+                expected = reasons.get(repo, "quantized with " + method)
+                assert expected in str(exc), (quant, repo, str(exc))
+            else:
+                raise AssertionError(f"{quant} accepted the {repo} checkpoint")
+    # Planning and deploying read the same metadata.
+    mismatch = cards.deployment(
+        make("gptq", "llm", quantization="awq", revision=revision)
+    )
+    try:
+        provisioning.inspect(mismatch, spec={"runtime": "native"})
+    except ValueError as exc:
+        assert "Set the card’s quantization to Auto" in str(exc)
+    else:
+        raise AssertionError("A mismatched quantization passed planning")
+    # A GPTQ checkpoint that Marlin can't load is refused before any download.
+    marlin_only = "SGLang loads GPTQ checkpoints only with its Marlin kernel"
+    three_bit = cards.deployment(
+        make("gptq3", "llm", quantization="gptq", revision=revision)
+    )
+    try:
+        worker.cache_download(checked, three_bit)
+    except ValueError as exc:
+        assert str(exc).startswith(marlin_only), str(exc)
+    else:
+        raise AssertionError("A GPTQ card downloaded a checkpoint Marlin can't load")
+    automatic = cards.deployment(make("gptq3", "llm", revision=revision))
+    try:
+        provisioning.inspect(automatic, spec={"runtime": "native"})
+    except ValueError as exc:
+        assert str(exc).startswith(marlin_only)
+    else:
+        raise AssertionError("Native runtime accepted an unloadable GPTQ checkpoint")
+    # Other runtimes decide for themselves.
+    provisioning.inspect(automatic, spec={"runtime": "docker"})
+    provisioning.inspect(automatic, download_only=True)
+# A config.json that can't be read leaves the decision to the runtime, as before.
+with (
+    patch.object(cards, "metadata", side_effect=metadata),
+    patch.object(provisioning, "model_config", return_value={}),
+):
+    provisioning.inspect(mismatch, download_only=True)
+
+# Compare heterogeneous hosts, enforce memory and GPU constraints, and apply
+# the selected preset to runtime arguments.
+small = cards.deployment(make("planner", "llm", quantization="fp8"))
+config = {
+    "num_hidden_layers": 32,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 8,
+    "hidden_size": 4096,
+    "max_position_embeddings": 16384,
+}
+mib = 1024**2
+checkpoint = {
+    "target": {
+        "revision": revision,
+        "files": {"model.safetensors": {"size": 12000 * mib}},
+    },
+    "draft": {
+        "revision": revision,
+        "files": {"model.safetensors": {"size": 500 * mib}},
+    },
+    "adapter-a": {
+        "revision": revision,
+        "files": {"adapter.safetensors": {"size": 70 * mib}},
+    },
+}
+small["draft"] = "draft"
+small["parts"] = {"draft": card["parts"]["draft"], "a": card["parts"]["a"]}
+
+
+def device(index, free, sm=89):
+    return {
+        "index": index,
+        "free_mib": free,
+        "total_mib": 32768,
+        "name": "test",
+        "sm": sm,
+    }
+
+
+def peer(gpus, **extra):
+    return {"online": True, "hardware": {"gpus": gpus, **extra}}
+
+
+peers = {
+    "old": peer([device(0, 32768, sm=75)]),
+    "fragmented": peer([device(0, 4096), device(1, 25000)]),
+    "unified": peer([device(0, 0)], unified=True, available_mib=26000),
+    "used": {
+        **peer([device(0, 32768)]),
+        "workers": {"other": {"state": "ready", "gpus": [0]}},
+    },
+}
+plan = provisioning.plan(
+    small,
+    (checkpoint, config, config),
+    {"preset": "latency", "node": "old", "gpus": [0]},
+    peers,
+)
+assert plan["recommendation"]["node"] == "unified"
+assert plan["selected"]["errors"]
+assert plan["budget"]["draft"] == 500 * mib and plan["budget"]["adapters"] == 70 * mib
+assert plan["budget"]["kv"] == 2 * 8192 * 4 * 32 * 8 * 128 * 4
+assert plan["settings"]["concurrency"] == 4
+compact = provisioning.tuning(small, config, {"preset": "memory"})
+assert compact["context_length"] == 4096 and compact["concurrency"] == 2
+flags = worker.server_args(
+    dict(spec, card=small | {"adapters": []}, tuning=compact), "/weights"
+)
+assert flags[flags.index("--max-total-tokens") + 1] == "8192"
+
+# FP8 memory. A checkpoint stored as FP8 keeps its size. Online FP8 loads every 16-bit
+# weight before quantizing, so only the running estimate shrinks, and embeddings stay
+# 16-bit.
+dense = dict(
+    config, vocab_size=32000, tie_word_embeddings=False, torch_dtype="bfloat16"
+)
+stored = dict(dense, quantization_config={"quant_method": "fp8"})
+shard = {"model.safetensors": {"size": 16000 * mib}}
+shards = {"target": {"revision": revision, "files": shard}}
+fp8 = cards.deployment(make("fp8plan", "llm", quantization="fp8"))
+fp8_settings = provisioning.tuning(fp8, dense, {"preset": "latency"})
+
+
+def fp8_fit(checkpoint_config, free, metadata=shards):
+    hardware = {"gpus": [device(0, free)]}
+    return provisioning.evaluate(
+        fp8, metadata, checkpoint_config, {}, fp8_settings, hardware, [0], "native", ""
+    )
+
+
+cannot = "Available memory cannot fit the target checkpoint."
+for checkpoint_config in (dense, stored):
+    assert cannot in fp8_fit(checkpoint_config, 12000)["errors"]
+online, serialized = fp8_fit(dense, 20000), fp8_fit(stored, 20000)
+assert online["weights"] == (500 + 7750) * mib  # 500 MiB of 16-bit embeddings
+assert serialized["weights"] == 16000 * mib
+assert online["required"] < 20000 * mib < serialized["required"]
+assert not online["errors"] and not online["warnings"]
+assert any(w.startswith("Estimated memory exceeds") for w in serialized["warnings"])
+# Without a known 16-bit dtype the estimate keeps the full size.
+assert fp8_fit(config, 20000)["weights"] == 16000 * mib
+# Planning reads the whole config, so an FP8 vision-language model keeps its size
+# even though the planner sees only its text config.
+files["org/fp8vlm"] = {
+    "config.json": json.dumps(
+        {
+            "torch_dtype": "bfloat16",
+            "quantization_config": {"quant_method": "fp8"},
+            "text_config": dense,
+        }
+    ).encode(),
+    "model.safetensors": b"vlm",
+}
+vlm = cards.deployment(make("fp8vlm", "vlm", quantization="fp8", revision=revision))
+
+
+def config_of(part, _, filename="config.json"):
+    return json.loads(files[part["repo"]].get(filename, b"{}"))
+
+
+with (
+    patch.object(cards, "metadata", side_effect=metadata),
+    patch.object(provisioning, "model_config", side_effect=config_of),
+):
+    vlm_metadata, text, _ = provisioning.inspect(vlm, spec={"runtime": "native"})
+assert vlm_metadata["target"]["quantization"] == "fp8"
+assert "quantization_config" not in text
+vlm_metadata["target"]["files"]["model.safetensors"]["size"] = 16000 * mib
+assert fp8_fit(text, 20000, vlm_metadata)["weights"] == 16000 * mib
+
+# Planning warns when AWQ will run on SGLang's older kernel: below compute capability
+# 8.0, or when the checkpoint's settings rule out Marlin.
+
+
+def kernel_fit(quant, settings, sm):
+    model = cards.deployment(make("kernelplan", "llm", quantization=quant))
+    target = {"revision": revision, "files": shard, "quantization_settings": settings}
+    hardware = {"gpus": [device(0, 32768, sm=sm)]}
+    return provisioning.evaluate(
+        model, {"target": target}, dense, {}, fp8_settings, hardware, [0], "native", ""
+    )
+
+
+older = "Below compute capability 8.0, AWQ runs on SGLang’s slower kernel"
+result = kernel_fit("awq", awq, 75)
+assert not result["errors"] and result["warnings"][0].startswith(older)
+result = kernel_fit("awq", awq, 70)
+assert result["errors"] == ["AWQ requires CUDA compute capability 7.5 or newer."]
+assert not result["warnings"]
+for quant in ("awq", "auto"):
+    assert not kernel_fit(quant, awq, 90)["warnings"]
+    assert kernel_fit(quant, awq | {"bits": 8}, 121)["warnings"] == [
+        "With this checkpoint, AWQ runs on SGLang’s slower kernel with FP16 "
+        "activations. Marlin needs 4-bit weights with zero points, with a group size "
+        "of -1, 32, 64 or 128."
+    ]
+assert not kernel_fit("gptq", gptq, 90)["warnings"]
+assert kernel_fit("gptq", gptq, 75)["errors"] == [
+    "GPTQ requires CUDA compute capability 8.0 or newer."
+]
+
+
+# The compute capability check uses the method SGLang loads the checkpoint with, read
+# from the whole config.json. Vision-language models keep it at the top level, and
+# ModelOpt names its algorithm in config.json or in hf_quant_config.json.
+def modelopt(algorithm, **extra):
+    return {"quantization": {"quant_algo": algorithm, **extra}}
+
+
+nvfp4_layers = {"layers.0.mlp": {"quant_algo": "NVFP4"}}
+fp8_layers = {"layers.0.mlp": {"quant_algo": "FP8"}}
+flat_fp4 = {"quant_method": "modelopt", "quant_algo": "W4A16_NVFP4"}
+mixed = "MIXED_PRECISION"
+resolved = [
+    ("gptq", gptq, "gptq"),
+    ("AWQ", awq, "awq"),
+    ("compressed_tensors", {}, "compressed-tensors"),
+    ("modelopt", None, None),
+    ("modelopt", modelopt("NVFP4"), "modelopt_fp4"),
+    ("modelopt", flat_fp4, "modelopt_fp4"),
+    ("modelopt", modelopt("FP8"), "modelopt_fp8"),
+    ("modelopt", modelopt("MXFP8"), "mxfp8"),
+    ("modelopt", modelopt(mixed, quantized_layers=nvfp4_layers), "modelopt_mixed"),
+    ("modelopt", modelopt(mixed, quantized_layers=fp8_layers), "w4afp8"),
+    ("modelopt", {"quantization": {}}, "modelopt"),
+    ("", {}, None),
+]
+for method, found, expected in resolved:
+    assert provisioning.loaded_quantization(method, found) == expected, method
+files.update(
+    {
+        "org/autovlm": files["org/fp8vlm"],
+        "org/nvfp4": {
+            "config.json": b'{"torch_dtype":"bfloat16"}',
+            "hf_quant_config.json": json.dumps(modelopt("NVFP4")).encode(),
+            "model.safetensors": b"nvfp4",
+        },
+        "org/flatfp4": {
+            "config.json": json.dumps(
+                {"quantization_config": flat_fp4 | {"quant_algo": "NVFP4"}}
+            ).encode(),
+            "hf_quant_config.json": b"unused",
+            "model.safetensors": b"flat",
+        },
+        "org/modelopt8": files["org/modelopt"] | {"model.safetensors": b"modelopt"},
+    }
+)
+for repo, method in (
+    ("ct", "compressed-tensors"),
+    ("mxfp4", "mxfp4"),
+    ("bnb", "bitsandbytes"),
+):
+    quantized = {"quantization_config": {"quant_method": method}}
+    files["org/" + repo] = {
+        "config.json": json.dumps(quantized).encode(),
+        "model.safetensors": repo.encode(),
+    }
+read = []
+
+
+def config_reads(part, snapshot, filename="config.json"):
+    read.append((part["repo"], filename))
+    return config_of(part, snapshot, filename)
+
+
+def capability(repo, family="llm"):
+    model = cards.deployment(make(repo, family, revision=revision))
+    with (
+        patch.object(cards, "metadata", side_effect=metadata),
+        patch.object(provisioning, "model_config", side_effect=config_reads),
+    ):
+        found, text, _ = provisioning.inspect(model, spec={"runtime": "native"})
+
+    def fit(sm):
+        hardware = {"gpus": [device(0, 32768, sm=sm)]}
+        return provisioning.evaluate(
+            model, found, text, {}, fp8_settings, hardware, [0], "native", ""
+        )
+
+    return found["target"], fit
+
+
+target, fit = capability("autovlm", "vlm")
+assert target["loaded_quantization"] == "fp8"
+assert fit(75)["errors"] == ["FP8 requires CUDA compute capability 8.0 or newer."]
+assert not fit(89)["errors"]
+target, fit = capability("nvfp4")
+assert target["loaded_quantization"] == "modelopt_fp4"
+assert ("org/nvfp4", "hf_quant_config.json") in read
+assert fit(75)["errors"] == ["NVFP4 requires CUDA compute capability 8.0 or newer."]
+weight_only = "Below compute capability 10.0, NVFP4 runs weight-only"
+assert not fit(90)["errors"] and fit(90)["warnings"][0].startswith(weight_only)
+for sm in (100, 121):
+    assert not any(w.startswith(weight_only) for w in fit(sm)["warnings"])
+target, fit = capability("flatfp4")
+assert target["loaded_quantization"] == "modelopt_fp4"
+assert ("org/flatfp4", "hf_quant_config.json") not in read
+target, fit = capability("modelopt8")
+assert target["loaded_quantization"] == "modelopt_fp8"
+assert fit(86)["errors"] == [
+    "ModelOpt FP8 requires CUDA compute capability 8.9 or newer."
+]
+assert not fit(89)["errors"]
+for repo, below, name, minimum in (
+    ("ct", 75, "Compressed-tensors", 80),
+    ("mxfp4", 75, "MXFP4", 80),
+    ("bnb", 61, "bitsandbytes", 70),
+):
+    target, fit = capability(repo)
+    error = f"{name} requires CUDA compute capability {minimum / 10} or newer."
+    assert fit(below)["errors"] == [error], repo
+    assert not fit(minimum)["errors"], repo
+
+# Adapters are checked from adapter_config.json, before any weights download.
+files["org/lorabase"] = {"config.json": b"{}", "model.safetensors": b"lorabase"}
+files["org/la"] = {"adapter_config.json": b"{}", "adapter_model.safetensors": b"la"}
+lora_card = cards.deployment(
+    make(
+        "lorabase",
+        "llm",
+        revision=revision,
+        adapters=["la"],
+        default_adapter="la",
+        max_rank=16,
+        parts={"la": make("la", "lora", revision=revision)},
+    )
+)
+
+
+def adapter_fit(found, runtime="native"):
+    adapter = {"peft_type": "LORA", "r": 8, **found}
+    files["org/la"]["adapter_config.json"] = json.dumps(adapter).encode()
+    read.clear()
+    with (
+        patch.object(cards, "metadata", side_effect=metadata),
+        patch.object(provisioning, "model_config", side_effect=config_reads),
+    ):
+        try:
+            meta, text, _ = provisioning.inspect(lora_card, spec={"runtime": runtime})
+        finally:
+            assert all(name.endswith(".json") for _, name in read)
+    hardware = {"gpus": [device(0, 32768, sm=121)]}
+    return provisioning.evaluate(
+        lora_card, meta, text, {}, fp8_settings, hardware, [0], runtime, ""
+    )
+
+
+for found, message in (
+    ({"target_modules": ["v_proj"]}, "needs both q_proj and v_proj"),
+    (both | {"use_dora": True}, "uses DoRA"),
+):
+    try:
+        adapter_fit(found)
+    except ValueError as exc:
+        assert message in str(exc), str(exc)
+    else:
+        raise AssertionError("Native runtime accepted an adapter it can’t serve")
+    # The Docker image's SGLang version isn't known when planning.
+    assert not adapter_fit(found, "docker")["errors"]
+elsewhere = "Adapter la was trained on other/base. It works only if that model "
+result = adapter_fit(both | {"base_model_name_or_path": "other/base"})
+assert not result["errors"]
+assert [w for w in result["warnings"] if w.startswith(elsewhere)] == [
+    elsewhere + "has the same architecture and sizes as org/lorabase."
+]
+for base in ("ORG/lorabase", "/data/base", None):
+    result = adapter_fit(both | {"base_model_name_or_path": base})
+    assert not any(w.startswith("Adapter la") for w in result["warnings"]), base
+
+# A controllable transfer preserves a partial shard on pause, resumes from
+# that byte offset, and deletes partial files on cancellation.
+manager = Path(tmp.name) / "manager"
+manager.mkdir()
+example = cards.catalog(
+    manager, {"action": "save", "card": make("managed", "llm", revision=revision)}
+)["cards"][0]
+job = downloads.enqueue(
+    manager, {"action": "start-download", "id": example["id"], "card": example}
+)
+key = job["key"]
+cache = cards.cache_paths(manager, cards.deployment(example))["target"]
+file = cache.with_suffix(".partial") / "weights/model.safetensors.part"
+offsets = []
+
+
+def transfer(_base, _card, check, prepare):
+    prepare({})
+    file.parent.mkdir(parents=True, exist_ok=True)
+    offsets.append(file.stat().st_size if file.exists() else 0)
+    with file.open("ab", buffering=0) as out:
+        for _ in range(500):
+            check()
+            out.write(b"x")
+            time.sleep(0.01)
+
+
+with patch.object(
+    cards,
+    "metadata",
+    return_value={
+        "sha": revision,
+        "siblings": [{"rfilename": "model.safetensors", "size": 500}],
+    },
+):
+    thread = threading.Thread(target=downloads.run, args=(manager, key, transfer))
+    thread.start()
+
+    def progress():
+        return downloads.listing(manager, key)["jobs"][0]
+
+    wait(lambda: progress()["bytes"] > 4)
+    downloads.control(manager, {"action": "pause-download", "id": key, "active": key})
+    thread.join(timeout=4)
+    assert not thread.is_alive() and progress()["state"] == "paused"
+    paused_at = file.stat().st_size
+    downloads.enqueue(manager, {"action": "resume-download", "id": key})
+    thread = threading.Thread(target=downloads.run, args=(manager, key, transfer))
+    thread.start()
+    wait(lambda: progress()["bytes"] > paused_at)
+    downloads.control(manager, {"action": "cancel-download", "id": key, "active": key})
+    thread.join(timeout=4)
+    assert not thread.is_alive() and progress()["state"] == "cancelled"
+    assert offsets == [0, paused_at] and not file.exists()

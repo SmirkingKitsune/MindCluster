@@ -1,0 +1,571 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  call,
+  lastSeen,
+  list,
+  short,
+  type App,
+  type Data,
+  type Peer,
+} from "./data";
+import { toolkitFix } from "./cluster";
+import { Button, Confirm, Copy, Field, Section } from "./ui";
+
+const LOCAL = /\/\/(127\.|localhost)/;
+
+function Pair({ run, status }: App) {
+  const [invite, make] = useState<{ text: string; until: number }>();
+  const [now, clock] = useState(Date.now());
+  const [incoming, paste] = useState("");
+  const [joined, join] = useState("");
+  useEffect(() => {
+    if (!invite) return;
+    const timer = setInterval(() => clock(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [invite]);
+  const left = invite ? Math.max(0, Math.ceil((invite.until - now) / 1000)) : 0;
+  let offer: Data | undefined;
+  try {
+    const q = JSON.parse(incoming);
+    if (q?.id && q.url && q.invite && q.pin) offer = q;
+  } catch {}
+  return (
+    <Section
+      title="Pair a peer"
+      note="Only pair machines you control. Every peer gets all saved chats, memories and application access."
+    >
+      <div className="stack gap">
+        <div className="stack">
+          <h3 className="label">Invite another machine to this cluster</h3>
+          {left > 0 ? (
+            <>
+              <div className="copybox">
+                <span className="code cut" data-testid="invitation">
+                  {invite!.text}
+                </span>
+                <Copy text={invite!.text} />
+              </div>
+              <div className="muted">
+                Paste it into Settings on the other machine. It works once and
+                expires in{" "}
+                <span className="numeric">
+                  {Math.floor(left / 60)} min {left % 60} s
+                </span>
+                .
+              </div>
+            </>
+          ) : (
+            <div className="row">
+              <Button
+                onClick={async () => {
+                  const r = await run("invite");
+                  if (!r) return;
+                  clock(Date.now());
+                  make({
+                    text: JSON.stringify(r),
+                    until: Date.now() + 300000,
+                  });
+                }}
+              >
+                Create invitation
+              </Button>
+              {invite && (
+                <span className="muted">That invitation expired.</span>
+              )}
+            </div>
+          )}
+          {LOCAL.test(status.endpoint) && (
+            <div className="warn">
+              Other machines can’t reach this one yet. Set its address under
+              This machine before you invite them.
+            </div>
+          )}
+        </div>
+        <div className="stack">
+          <label className="label" htmlFor="join">
+            Or join another cluster
+          </label>
+          <div className="row">
+            <div className="grow">
+              <input
+                id="join"
+                className="in code"
+                placeholder="Paste an invitation"
+                value={incoming}
+                onChange={(e) => {
+                  paste(e.target.value);
+                  join("");
+                }}
+              />
+            </div>
+            <Button
+              disabled={!offer}
+              onClick={async () => {
+                const r = await run("pair", offer);
+                if (!r) return;
+                join(r.id);
+                paste("");
+              }}
+            >
+              Join cluster
+            </Button>
+          </div>
+          {incoming.trim() && !offer && (
+            <div className="bad">
+              That isn’t a complete invitation. Copy the whole line from the
+              other machine.
+            </div>
+          )}
+          {joined && (
+            <div role="status">
+              Paired with <span className="code">{short(joined)}</span>.
+            </div>
+          )}
+        </div>
+      </div>
+    </Section>
+  );
+}
+
+function Members({ run, peers }: App) {
+  const [target, ask] = useState<Peer>();
+  const others = peers.filter((p) => !p.local);
+  if (!others.length) return null;
+  return (
+    <Section
+      title="Paired machines"
+      note="Remove a machine you no longer use or trust. It keeps what it already has, but gets nothing new and can’t sync or pair again."
+    >
+      <div className="stack wide">
+        <table>
+          <tbody>
+            {others.map((peer) => (
+              <tr key={peer.id}>
+                <td className="code">{short(peer.id)}</td>
+                <td className={peer.online ? "muted" : "warn"}>
+                  {peer.online
+                    ? "Online"
+                    : "Offline, " + lastSeen(peer.last_seen)}
+                </td>
+                <td style={{ textAlign: "right" }}>
+                  <Button variant="danger" onClick={() => ask(peer)}>
+                    Remove
+                  </Button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {target && (
+        <Confirm
+          title={`Remove ${short(target.id)} from the cluster?`}
+          keep="Keep machine"
+          action="Remove machine"
+          onClose={() => ask(undefined)}
+          onConfirm={async () => {
+            await run("unpair", { id: target.id });
+            ask(undefined);
+          }}
+        >
+          Every peer stops sending it data and refuses its requests once they
+          hear of the removal. It keeps the chats, memories and keys it already
+          has, so wipe it if it might be compromised. To pair the machine again,
+          first delete key.pem and cert.pem from its data folder. Upgrade every
+          peer first: after a removal, older versions can’t sync with this one.
+        </Confirm>
+      )}
+    </Section>
+  );
+}
+
+function limitText(limits?: Data) {
+  const parts = [];
+  if (limits?.concurrency) parts.push(`${limits.concurrency} at once`);
+  if (limits?.requests_per_minute)
+    parts.push(`${limits.requests_per_minute} a minute`);
+  return parts.length ? parts.join(", ") : "No limit";
+}
+
+function Limits({
+  app,
+  run,
+  several,
+  onClose,
+}: {
+  app: Data;
+  run: App["run"];
+  several: boolean;
+  onClose: () => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => ref.current?.showModal(), []);
+  const [most, setMost] = useState(String(app.limits?.concurrency ?? ""));
+  const [rate, setRate] = useState(
+    String(app.limits?.requests_per_minute ?? ""),
+  );
+  const [failed, fail] = useState(false);
+  return (
+    <dialog ref={ref} aria-label={`Limits for ${app.name}`} onClose={onClose}>
+      <form
+        className="stack"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          const limits = {
+            concurrency: most ? Number(most) : null,
+            requests_per_minute: rate ? Number(rate) : null,
+          };
+          if (await run("limits", { id: app.id, limits })) onClose();
+          else fail(true);
+        }}
+      >
+        <h2 className="title">Limits for {app.name}</h2>
+        <p className="muted">
+          Leave a field empty for no limit. Requests over a limit get a 429
+          reply.
+          {several &&
+            " Each machine counts the requests it receives, so the key can use this much on every machine."}
+        </p>
+        <Field label="Requests at once">
+          <input
+            className="in"
+            type="number"
+            min={1}
+            max={1024}
+            step={1}
+            value={most}
+            onChange={(e) => setMost(e.target.value)}
+          />
+        </Field>
+        <Field label="Requests a minute">
+          <input
+            className="in"
+            type="number"
+            min={1}
+            max={100000}
+            step={1}
+            value={rate}
+            onChange={(e) => setRate(e.target.value)}
+          />
+        </Field>
+        {failed && (
+          <p className="bad" role="alert">
+            The limits weren’t saved.
+          </p>
+        )}
+        <div className="row" style={{ justifyContent: "flex-end" }}>
+          <Button onClick={onClose}>Cancel</Button>
+          <Button type="submit" variant="primary">
+            Save limits
+          </Button>
+        </div>
+      </form>
+    </dialog>
+  );
+}
+
+function Keys({ run, tick, peers }: App) {
+  const [apps, set] = useState<Data[]>([]);
+  const [name, type] = useState("");
+  const [saves, allow] = useState(false);
+  const [issued, reveal] = useState<{ name: string; key: string }>();
+  const [target, ask] = useState<Data>();
+  const [limiting, limit] = useState<Data>();
+  useEffect(() => {
+    call("applications")
+      .then(set)
+      .catch(() => {});
+  }, [tick]);
+  const away = peers.filter((p) => !p.online).map((p) => short(p.id));
+  return (
+    <Section
+      title="Application keys"
+      note="Give each app its own key. Apps can’t see each other’s chats or memories."
+    >
+      <div className="stack wide">
+        <table>
+          <thead>
+            <tr>
+              <th style={{ width: "24%" }}>Application</th>
+              <th style={{ width: "14%" }}>ID</th>
+              <th style={{ width: "22%" }}>Saving</th>
+              <th style={{ width: "20%" }}>Limits</th>
+              <td style={{ width: "20%" }} />
+            </tr>
+          </thead>
+          <tbody>
+            {apps.map((a) => (
+              <tr key={a.id}>
+                <th scope="row" className="wrap">
+                  {a.name}
+                </th>
+                <td className="code muted">{short(a.id)}</td>
+                <td>{a.state ? "Chats and memory" : "Nothing is saved"}</td>
+                <td>{limitText(a.limits)}</td>
+                <td className="end">
+                  {a.name === "Desktop" ? (
+                    <span className="muted">This app</span>
+                  ) : (
+                    <>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        aria-label={"Limits for " + a.name}
+                        onClick={() => limit(a)}
+                      >
+                        Limits
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        aria-label={"Revoke " + a.name}
+                        onClick={() => ask(a)}
+                      >
+                        Revoke
+                      </Button>
+                    </>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <form
+          className="row"
+          style={{ columnGap: 16 }}
+          onSubmit={async (e) => {
+            e.preventDefault();
+            const label = name.trim();
+            if (!label) return;
+            const r = await run("issue", { name: label, state: saves });
+            if (!r) return;
+            reveal({ name: label, key: r.key });
+            type("");
+            allow(false);
+          }}
+        >
+          <div style={{ flex: "1 1 180px" }}>
+            <input
+              className="in"
+              aria-label="Application name"
+              placeholder="Application name"
+              maxLength={128}
+              value={name}
+              onChange={(e) => type(e.target.value)}
+            />
+          </div>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={saves}
+              onChange={(e) => allow(e.target.checked)}
+            />
+            Let it save chats and memory
+          </label>
+          <Button type="submit" disabled={!name.trim()}>
+            Issue key
+          </Button>
+        </form>
+        {issued && (
+          <div className="stack">
+            <div>Copy the key for {issued.name} now. It’s shown only once.</div>
+            <div className="copybox">
+              <span className="code wrap" data-testid="key">
+                {issued.key}
+              </span>
+              <Copy text={issued.key} />
+            </div>
+          </div>
+        )}
+      </div>
+      {limiting && (
+        <Limits
+          app={limiting}
+          run={run}
+          several={peers.length > 1}
+          onClose={() => limit(undefined)}
+        />
+      )}
+      {target && (
+        <Confirm
+          title={`Revoke the key for ${target.name}?`}
+          keep="Keep key"
+          action="Revoke key"
+          onClose={() => ask(undefined)}
+          onConfirm={async () => {
+            await run("revoke", { id: target.id });
+            ask(undefined);
+          }}
+        >
+          This machine refuses the key straight away.
+          {peers.length > 1 && " Other peers refuse it after their next sync"}
+          {away.length > 0 &&
+            `, so ${list(away)} will accept it until ${away.length === 1 ? "it reconnects" : "they reconnect"}`}
+          {peers.length > 1 && "."}
+        </Confirm>
+      )}
+    </Section>
+  );
+}
+
+function Machine({
+  run,
+  status,
+  theme,
+  paint,
+}: App & { theme: string; paint: (theme: string) => void }) {
+  const [url, address] = useState<string>(status.endpoint);
+  const [learn, extract] = useState<boolean>(status.options.extract);
+  const [managed, know] = useState(true);
+  const [saving, wait] = useState(false);
+  useEffect(() => {
+    call("daemon").then((d) => know(d.managed));
+  }, [status]);
+  const shaped = /^https:\/\/[a-z0-9.-]+:[0-9]+$/i.test(url);
+  const same = url === status.endpoint && learn === status.options.extract;
+  return (
+    <Section
+      title="This machine"
+      note={
+        managed
+          ? "Saving restarts the local daemon. Deployed models keep running."
+          : "This daemon wasn’t started by the app. Change its JSON configuration and restart it there."
+      }
+    >
+      <div className="stack wide">
+        <div className="stack tight">
+          <label className="label" htmlFor="address">
+            Address other peers use
+          </label>
+          <input
+            id="address"
+            className="in code"
+            value={url}
+            readOnly={!managed}
+            onChange={(e) => address(e.target.value.trim())}
+          />
+          <span
+            className={!shaped ? "bad" : LOCAL.test(url) ? "warn" : "muted"}
+          >
+            {!shaped
+              ? "Use an HTTPS address with a port, such as https://192.168.1.20:9092."
+              : LOCAL.test(url)
+                ? "Other machines can’t reach this address, so they can’t pair with this one."
+                : "Use a fixed address on a network you trust."}
+          </span>
+        </div>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={learn}
+            disabled={!managed}
+            onChange={(e) => extract(e.target.checked)}
+          />
+          Learn memories from saved chats
+        </label>
+        {managed && (
+          <div className="row">
+            <Button
+              disabled={!shaped || same || saving}
+              onClick={async () => {
+                wait(true);
+                await run("configure", {
+                  advertise: url,
+                  peer_bind: LOCAL.test(url) ? "127.0.0.1" : "0.0.0.0",
+                  extract: learn,
+                });
+                wait(false);
+              }}
+            >
+              {saving ? "Restarting" : "Save and restart"}
+            </Button>
+          </div>
+        )}
+        <div style={{ maxWidth: 240 }}>
+          <Field label="Theme">
+            <select
+              className="in"
+              value={theme}
+              onChange={(e) => paint(e.target.value)}
+            >
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </Field>
+        </div>
+      </div>
+    </Section>
+  );
+}
+
+function Diagnostics({ status, online }: App) {
+  return (
+    <Section
+      title="Diagnostics"
+      note="What each peer needs before it can install SGLang."
+    >
+      <table>
+        <thead>
+          <tr>
+            <th style={{ width: "24%" }}>Peer</th>
+            <th style={{ width: "40%" }}>CUDA toolkit</th>
+            <th style={{ width: "36%" }}>Source builds</th>
+          </tr>
+        </thead>
+        <tbody>
+          {online.map((p) => {
+            const native = p.hardware?.native;
+            const missing: string[] = native?.source_tools_missing ?? [];
+            return (
+              <tr key={p.id}>
+                <th scope="row" className="code">
+                  {short(p.id)}
+                </th>
+                <td>
+                  {native?.cuda ? (
+                    <span className="numeric">{native.cuda}</span>
+                  ) : native?.error ? (
+                    <span className="warn">{toolkitFix(native.error)}</span>
+                  ) : (
+                    <span className="muted">Checking</span>
+                  )}
+                </td>
+                <td>
+                  {!native ? (
+                    <span className="muted">Checking</span>
+                  ) : missing.length ? (
+                    <span className="warn">Needs {list(missing)}</span>
+                  ) : (
+                    "Ready"
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <div>
+        <Copy
+          ghost
+          label="Copy full status as JSON"
+          text={JSON.stringify(status, null, 2)}
+        />
+      </div>
+    </Section>
+  );
+}
+
+export function Settings(
+  app: App & { theme: string; paint: (theme: string) => void },
+) {
+  return (
+    <div className="page">
+      <h1 className="title">Settings</h1>
+      <Pair {...app} />
+      <Members {...app} />
+      <Keys {...app} />
+      <Machine {...app} />
+      <Diagnostics {...app} />
+    </div>
+  );
+}

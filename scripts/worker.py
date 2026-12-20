@@ -1,0 +1,1240 @@
+"""Unprivileged provisioning helper. Invoked by Runtime using one private job file."""
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import cards
+import diagnostics
+import downloads
+import native
+import provisioning
+
+PROFILES = json.loads(
+    (Path(__file__).resolve().parents[1] / "profiles/models.json").read_text()
+)
+
+
+def command(*argv, timeout=1800, env=None):
+    native.stopped()
+    return subprocess.run(
+        argv, check=True, capture_output=True, text=True, timeout=timeout, env=env
+    ).stdout.strip()
+
+
+def read_deployment(path, key):
+    """A saved deployment, to launch with the key the daemon gave this job."""
+    spec = json.loads(path.read_text())
+    spec.pop("key", None)
+    if key:
+        spec["key"] = key
+    return spec
+
+
+def save_deployment(path, spec):
+    # The key stays with the daemon, which sends it with each job.
+    path.write_text(json.dumps({k: v for k, v in spec.items() if k != "key"}))
+
+
+def refuses_anonymous(url):
+    """Whether the server at url refuses a request that carries no key."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url + "/v1/models", timeout=5):
+            return False
+    except urllib.error.HTTPError as exc:
+        return exc.code in (401, 403)
+
+
+def gpu_topology(output, gpus):
+    """Parse the driver matrix without guessing links for missing devices."""
+    output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    rows = [line.split() for line in output.splitlines() if line.strip()]
+    start = next(
+        (i for i, row in enumerate(rows) if "CPU" in row and "Affinity" in row), None
+    )
+    if start is None:
+        return
+    header = rows[start]
+    width = header.index("CPU")
+    cards_by_label = {f"GPU{gpu['index']}": gpu for gpu in gpus}
+    nic_names = dict(re.findall(r"^\s*(NIC\d+):\s*([^\s]+)", output, re.MULTILINE))
+    for row in rows[start + 1 :]:
+        if row[0] not in cards_by_label or len(row) <= width + 1:
+            continue
+        device = cards_by_label[row[0]]
+        device["links"] = [
+            {"device": nic_names.get(label, label), "link": link}
+            for label, link in zip(header[:width], row[1 : width + 1])
+            if label != row[0] and re.fullmatch(r"NV\d+|PIX|PXB|PHB|NODE|SYS", link)
+        ]
+        device["cpu_affinity"] = row[width + 1]
+        if len(row) > width + 2 and row[width + 2].isdigit():
+            device["numa_node"] = int(row[width + 2])
+
+
+# Host details that rarely change. The monitor copies them from its last full sample.
+STEADY = ("arch", "docker", "rdma", "rdma_ports", "native")
+# GPU details that only change with the hardware.
+WIRING = ("links", "cpu_affinity", "numa_node")
+
+
+def hardware(previous=None):
+    """Host and GPU state. Given an earlier sample, only memory and GPU readings are
+    measured again, and the rest is copied from it."""
+    spark = platform.machine() == "aarch64"
+    stats = {
+        "arch": platform.machine(),
+        "unified": spark,
+        "gpus": [],
+    }
+    if previous:
+        stats.update({k: previous[k] for k in STEADY if k in previous})
+    else:
+        steady(stats)
+    mem = {
+        s.split(":")[0]: int(s.split()[1]) // 1024
+        for s in Path("/proc/meminfo").read_text().splitlines()
+        if ":" in s
+    }
+    stats.update(ram_mib=mem["MemTotal"], available_mib=mem["MemAvailable"])
+    try:
+        fields = "index,name,memory.total,memory.free,utilization.gpu"
+        try:
+            output = command(
+                "nvidia-smi",
+                "--query-gpu=" + fields + ",uuid,pci.bus_id,compute_cap",
+                "--format=csv,noheader,nounits",
+                timeout=4,
+            )
+        except subprocess.CalledProcessError:
+            output = command(
+                "nvidia-smi",
+                "--query-gpu=" + fields,
+                "--format=csv,noheader,nounits",
+                timeout=4,
+            )
+        for row in output.splitlines():
+            columns = [x.strip() for x in row.split(",")]
+            if len(columns) < 5 or not columns[0].isdigit():
+                continue
+            idx, name, total, free, util, *extra = columns
+            compute = extra[2] if len(extra) >= 3 else ""
+            stats["gpus"].append(
+                {
+                    "index": int(idx),
+                    "name": name,
+                    **(
+                        {"uuid": extra[0], "pci_bus": extra[1]}
+                        if len(extra) >= 2
+                        else {}
+                    ),
+                    "total_mib": int(total) if total.isdigit() else 0,
+                    "free_mib": int(free) if free.isdigit() else 0,
+                    "util": int(util) if util.isdigit() else None,
+                    "sm": int(compute.replace(".", ""))
+                    if re.fullmatch(r"\d+\.\d", compute)
+                    else 0,
+                }
+            )
+        # The wiring is copied only while the same GPUs are present.
+        earlier = {
+            g["uuid"]: g for g in (previous or {}).get("gpus", []) if g.get("uuid")
+        }
+        present = [g.get("uuid") for g in stats["gpus"]]
+        if present and None not in present and set(present) == set(earlier):
+            for gpu in stats["gpus"]:
+                known = earlier[gpu["uuid"]]
+                gpu.update({k: known[k] for k in WIRING if k in known})
+        elif stats["gpus"]:
+            try:
+                gpu_topology(
+                    command("nvidia-smi", "topo", "-m", timeout=3), stats["gpus"]
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        # ARM64 servers can also host discrete accelerators.
+        if stats["gpus"]:
+            spark = spark and all("GB10" in g["name"] for g in stats["gpus"])
+            stats["unified"] = spark
+        stats["free_ratio"] = (
+            mem["MemAvailable"] / mem["MemTotal"]
+            if spark
+            else sum(x["free_mib"] for x in stats["gpus"])
+            / max(1, sum(x["total_mib"] for x in stats["gpus"]))
+        )
+    except (OSError, subprocess.SubprocessError):
+        stats["gpu_error"] = "NVIDIA driver unavailable"
+    return stats
+
+
+def steady(stats):
+    stats["docker"] = bool(shutil.which("docker"))
+    stats["rdma"] = False
+    try:
+        stats["rdma_ports"] = [
+            {"device": path.parents[2].name, "port": int(path.parent.name)}
+            for path in sorted(Path("/sys/class/infiniband").glob("*/ports/*/state"))
+            if path.read_text().split()[-1] == "ACTIVE"
+        ]
+        stats["rdma"] = bool(stats["rdma_ports"])
+    except OSError:
+        pass
+    stats["native"] = {
+        "uv_on_path": bool(shutil.which("uv")),
+        "source_tools_missing": [
+            k for k in ("git", "rustc", "cargo") if not shutil.which(k)
+        ],
+    }
+    try:
+        stats["native"]["cuda"] = native.detect(os.environ.copy())
+    except RuntimeError as exc:
+        stats["native"]["error"] = str(exc)
+
+
+def container_name(base, alias):
+    return "mc-" + hashlib.sha256(str(base).encode()).hexdigest()[:10] + "-" + alias
+
+
+def alive(spec, base):
+    """Whether a worker's server process is still running."""
+    if backend(spec) == "native":
+        return native.running(base / "models" / spec["id"])
+    name = container_name(base, spec["id"])
+    state = command("docker", "inspect", "-f", "{{.State.Running}}", name, timeout=5)
+    return state == "true"
+
+
+# Seconds between full hardware samples in the monitor.
+RESAMPLE = 300
+
+
+def monitor(base, requests=sys.stdin, replies=sys.stdout):
+    """Answer the daemon's periodic checks from one long-lived process, one JSON line
+    per request, until the daemon closes the pipe. A request names whether to sample
+    the hardware and which workers to check. Each check is true when the worker's
+    process runs and false when it doesn't or can't be checked."""
+    previous, sampled = None, 0.0
+    for line in requests:
+        request = json.loads(line)
+        reply = {"members": {}}
+        if request.get("hardware"):
+            try:
+                full = previous is None or time.monotonic() - sampled >= RESAMPLE
+                stats = hardware(None if full else previous)
+                if full:
+                    previous, sampled = stats, time.monotonic()
+                reply["hardware"] = {**stats, "disk_free": shutil.disk_usage(base).free}
+            except Exception as exc:  # noqa: BLE001 - the daemon keeps its last sample
+                reply["hardware_error"] = str(exc)
+        for spec in request.get("members", []):
+            try:
+                reply["members"][spec["id"]] = alive(spec, base)
+            except Exception:  # noqa: BLE001 - a failed check counts as exited
+                reply["members"][spec["id"]] = False
+        replies.write(json.dumps(reply) + "\n")
+        replies.flush()
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def safe_name(name):
+    if (
+        not re.fullmatch(r"[A-Za-z0-9_./+-]+", name)
+        or ".." in name
+        or name.startswith("/")
+    ):
+        raise ValueError("Invalid model filename")
+    return name
+
+
+def verify(folder):
+    manifest = json.loads((folder / "manifest.json").read_text())
+    for name, info in manifest["files"].items():
+        path = folder / "weights" / safe_name(name)
+        if path.stat().st_size != info["size"] or digest(path) != info["sha256"]:
+            raise ValueError("Model checksum mismatch: " + name)
+    for key, expected in manifest.get("parts", {}).items():
+        if verify(folder / "parts" / safe_name(key)) != expected:
+            raise ValueError("Dependency manifest mismatch")
+    return manifest
+
+
+def fetch(source, tmp, size, headers, name, tries=3, check=None):
+    """Download to tmp, resuming after dropped connections.
+
+    curl retries timeouts and some HTTP errors itself, but not a connection that
+    breaks during a transfer, which large weights on a slow link run into. Keep
+    resuming while each attempt makes progress."""
+    if size == 0:
+        tmp.write_bytes(b"")
+        return
+    stalled = 0
+    while True:
+        native.stopped()
+        if check:
+            check()
+        before = tmp.stat().st_size if tmp.exists() else 0
+        if before > size:
+            tmp.unlink()
+            before = 0
+        if before == size:
+            return
+        # curl reads the token from stdin, so it never appears in process listings.
+        params = [
+            "curl",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto",
+            "=https",
+            "--retry",
+            "4",
+            "--continue-at",
+            "-",
+            "--output",
+            str(tmp),
+            "--header",
+            "@-",
+            source,
+        ]
+        try:
+            header = "".join(f"{k}: {v}\n" for k, v in headers.items())
+            if not check:
+                subprocess.run(
+                    params, input=header, text=True, check=True, capture_output=True
+                )
+            else:
+                with subprocess.Popen(
+                    params,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ) as process:
+                    try:
+                        while True:
+                            try:
+                                _, stderr = process.communicate(
+                                    input=header, timeout=0.4
+                                )
+                                break
+                            except subprocess.TimeoutExpired:
+                                header = None
+                                check()
+                        if process.returncode:
+                            raise subprocess.CalledProcessError(
+                                process.returncode, params, stderr=stderr
+                            )
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.communicate()
+            return
+        except subprocess.CalledProcessError as exc:
+            grew = tmp.exists() and tmp.stat().st_size > before
+            stalled = 0 if grew else stalled + 1
+            if stalled >= tries:
+                lines = (exc.stderr or "").strip().splitlines()
+                detail = re.sub(r"https?://\S+", "[url]", lines[-1] if lines else "")
+                retry = "Resume" if check else "Deploy again"
+                raise RuntimeError(
+                    f"Downloading {name} failed: {detail or f'curl exited with {exc.returncode}'}. "
+                    f"{retry} to continue from where it stopped."
+                ) from exc
+            delay = 2 if grew else 5 * stalled
+            if not check:
+                time.sleep(delay)
+            else:
+                for _ in range(delay * 4):
+                    check()
+                    time.sleep(0.25)
+
+
+def snapshot(
+    repo,
+    revision,
+    folder,
+    *,
+    gguf=None,
+    tokenizer=False,
+    extra=False,
+    check=None,
+    inspected=None,
+):
+    if check:
+        check()
+    if inspected is None:
+        meta = cards.metadata(repo, revision)
+        rev = meta["sha"]
+        items = list(
+            provisioning.files_for(
+                repo, meta["siblings"], gguf=gguf, tokenizer=tokenizer, extra=extra
+            )
+        )
+    else:
+        # Reuse the pinned file list and hashes from admission or disk planning.
+        rev = inspected["revision"]
+        cards.check(rev == revision, "Checkpoint revision changed after inspection")
+        items = list(inspected["files"].values())
+    headers = cards.headers()
+    manifest = {"repo": repo, "revision": rev, "files": {}}
+    marker = folder / "revision"
+    if marker.exists() and marker.read_text() != rev:
+        folder.rename(folder.with_name(folder.name + "-partial-" + str(time.time_ns())))
+    folder.mkdir(parents=True, exist_ok=True)
+    marker.write_text(rev)
+    # The desktop app compares the weights that have arrived with this size.
+    native.write_record(
+        folder / "download.json", {"bytes": sum(item["size"] for item in items)}
+    )
+    weights = folder / "weights"
+    for item in items:
+        name = item["rfilename"]
+        if check:
+            check()
+        path = weights / safe_name(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".part")
+        expected = item.get("lfs", {}).get("sha256")
+        if not path.exists() or path.stat().st_size != item["size"]:
+            source = f"https://huggingface.co/{repo}/resolve/{rev}/{name}"
+            fetch(
+                source,
+                tmp,
+                item["size"],
+                headers,
+                name,
+                **({"check": check} if check else {}),
+            )
+            tmp.replace(path)
+        h = digest(path)
+        if expected:
+            valid = expected == h
+        else:
+            # Git tracks small files by the SHA-1 of a length-prefixed blob.
+            valid = (
+                hashlib.sha1(
+                    f"blob {path.stat().st_size}\0".encode() + path.read_bytes()
+                ).hexdigest()
+                == item["blobId"]
+            )
+        if not valid or path.stat().st_size != item["size"]:
+            path.unlink()
+            raise ValueError("Model checksum mismatch: " + name)
+        manifest["files"][name] = {"size": item["size"], "sha256": h}
+    if gguf:
+        cards.check(gguf in manifest["files"], "GGUF file not found at this revision")
+    elif tokenizer:
+        cards.check(
+            "config.json" in manifest["files"]
+            and any(
+                n.startswith(("tokenizer.", "vocab.", "spiece."))
+                for n in manifest["files"]
+            ),
+            "Expected a tokenizer and config.json",
+        )
+    elif not any(
+        n.endswith((".safetensors", ".bin", ".pt", ".pth")) for n in manifest["files"]
+    ):
+        raise ValueError("Expected a safetensors checkpoint")
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+    return manifest
+
+
+def backend(spec):
+    # Existing worker records and CLI scripts with an image remain Docker deployments.
+    method = spec.get("runtime", "docker" if "image" in spec else "native")
+    if method not in ("native", "docker"):
+        raise ValueError("Expected native or docker runtime")
+    return method
+
+
+def validate_layout(spec):
+    gpus = spec["gpus"]
+    if (
+        not gpus
+        or any(type(x) is not int or x < 0 for x in gpus)
+        or len(set(gpus)) != len(gpus)
+    ):
+        raise ValueError("Invalid GPU selection")
+    rank, nodes = spec.get("rank", 0), spec.get("nodes", 1)
+    if not 0 <= rank < nodes:
+        raise ValueError("Invalid group rank")
+    if (
+        not isinstance(spec.get("pp", 1), int)
+        or spec.get("pp", 1) < 1
+        or (len(gpus) * nodes) % spec.get("pp", 1)
+    ):
+        raise ValueError("Invalid parallel layout")
+
+
+def server_args(spec, weights, container=False, checkpoint=None):
+    validate_layout(spec)
+    rank, nodes = spec.get("rank", 0), spec.get("nodes", 1)
+    mapped = container and nodes == 1
+    arm = platform.machine() == "aarch64"
+    spark_oss = arm and not container and spec["profile"] == "gpt-oss"
+    args = [
+        "--model-path",
+        str(weights),
+        "--served-model-name",
+        spec["id"],
+        "--host",
+        "0.0.0.0" if mapped else "127.0.0.1",
+        "--port",
+        "30000" if mapped else str(spec["port"]),
+        "--enable-cache-report",
+        # Warnings and errors only, so the server log stays small while it serves.
+        "--log-level",
+        "warning",
+        "--mem-fraction-static",
+        "0.91" if spark_oss else ("0.73" if arm else "0.84"),
+        "--tp-size",
+        str(len(spec["gpus"]) * nodes // spec.get("pp", 1)),
+        "--pp-size",
+        str(spec.get("pp", 1)),
+    ]
+    if nodes > 1:
+        args += [
+            "--nnodes",
+            str(nodes),
+            "--node-rank",
+            str(rank),
+            "--dist-init-addr",
+            spec["rendezvous"],
+            # A cold peer can still be compiling while rank zero is waiting.
+            "--dist-timeout",
+            str(spec.get("startup_seconds", 900)),
+        ]
+    if spec["profile"] == "card":
+        card = spec["card"]
+        family = card["family"]
+        if family in cards.SPECIAL:
+            flags = [
+                "--model-path",
+                str(weights),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(spec["port"]),
+            ]
+            if family in cards.OMNI:
+                if spec.get("omni_text_only"):
+                    flags.append("--text-only")
+                return flags + ["--model-name", spec["id"]]
+            return flags + [
+                "--num-gpus",
+                str(len(spec["gpus"])),
+                "--served-model-name",
+                spec["id"],
+                "--output-path",
+                str(Path(weights).parent / "outputs"),
+            ]
+        parts = Path(weights).parent / "parts"
+        args += ["--model-impl", card["implementation"]]
+        tuning = spec.get("tuning", {})
+        if family in provisioning.TUNABLE and "context_length" in tuning:
+            context, concurrency = tuning["context_length"], tuning["concurrency"]
+            args += [
+                "--context-length",
+                str(context),
+                "--max-running-requests",
+                str(concurrency),
+                "--max-total-tokens",
+                str(context * concurrency),
+            ]
+        elif card["repo"] == PROFILES["qwen3-small"]["repo"] and family == "llm":
+            args += [
+                "--context-length",
+                "8192",
+                "--max-total-tokens",
+                "32768",
+                "--max-running-requests",
+                "8",
+            ]
+        quant = card["quantization"]
+        if quant == "gguf":
+            args[1] = str(Path(weights) / card["gguf"])
+            args += [
+                "--load-format",
+                "gguf",
+                "--tokenizer-path",
+                str(parts / "tokenizer/weights"),
+            ]
+        if quant not in ("auto", "int4", "awq", "gptq"):
+            args += ["--quantization", quant]
+        args += provisioning.kernel_args(quant, checkpoint)
+        if family == "diffusion-language":
+            args += ["--dllm-algorithm", card["dllm"]]
+        if family == "embedding":
+            args += ["--is-embedding"]
+        if card.get("adapters"):
+            args += ["--enable-lora", "--lora-paths"]
+            args += [
+                f"{key}={parts / ('adapter-' + key) / 'weights'}"
+                for key in card["adapters"]
+            ]
+            if card["max_rank"]:
+                args += ["--max-lora-rank", str(card["max_rank"])]
+        if card.get("draft"):
+            args.append("--enable-metrics")
+            draft = card["parts"][card["draft"]]
+            args += [
+                "--speculative-algorithm",
+                draft["algorithm"],
+                "--speculative-draft-model-path",
+                str(parts / "draft/weights"),
+            ]
+            if quant != "auto":
+                # A target's explicit quantizer should not be applied to a full-precision draft.
+                args += ["--speculative-draft-model-quantization", "unquant"]
+    else:
+        args += PROFILES[spec["profile"]]["args"]
+    if spark_oss:
+        # On GB10, private pages from mapped shards compete with CUDA for
+        # the same RAM. Bound both staging and the post-load KV allocation.
+        args += [
+            "--max-running-requests",
+            "8",
+            "--max-total-tokens",
+            "147456",
+            "--chunked-prefill-size",
+            "4096",
+            "--model-loader-extra-config",
+            '{"enable_multithread_load":false,"num_threads":1}',
+            "--weight-loader-disable-mmap",
+            "--weight-loader-drop-cache-after-load",
+        ]
+    return args
+
+
+def docker_args(spec, root, name, checkpoint=None):
+    validate_layout(spec)
+    gpus, nodes = spec["gpus"], spec.get("nodes", 1)
+    args = [
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--gpus",
+        '"device=' + ",".join(map(str, gpus)) + '"',
+        "--ipc",
+        "host",
+        "--log-driver",
+        "json-file" if spec.get("card") else "none",
+        "--restart",
+        "unless-stopped",
+        "-e",
+        "HF_HUB_OFFLINE=1",
+        "-e",
+        "HF_HUB_DISABLE_TELEMETRY=1",
+        "-v",
+        str(root / "weights") + ":/weights:ro",
+    ]
+    if spec.get("card"):
+        args += ["--log-opt", "max-size=1m", "--log-opt", "max-file=2"]
+    if spec.get("card", {}).get("parts") or spec.get("card", {}).get("tokenizer"):
+        args += ["-v", str(root / "parts") + ":/parts:ro"]
+    if nodes == 1:
+        args += ["-p", f"127.0.0.1:{spec['port']}:30000"]
+    else:
+        args += ["--network", "host"]
+    entry = ["-m", "sglang.launch_server"]
+    if spec.get("key"):
+        # Docker copies MC_WORKER_KEY from its own environment, so the key isn't
+        # in this command line.
+        launcher = Path(__file__).resolve().with_name("serve.py")
+        args += ["-e", "MC_WORKER_KEY", "-v", f"{launcher}:/mindcluster/serve.py:ro"]
+        entry = ["/mindcluster/serve.py", "api-key", *entry]
+    return (
+        args
+        + ["--entrypoint", "python3", spec["image"], *entry]
+        + server_args(spec, "/weights", True, checkpoint)
+    )
+
+
+def stop_worker(spec, folder, name):
+    if backend(spec) == "native":
+        native.stop(folder)
+    else:
+        command("docker", "rm", "-f", name)
+
+
+def compute_capability(gpus):
+    """The lowest compute capability of these GPUs, such as 89 for 8.9, or 0."""
+    try:
+        output = command(
+            "nvidia-smi",
+            "--query-gpu=index,compute_cap",
+            "--format=csv,noheader",
+            timeout=4,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    found = {}
+    for line in output.splitlines():
+        index, _, cap = (column.strip() for column in line.partition(","))
+        if index.isdigit() and re.fullmatch(r"\d+\.\d", cap):
+            found[int(index)] = int(cap.replace(".", ""))
+    values = [found.get(gpu, 0) for gpu in gpus]
+    return min(values) if values and all(values) else 0
+
+
+def read_json(path):
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def checkpoint_kernel(spec, weights):
+    """What kernel_args needs to choose an AWQ kernel for this launch."""
+    card = spec.get("card") or {}
+    if spec.get("profile") != "card" or card.get("family") in cards.SPECIAL:
+        return None
+    config = read_json(weights / "config.json") or {}
+    settings = provisioning.quantization_settings(config)
+    method = isinstance(settings, dict) and settings.get("quant_method")
+    if card.get("quantization") != "awq" and str(method).lower() != "awq":
+        return None
+    # AutoAWQ checkpoints made before Transformers support keep a separate file.
+    separate = read_json(weights / "quant_config.json") or read_json(
+        weights / "quantize_config.json"
+    )
+    return {
+        "settings": settings,
+        "separate": separate,
+        "sm": compute_capability(spec.get("gpus", [])),
+    }
+
+
+def launch(spec, folder, name):
+    proc = None
+    try:
+        if spec.get("card", {}).get("family") == "omni":
+            config_path = folder / "weights/config.json"
+            config = (
+                json.loads(config_path.read_text()) if config_path.is_file() else {}
+            )
+            spec["omni_text_only"] = (
+                config.get("model_type") == "qwen3_omni_moe"
+                and config.get("enable_audio_output") is False
+            )
+        checkpoint = checkpoint_kernel(spec, folder / "weights")
+        # A server must not start without the cleanup below.
+        with native.shielded():
+            if backend(spec) == "docker":
+                env = {**os.environ, "MC_WORKER_KEY": spec["key"]}
+                command(
+                    *docker_args(spec, folder, name, checkpoint),
+                    env=env if spec.get("key") else None,
+                )
+            else:
+                flags = server_args(spec, folder / "weights", False, checkpoint)
+                proc = native.spawn(spec, folder, flags)
+        for _ in range(spec.get("startup_seconds", 900)):
+            native.stopped()
+            alive = (
+                proc.poll() is None
+                if proc
+                else command("docker", "inspect", "-f", "{{.State.Running}}", name)
+                == "true"
+            )
+            if not alive:
+                reason = native.last_error(folder) if proc else ""
+                raise RuntimeError(
+                    f"Worker exited during startup: {reason}"
+                    if reason
+                    else "Worker exited during startup. Check CUDA and model compatibility."
+                )
+            if spec.get("rank", 0) > 0:
+                spec["state"] = "member"
+                return
+            try:
+                with urllib.request.urlopen(
+                    spec["url"] + "/health", timeout=2
+                ) as response:
+                    ready = response.status == 200
+            except OSError:
+                ready = False
+            if ready:
+                if spec.get("key") and not refuses_anonymous(spec["url"]):
+                    raise RuntimeError(
+                        "Worker accepted a request without its key. "
+                        "Any local account could use it."
+                    )
+                spec["state"] = "ready"
+                return
+            time.sleep(1)
+        raise RuntimeError("SGLang readiness timeout")
+    except Exception:
+        with native.shielded():
+            if proc:
+                native.stop(folder)
+                proc.wait(timeout=5)
+            elif backend(spec) == "docker":
+                # Don't leave a server running that failed its checks.
+                subprocess.run(
+                    ["docker", "rm", "-f", name], check=False, capture_output=True
+                )
+        raise
+
+
+def fetch_part(card, key, folder, check=None, inspected=None):
+    """Download one checkpoint of a card into folder and check it fits the card."""
+    selection = cards.checkpoints(card)[key]
+    manifest = snapshot(
+        selection["repo"],
+        selection["revision"],
+        folder,
+        gguf=selection["gguf"],
+        tokenizer=selection["tokenizer"],
+        extra=selection["extra"],
+        check=check,
+        inspected=inspected,
+    )
+    if key == "target" and card["quantization"] == "int4":
+        config_path = folder / "weights/config.json"
+        cards.check(config_path.is_file(), "INT4 requires a checkpoint config.json")
+        provisioning.check_int4(json.loads(config_path.read_text()))
+    if key.startswith("adapter-"):
+        config_path = folder / "weights/adapter_config.json"
+        cards.check(config_path.is_file(), "Missing adapter_config.json for " + key)
+        provisioning.check_adapter(card, json.loads(config_path.read_text()))
+    return manifest
+
+
+def link_snapshot(source, folder):
+    """Install a verified cached checkpoint as hard links, without copying weights."""
+    manifest = verify(source)
+    folder.mkdir(parents=True, exist_ok=True)
+    weights = folder / "weights"
+    if weights.exists():
+        shutil.rmtree(weights)
+    shutil.copytree(source / "weights", weights, copy_function=os.link)
+    # Small records are copied, so later writes in the stage never reach the cache.
+    for name in ("revision", "manifest.json"):
+        shutil.copyfile(source / name, folder / name)
+    return manifest
+
+
+def prepare_card(card, stage, check=None, metadata=None, cached=None):
+    """Assemble a card's checkpoints in stage, linking the parts in `cached`."""
+    metadata, cached = metadata or {}, cached or {}
+    sources = provisioning.sources_for(card)
+    manifest, parts = None, {}
+    roots = provisioning.layout(stage, cards.checkpoints(card))
+    for key, folder in roots.items():
+        if key in cached:
+            result = link_snapshot(cached[key], folder)
+        else:
+            result = fetch_part(card, key, folder, check, metadata.get(key))
+        if key == "target":
+            manifest = result
+            card["revision"] = result["revision"]
+        else:
+            parts[key] = result
+            sources[key]["revision"] = result["revision"]
+    manifest = {**manifest, "parts": parts}
+    native.write_record(stage / "manifest.json", manifest)
+    return manifest
+
+
+def download_card(base, request):
+    card = cards.catalog(base, {**request, "action": "resolve"})
+    cards.check(card["family"] not in cards.AUXILIARY, "Download the target card")
+    cache_download(base, card)
+    return cards.catalog(base, {})
+
+
+def cache_download(base, card, check=None, prepare=None):
+    """Download the checkpoints of a card that are not cached yet."""
+    paths = cards.cache_paths(base, card)
+    cards.check(paths, "Pin all checkpoint revisions before downloading")
+    (base / "hub").mkdir(exist_ok=True)
+    with contextlib.ExitStack() as held:
+        cached, missing = {}, {}
+        for key, path in paths.items():
+            lock = held.enter_context(path.with_suffix(".lock").open("a"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                if not path.is_dir():
+                    raise ValueError("This card is already downloading") from exc
+                # A deployment is using this finished part.
+                fcntl.flock(lock, fcntl.LOCK_SH)
+            (cached if path.is_dir() else missing)[key] = path
+        metadata = prepare(cached) if prepare else None
+        if not missing:
+            for path in cached.values():
+                verify(path)
+            return
+        partials = {key: path.with_suffix(".partial") for key, path in missing.items()}
+        if metadata is None:
+            metadata = provisioning.inspect(card, cached, download_only=True)
+            provisioning.disk_check(
+                base, provisioning.remaining_bytes(metadata, partials)
+            )
+        selections = cards.checkpoints(card)
+        for key, partial in partials.items():
+            manifest = fetch_part(card, key, partial, check, metadata.get(key))
+            if check:
+                check()
+            native.write_record(
+                partial / "source.json",
+                {
+                    "repo": selections[key]["repo"],
+                    "revision": selections[key]["revision"],
+                    "bytes": sum(info["size"] for info in manifest["files"].values()),
+                    "selection": selections[key],
+                },
+            )
+            partial.rename(missing[key])
+
+
+def remove_download(base, key):
+    cards.check(re.fullmatch("[a-f0-9]{64}", key), "Invalid cached checkpoint")
+    folder = base / "hub" / key
+    with folder.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if folder.is_dir():
+            retired = folder.with_suffix(".retired")
+            if retired.exists():
+                shutil.rmtree(retired)
+            folder.rename(retired)
+            shutil.rmtree(retired)
+    return cards.catalog(base, {})
+
+
+def card_stage(base, spec, card):
+    # Keyed on the checkpoints, so renaming a card keeps an interrupted download.
+    identity = json.dumps(cards.checkpoints(card), sort_keys=True)
+    return (
+        base
+        / "staging"
+        / (spec["id"] + "-" + hashlib.sha256(identity.encode()).hexdigest()[:16])
+    )
+
+
+def cached_parts(base, card):
+    """The card's checkpoints this peer has cached, by part."""
+    cards.migrate(base, [card])
+    paths = cards.cache_paths(base, card) or {}
+    return {k: p for k, p in paths.items() if (p / "manifest.json").is_file()}
+
+
+def stage_card(base, card, stage, metadata=None):
+    """Link cached checkpoints into stage without the Hub, and download the rest."""
+    metadata = metadata or {}
+    paths = cards.cache_paths(base, card) or {}
+    with contextlib.ExitStack() as held:
+        cached = {}
+        for key, path in paths.items():
+            if path.is_dir():
+                lock = held.enter_context(path.with_suffix(".lock").open("a"))
+                fcntl.flock(lock, fcntl.LOCK_SH)
+                if (path / "manifest.json").is_file():
+                    cached[key] = path
+                    continue
+            if "folder" in metadata.get(key, {}):
+                raise ValueError(
+                    "Cached weights were removed. Deploy again to download."
+                )
+        return prepare_card(card, stage, metadata=metadata, cached=cached)
+
+
+def worker(action, spec, base):
+    if action == "download-run":
+        downloads.run(base, spec["key"], cache_download)
+        return {"done": True}
+    if action == "cards":
+        request = spec.get("action", "list")
+        if request == "downloads":
+            return downloads.listing(base, spec.get("active", ""))
+        if request in ("start-download", "resume-download"):
+            return downloads.enqueue(base, spec)
+        if request in ("pause-download", "cancel-download"):
+            downloads.control(base, spec)
+            return downloads.listing(base, spec.get("active", ""))
+        if spec.get("action") == "download":
+            return download_card(base, spec)
+        if spec.get("action") == "remove-download":
+            return remove_download(base, spec["id"])
+        return cards.catalog(base, spec)
+    if action == "huggingface":
+        result = cards.huggingface(spec)
+        if spec.get("architecture") and "revision" in result:
+            repo = cards.source(spec)["repo"]
+            for filename in ("config.json", "model_index.json"):
+                config = provisioning.model_config(
+                    {"repo": repo},
+                    {"revision": result["revision"], "files": {filename: {}}},
+                    filename,
+                )
+                if isinstance(config, dict) and config:
+                    result.update(diagnostics.architecture(config))
+                    break
+        return result
+    if action == "card-plan":
+        card = cards.deployment(spec["card"])
+        cached = cached_parts(base, card)
+        peers = spec["peers"]
+        if len(cached) == len(cards.checkpoints(card)) and spec["local"] in peers:
+            peers[spec["local"]]["has_cache"] = True
+        return provisioning.plan(
+            card, provisioning.inspect(card, cached, spec=spec), spec, peers
+        )
+    if action == "validate-card":
+        return cards.deployment(spec)
+    if action == "hardware":
+        return {**hardware(), "disk_free": shutil.disk_usage(base).free}
+    alias = spec["id"]
+    # The daemon's key for this worker. A launch passes it to the server.
+    key = spec.get("key", "")
+    imported = base / "imports" / alias
+    if action == "verify":
+        return verify(imported)
+    name = container_name(base, alias)
+    folder = base / "models" / alias
+    previous = base / "previous" / alias
+    folder.parent.mkdir(exist_ok=True)
+    previous.parent.mkdir(exist_ok=True)
+    if action == "worker-details":
+        if spec["detail"] == "weights":
+            result = diagnostics.weights(folder, inspect=True)
+            rollback = diagnostics.weights(previous)
+            if rollback:
+                result["previous"] = rollback
+            return result
+        if spec["detail"] == "speculation":
+            return diagnostics.speculation(spec["port"])
+        container = name if backend(spec) == "docker" else None
+        path = base / "logs" / (alias + ".log")
+        return {
+            "startup": diagnostics.log(folder, container),
+            "failed_startup": diagnostics.tail(path),
+        }
+    if action == "member":
+        if not alive(spec, base):
+            raise RuntimeError("Worker exited")
+        return spec
+    if action == "stop":
+        with native.shielded():
+            stop_worker(spec, folder, name)
+        spec["state"] = "stopped"
+        return spec
+    host = hardware()
+    if not host["gpus"]:
+        raise ValueError(
+            "NVIDIA GPU unavailable. Check nvidia-smi and the NVIDIA driver."
+        )
+    if spec.get("card") and action in ("deploy", "start", "rollback"):
+        (base / "logs" / (alias + ".log")).unlink(missing_ok=True)
+    if action == "deploy":
+        card = spec.get("card")
+        if spec["profile"] == "card":
+            card = spec["card"] = cards.deployment(card)
+            profile = {"repo": card["repo"], "schema": False}
+        else:
+            profile = PROFILES[spec["profile"]]
+        spec["schema"] = profile["schema"]
+        validate_layout(spec)
+        spec["runtime"] = backend(spec)
+        if card:
+            cached = cached_parts(base, card)
+            metadata, config, draft = provisioning.inspect(card, cached, spec=spec)
+            if card.get("media_kind") == "auto":
+                task = metadata["target"].get("task")
+                if task in (
+                    "text-to-image",
+                    "image-to-image",
+                    "text-to-video",
+                    "image-to-video",
+                    "video-to-video",
+                ):
+                    spec["media_kind"] = task.rsplit("-", 1)[-1]
+            settings = provisioning.tuning(card, config, spec.get("tuning", {}))
+            current = provisioning.evaluate(
+                card,
+                metadata,
+                config,
+                draft,
+                settings,
+                host,
+                spec["gpus"],
+                spec["runtime"],
+                spec.get("install", "auto"),
+                spec.get("replacing_live", False),
+            )
+            cards.check(not current["errors"], " ".join(current["errors"]))
+            stage = card_stage(base, spec, card)
+            provisioning.disk_check(
+                base,
+                provisioning.remaining_bytes(
+                    metadata, provisioning.layout(stage, metadata)
+                ),
+            )
+            provisioning.pin_revisions(card, metadata)
+            if "tuning" in spec:
+                spec["tuning"] = settings
+                spec["capacity"] = settings.get("concurrency", spec["capacity"])
+        if spec["runtime"] == "native":
+            if "image" in spec:
+                raise ValueError("An image requires the Docker runtime")
+            spec["environment"] = native.prepare(base, spec)
+            spec["sglang_version"] = spec["environment"]["version"]
+            native.prepare_kernels(base, spec)
+        else:
+            image = spec.get("image", "lmsysorg/sglang:latest-cu130")
+            if not re.fullmatch(
+                r"lmsysorg/sglang(:[a-zA-Z0-9._-]+|@sha256:[0-9a-f]{64})", image
+            ):
+                raise ValueError("Use a tagged or digest-pinned SGLang image")
+            command("docker", "pull", image)
+            spec["image"] = command(
+                "docker", "image", "inspect", "-f", "{{index .RepoDigests 0}}", image
+            )
+        if spec.get("import", False):
+            cards.check(not card, "Model cards require Hub provisioning")
+            stage = imported
+            manifest = verify(stage)
+            if manifest["repo"] != profile["repo"]:
+                raise ValueError("Profile mismatch")
+        else:
+            revision = spec.get("revision", "main")
+            if not card:
+                identity = profile["repo"] + revision
+                stage = (
+                    base
+                    / "staging"
+                    / (alias + "-" + hashlib.sha256(identity.encode()).hexdigest()[:16])
+                )
+            manifest = (
+                stage_card(base, card, stage, metadata)
+                if card
+                else snapshot(profile["repo"], revision, stage)
+            )
+        spec["revision"] = manifest["revision"]
+        save_deployment(stage / "deployment.json", spec)
+    elif action == "rollback":
+        stage = previous
+        verify(stage)
+        spec = read_deployment(stage / "deployment.json", key)
+    else:
+        verify(folder)
+        spec = read_deployment(folder / "deployment.json", key)
+        launch(spec, folder, name)
+        return spec
+    backup = base / "staging" / (alias + "-retired")
+    backup.parent.mkdir(exist_ok=True)
+    if backup.exists():
+        raise RuntimeError(
+            "Previous deployment interrupted. Inspect staging before continuing."
+        )
+    native.stopped()
+    # Swapping folders must finish once begun, or staging blocks the next deployment.
+    with native.shielded():
+        had_old = folder.exists()
+        if had_old:
+            old_spec = read_deployment(folder / "deployment.json", key)
+            stop_worker(old_spec, folder, name)
+            folder.rename(backup)
+    try:
+        with native.shielded():
+            stage.rename(folder)
+        launch(spec, folder, name)
+    except Exception as exc:
+        with native.shielded():
+            if spec.get("card"):
+                try:
+                    log = diagnostics.log(
+                        folder, name if backend(spec) == "docker" else None
+                    )
+                    if log:
+                        path = base / "logs" / (alias + ".log")
+                        path.parent.mkdir(exist_ok=True)
+                        path.write_text(log)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            if folder.exists() and backend(spec) == "docker":
+                subprocess.run(
+                    ["docker", "rm", "-f", name], check=False, capture_output=True
+                )
+            if folder.exists():
+                folder.rename(stage)
+            if had_old:
+                backup.rename(folder)
+        if had_old:
+            # The daemon drained this worker before the swap. Report the state
+            # of the restarted deployment, including the failed upgrade reason.
+            launch(old_spec, folder, name)
+            old_spec["error"] = (
+                f"{failure_message(exc, action)}. Previous deployment restored."
+            )
+            return old_spec
+        raise
+    with native.shielded():
+        if had_old:
+            if previous.exists():
+                shutil.rmtree(previous)
+            backup.rename(previous)
+    return spec
+
+
+def failure_message(exc, action):
+    if isinstance(exc, (ValueError, RuntimeError)):
+        return str(exc)
+    return type(exc).__name__ + " during " + action
+
+
+def answer(job, reply):
+    """Give the daemon the job's result. If the daemon has exited, nothing will read it,
+    so the job file is removed instead. It can hold a worker's key."""
+    if native.orphaned():
+        job.unlink(missing_ok=True)
+    else:
+        job.write_text(json.dumps(reply))
+
+
+def main(argv):
+    native.tether()
+    if argv[1] == "monitor":
+        # The daemon closes the pipe, or exits and signals this process.
+        with contextlib.suppress(native.Stopped, BrokenPipeError):
+            monitor(Path(argv[2]).parent)
+        sys.exit(0)
+    job = Path(argv[2])
+    try:
+        answer(job, worker(argv[1], json.loads(job.read_text()), job.parent))
+    except Exception as exc:  # noqa: BLE001 - return a sanitized error through the private job file
+        msg = failure_message(exc, argv[1])
+        invalid = argv[1] in (
+            "cards",
+            "validate-card",
+            "huggingface",
+        ) and isinstance(exc, (KeyError, ValueError, TypeError, AttributeError))
+        answer(job, {"error": msg, "invalid": invalid})
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

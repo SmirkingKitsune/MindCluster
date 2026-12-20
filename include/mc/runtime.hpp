@@ -1,0 +1,77 @@
+#pragma once
+#include "performance.hpp"
+#include <set>
+#include <sys/types.h>
+namespace mc {
+struct Runtime {
+    explicit Runtime(const Config &);
+    ~Runtime();
+    J status();
+    J history();
+    J plan(const J &peers, const J &request);
+    void observe(const J &worker, bool large, bool success, double elapsed, double first = -1,
+                 int output = 0, int bytes = 0, int input = 0, int cached = -1,
+                 int status = 0);
+    J manage(J);
+    J catalog(const string &action, const J &request);
+    J worker_details(const J &request);
+    void record_benchmark(const J &worker, J &sample);
+    static void deployment_defaults(J &);
+    static string replica_key(const J &worker);
+    J artifact(const J &);
+    void artifact_data(const J &, const WireSink &);
+    void transfer(const Client &, const string &);
+    void probe();
+    void confirm_member(const string &id, const string &group);
+    // Leave room for foreground work even when several peers target the same host.
+    static int admission_limit(int capacity, bool extraction) {
+        return extraction && capacity > 1 ? capacity / 2 : capacity;
+    }
+    J acquire(const string &, bool extraction = false);
+    J worker_snapshot(const string &);
+    void release(const string &);
+
+  private:
+    const Config &c;
+    Performance performance;
+    struct Activity {
+        string epoch = random_id();
+        string instance = random_id();
+        bool group_ready = false;
+        int64_t last = now();
+        int before = -1, peak = 0;
+        int64_t launched = 0;
+        J errors = J::array();
+    };
+    std::map<string, Activity> activity;
+    std::mutex mu;
+    J workers = J::object(), hw = J::object();
+    int64_t sampled_at = 0, started_at = now();
+    int64_t requests = 0, failures = 0, output_tokens = 0, first_samples = 0;
+    double first_total = 0;
+    std::set<string> missed_health;
+    string reservation;
+    int64_t reserved_until = 0;
+    // Lifecycle helpers by worker. A deploy, start or rollback runs alone. A stop or
+    // drain of another worker may run beside it.
+    std::map<string, std::jthread> tasks;
+    std::set<string> jobs; // workers whose helper is running now
+    std::mutex download_mu;
+    string active_download;
+    std::jthread download_task;
+    std::mutex kids_mu;
+    std::set<pid_t> kids; // helper processes running now
+    // The long-lived helper that answers the monitor's checks. Only the monitor thread
+    // uses it, and the helper stops when that thread exits.
+    struct Monitor {
+        pid_t pid = -1;
+        int to = -1, from = -1;
+        string unread;
+    } helper;
+    J ask_monitor(const J &request, int timeout_ms);
+    void close_monitor(bool force);
+    J invoke(const string &, J);
+    J change(J);
+    void persist();
+};
+} // namespace mc

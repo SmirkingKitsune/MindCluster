@@ -1,0 +1,27 @@
+{
+  "name": "mindcluster-desktop",
+  "version": "0.2.0",
+  "private": true,
+  "main": "main.cjs",
+  "scripts": {
+    "build": "tsc --noEmit && esbuild src/index.tsx --bundle --outfile=dist/app.js --minify",
+    "start": "electron .",
+    "test": "node test.cjs",
+    "test:unit": "node markdown.test.cjs && node setup.test.cjs && node poll.test.cjs",
+    "package": "node package.cjs"
+  },
+  "dependencies": {
+    "lucide-react": "0.552.0",
+    "react": "19.2.0",
+    "react-dom": "19.2.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.2",
+    "@types/react-dom": "19.2.2",
+    "electron": "44.10.2",
+    "esbuild": "0.25.11",
+    "playwright": "1.56.1",
+    "prettier": "3.6.2",
+    "typescript": "5.9.3"
+  }
+}

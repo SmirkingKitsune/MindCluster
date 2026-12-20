@@ -1,0 +1,22 @@
+{
+  "arch": "aarch64", "gpu": "NVIDIA GB10", "unified": true,
+  "runtime": "native", "version": "1.0.0", "cuda": "13.0",
+  "models": {
+    "qwen3-small": {
+      "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+      "unit": "output_tokens_per_second",
+      "single": {"peak_mib": 11029, "cold": [102.2,88.0], "warm": [107.6,47.7], "isolated": [391.3,492.9], "shared": [948.1,76.3]},
+      "replicas": {"peak_mib": 11029, "isolated": [587.3,247.5], "shared": [911.3,70.4]},
+      "tensor": {"peak_mib": 13282, "cold": [156.2,88.6], "warm": [165.7,42.2], "isolated": [559.3,433.1], "shared": [1121.2,79.9]},
+      "pipeline": {"peak_mib": 12524, "cold": [90.5,93.4], "warm": [93.0,59.5], "isolated": [406.4,355.1], "shared": [555.8,110.1]},
+      "clients": 8
+    },
+    "gpt-oss": {
+      "revision": "b5c939de8f754692c1647ca79fbf85e8c1e70f8a",
+      "unit": "visible_tokens_per_second",
+      "single": {"peak_mib": 95232, "isolated": [76.35,1146.65]},
+      "tensor": {"peak_mib": 56320, "isolated": [130.86,627.15]},
+      "clients": 4
+    }
+  }
+}

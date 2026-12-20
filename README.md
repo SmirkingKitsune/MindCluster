@@ -1,0 +1,205 @@
+# MindCluster
+
+MindCluster runs an inference gateway on every peer in a small Linux inference cluster. Each peer can accept requests, serve SGLang workers, and maintain a replica of managed conversations and memories. A desktop installation includes the daemon. A server can run headless.
+
+This is a development release. The CPU simulation, replication, desktop and recording-worker suites run without model downloads. A release on actual GPUs requires the [live checks](docs/operations.md#live-acceptance).
+
+## Quick start
+
+The Linux desktop archive includes `MindCluster`, `resources/bin/mindclusterd` and `resources/bin/mindcluster`. Extract it as root, then run it as your own user.
+
+```sh
+sudo tar -xzf MindCluster-linux-arm64.tar.gz -C /opt
+/opt/MindCluster-linux-arm64/MindCluster
+```
+
+Ubuntu 24.04 and other systems that restrict unprivileged user namespaces need Electron's `chrome-sandbox` helper to be owned by root with mode 4755. Extracting as root keeps both. If you extracted the archive as another user, run `sudo chown root:root chrome-sandbox` and then `sudo chmod 4755 chrome-sandbox` in the unpacked directory.
+
+The desktop starts a local daemon if necessary. Choose **Models → Deploy model** to acquire weights. Use **Settings** to issue application keys. No model downloads or host package changes happen at first launch.
+
+**GPU deployments default to native SGLang with uv.** Each peer reuses a verified environment or installs an isolated release under its data directory. Docker remains optional. See [native provisioning](docs/operations.md#native-provisioning) for prerequisites, source builds, and rollback.
+
+For CPU-only development, build the daemon and the optional QA client. On Ubuntu 24.04 the build dependencies are available through apt.
+
+```sh
+sudo apt-get install build-essential cmake libboost-dev libssl-dev libcurl4-openssl-dev libsqlite3-dev nlohmann-json3-dev python3 python3-venv curl
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 4
+export MINDCLUSTER_HOME="$PWD/build/dev"
+build/mindclusterd --fake
+```
+
+In another terminal, use the same data directory.
+
+```sh
+export MINDCLUSTER_HOME="$PWD/build/dev"
+build/mindcluster status
+build/mindcluster --stream respond '{"model":"test-model","input":"Hello"}'
+build/mindcluster --user alice request POST /v1/conversations '{}'
+```
+
+The simulator echoes text and supplies predictable tool and streaming events. It only runs when enabled. Omit `--fake` to start with an empty model catalog. The default data directory is `~/.local/share/mindcluster`. A directory belongs to exactly one peer. Never copy a live data directory to create another peer.
+
+## Desktop development
+
+Use Node 24 and pnpm 11. Build the daemon first. To connect to the development daemon, export the same `MINDCLUSTER_HOME` before launching Electron.
+
+```sh
+cd desktop
+pnpm install --frozen-lockfile
+pnpm build
+pnpm start
+```
+
+On Ubuntu 24.04, set the same owner and mode on `node_modules/electron/dist/chrome-sandbox` before `pnpm start` or `pnpm test`.
+
+The renderer uses React and TypeScript. Its sandboxed preload exposes a small list of operations through the main process. Application and management keys stay in the main process except when an operator explicitly issues a new credential.
+
+## Model library
+
+Open **Models → Model library** to customize a starter card, create a card from a repository ID, or search Hugging Face. **Inspect and pin commit** resolves a branch or tag and reports the repository's checkpoint size, gated status and GGUF files. Set `HF_TOKEN` on each daemon that needs private or gated access. Cards are local to the managing peer. Deploy sends the selected card and its dependencies to one peer, where the worker records the resolved commits.
+
+Select **Open card** for the card’s Overview, Weights, Adapters, Speculation, Deployment, Performance, Logs, and API tabs. Saved settings apply on the next deployment. The Performance tab shows observed gateway request metrics and can run a short stateless text benchmark on a selected ready worker. The worker’s peer keeps the latest successful benchmark for its matching deployment configuration. Speculation reports the acceptance metrics published by the selected SGLang worker. Redeploy older draft workers to enable metrics. Logs shows a bounded worker log, the last failed launch where available, and recent inference error statuses from the running daemon. Redeploy older Docker workers to enable bounded container logging.
+
+Use **Download** on a pinned card to stage its weights on the current peer before allocating a GPU. Pin the tokenizer, adapters and draft too. **Model library → Downloads** shows disk space, transfer progress and partial files. Pause keeps those files for Resume. Cancel releases them. The daemon handles one managed download at a time and interrupted jobs can be resumed after restart. Weights are cached per checkpoint (the model, its tokenizer, draft and each adapter), keyed by repository, revision and selected files. Renaming a card or changing settings that select no files keeps its cache, cards that share a checkpoint share its files, and adding an adapter downloads only that adapter. Snapshots from older versions are split into checkpoints by renaming, without downloading again. **Hugging Face → Cached on this peer** lists each verified checkpoint, which can be removed. Removing one makes the cards that use it uncached. Deployed workers retain their own links. Direct deployment supports branch or tag input and retries partial transfers on the target peer.
+
+In **Deploy model**, select a preset and check compatibility before applying a recommended placement. The review uses checkpoint metadata to estimate target, adapter, draft and KV-cache memory. A GPU must hold the target checkpoint at its stored size to load it. Online FP8 halves the linear layers of a 16-bit checkpoint only after loading, so it lowers the running estimate but not that load requirement. A checkpoint already stored as FP8 counts at its stored size. Placements compare eligible GPUs across peers and use shared RAM on unified-memory hosts. The target daemon checks hardware and remaining disk requirements before loading the runtime or transferring weights. The presets set context and concurrency for text-generating cards and rank hardware for specialized pipelines. To compare results on the same model, keep the checkpoint revision fixed and verify throughput and latency with your workload.
+
+- **Weights** default to checkpoint detection. FP8 selects SGLang's FP8 quantizer. AWQ lets SGLang choose its fast Marlin kernel when the GPU (compute capability 8.0 or newer) and the checkpoint allow it, and otherwise uses the older AWQ kernel with FP16 activations; placement warns when that happens. GPTQ always loads with Marlin, the only GPTQ kernel in SGLang's CUDA builds, so a GPTQ checkpoint that Marlin can't load (it needs 4- or 8-bit symmetric weights, a `desc_act` setting and a group size of -1, 32, 64 or 128) is refused before download. Placement also checks the GPUs' compute capability against the method SGLang will load the checkpoint with, read from the whole `config.json` (where vision-language models keep it) or ModelOpt's `hf_quant_config.json`. For example, ModelOpt FP8 needs 8.9, MXFP8 10.0, and NVFP4, MXFP4 and compressed-tensors 8.0; below 10.0, NVFP4 runs weight-only. INT4 checks the checkpoint's four-bit metadata and uses its declared loader. Before anything downloads, MindCluster reads the checkpoint's `config.json` and refuses a setting that can't load it: AWQ and GPTQ need a checkpoint quantized with that method, and FP8 needs an unquantized or FP8 checkpoint. Use Auto for any other pre-quantized checkpoint. Experimental GGUF takes one file and a separate tokenizer repository. Automatic model selection allows SGLang's Transformers fallback for compatible architectures.
+- **Multi-LoRA** uses saved LoRA cards. Attach adapters to an LLM or VLM, set the maximum rank or leave it automatic, and choose a default. Conversations and the Responses API accept `alias:adapter-id` to select another loaded adapter. Restart native LoRA workers after updating to pick up the Responses adapter fix. A native worker whose SGLang release differs from what the fix was written for stops with an error rather than serve the base model. Verify adapter selection separately on Docker. On native SGLang 1.0.0 and its post releases, an adapter is refused before download if it uses DoRA, saves full copies of modules (`modules_to_save`), gives its target modules as a pattern, or targets attention projections without both `q_proj` and `v_proj`. Placement warns when an adapter was trained on a different Hugging Face model than the card’s.
+- **Speculative decoding** uses a draft card linked from the target LLM. Choose the algorithm that matches the draft checkpoint. SpecForge marks the training source. The target and draft must be compatible.
+- **Runtime selection** uses native SGLang or Docker for standard cards. Omni and Diffusion use separate native package environments. Use the model card’s API tab to copy gateway requests for the deployed family. Conversations lists LLM and VLM workers with text generation. Starter cards pin repository revisions. Runtime versions, GPU support and pipeline-specific dependencies determine which checkpoints can launch.
+
+Local operators can use `POST /admin/cards` to list, save, delete, resolve, download or remove cached bundles. Send the prior saved card as `previous` for edits and deletes. Send the resolved card as `card` with `profile: "card"` to `/admin/worker`. Use `POST /admin/huggingface` with `query` for search or `repo` and `revision` for inspection.
+
+## Inference gateway
+
+All public inference routes authenticate with the application key. Use `GET /v1/models` to discover available model names and their `endpoints`. Supply a model or alias to target its replicas. If exactly one ready model supports an endpoint and input modality, you can omit the model on the routes below. For `/v1/responses`, that means one chat model, or one that can produce JSON-schema output when the request asks for it. If none is ready but scaling would start exactly one stopped model for the request, that model is used. Otherwise the request returns 404 when no model qualifies, or 400 asking you to specify one. A request missing a required field returns 400 with `code` set to `missing_required_parameter` and the field in `param`. The gateway shares capacity across aliases and retries transient failures on another eligible replica before it sends response bytes.
+
+| Capability | Endpoints |
+| --- | --- |
+| Text and vision | `POST /v1/responses` for managed text, `POST /v1/chat/completions` for text and vision, `POST /v1/completions` for text, `POST /generate` for native generation including diffusion language models |
+| Retrieval and scoring | `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/classify`, `POST /v1/score`, `POST /v1/decisions` |
+| Image and video | `POST /v1/images/generations`, `POST /v1/videos`, `GET /v1/videos`, `GET/DELETE /v1/videos/{id}`, `GET /v1/videos/{id}/content` |
+| Audio | `POST /v1/audio/speech`, `POST /v1/audio/transcriptions` |
+
+For vision, send an inline base64 image in a chat message’s `image_url` part. Transcription accepts multipart file uploads. Speech responses and streamed chat responses preserve the worker’s format. SGLang text generation uses a cache scope derived from the application key and user header. Generated images use `b64_json`. Video jobs keep their original worker and application/user scope. Poll, download or delete using the returned gateway ID and the same application key and user header. Video submission retries explicit capacity rejections. If the worker is replaced, its video jobs are unavailable.
+
+List routes, such as conversation items and response input items, return 20 items newest first. Pass `limit` from 1 through 100, `order` as `asc` or `desc`, and an item ID as `after` or `before` to page. Paths and query values may be percent-encoded, so `GET /v1/models/qwen3%3Aadapter` finds the `qwen3:adapter` model. A path that encodes `/`, a malformed escape, or an invalid `limit` or `order` returns 400.
+
+`metadata` on conversations and responses follows OpenAI's limits: an object of at most 16 keys of up to 64 characters, each with a string value of up to 512 characters. Other metadata returns 400 with `param` set to `metadata`. Updating a conversation's metadata replaces all of it.
+
+On the card’s API tab, save a model alias for a deployment or an adapter. Headless operators can use `mindcluster aliases` to list mappings or `mindcluster aliases '{"action":"set","alias":"assistant","target":"qwen3"}'` to create or retarget a mapping. Use `{"action":"delete","alias":"assistant"}` to remove it. Aliases replicate across upgraded peers. Upgrade all peers before using replicated aliases or video job routing. Redeploy existing Diffusion workers to configure video output storage. On an external worker configuration, set `family` to advertise its capabilities and optionally set `media_kind` to `image` or `video` for a Diffusion worker.
+
+## Agents and automation
+
+Open **Agents** from Home or the sidebar. Give an agent a model or alias, instructions, a reply token limit, and a memory mode. Conversation-only memory stays within that chat. Agent-wide memory is shared across that agent’s chats. Memory off keeps the transcript and disables memory recall and extraction. Each agent has a separate memory namespace.
+
+An agent’s owning daemon runs its routines even when the desktop window is closed. Create a one-time run or set a repeat interval in minutes. You can pause a routine or run it immediately. A recurring routine coalesces missed occurrences after downtime. The daemon runs up to four routines at once, across all its agents. When every slot is busy, due routines wait in order of when they were due and start as slots free up. Set `agent_concurrency` to change the limit (see [Operations](docs/operations.md#tune-agent-routines)). If the daemon stops during a run, Activity marks it interrupted after restart and the scheduler leaves that occurrence alone. Enable **Create its own routines** to let the agent schedule future runs. An agent can create one routine per run and 10 a day. It can't create any in a chat that contains an MCP tool result or a message from another agent, because that text may carry instructions from someone else. Ask in a new chat instead. Review the author, next run, and execution history in its workspace. Each daemon keeps the newest 500 runs per agent by default, and the workspace shows the newest 100. Set `agent_run_history` to keep more or fewer.
+
+For one-on-one agent chats, add the recipient to the sender’s contact list and enable incoming agent chats on the recipient. An approved agent can initiate a conversation on its own or from the Chat tab. The receiving agent replies in one hop using its model and memory.
+
+Register a Streamable HTTP MCP endpoint in Tools, discover its tools, and grant access by tool name. The owning daemon uses HTTPS or HTTP loopback and keeps any configured bearer token in its private data directory. Supported protocol revisions are 2026-07-28 and 2025-11-25. With 2025-11-25, which keeps state in sessions, each agent run opens one session per server. Tool discovery and every call in the run share it, and it closes when the run ends. If the server ends the session early, MindCluster opens a new one and retries the request. New agents start without MCP or automation grants. Tool grants apply to both interactive chats and routines. Tool results and replies from other agents go back to the model marked as untrusted data, with an instruction not to follow instructions in them. Activity shows run status, discovery failures, and tool-call outcomes.
+
+Agent identities, conversations, schedules, and activity replicate between paired daemons. Upgrade paired peers before creating agents. Scheduled runs stay on the owning daemon during a partition and resume there after restart. Operators can manage agents through `mindcluster agents` or the local `/admin/agents` endpoint.
+
+## Cluster intelligence
+
+Open **Cluster → Cluster intelligence** to inspect live GPU utilization, VRAM, shared host memory, CPU affinity, NUMA nodes, and links reported by the NVIDIA driver. The History tab shows memory and utilization alongside request rate, output token rate, and mean first-token latency. Each daemon keeps up to 24 hours of sampled readings in its own data directory. Readings contain aggregate counters and hardware metrics.
+
+In **Replica scaling**, enroll ready or stopped copies of a pinned model deployed under the same name with matching settings. Choose the controller, the warm replica range, a capacity target, and an idle timeout. A minimum of zero lets the last replica sleep. Requests through the Responses API or inference gateway and scheduled agent routines can wake a replica. A longer cold start returns HTTP 503 with `model_loading`, and the desktop retries while waiting for the worker. The weight files stay on disk when a replica unloads.
+
+The controller projects near-term concurrency from request rate, observed inference time, and startup time. It also reacts to capacity rejections and unloads idle replicas after checking for active leases. Starts require fresh memory telemetry and a known memory budget. The operator can supply a minimum free-memory floor when a deployment has no measurements yet. The selected controller makes the scaling decisions for its policy. Automatic unloading skips pinned workers. Distributed groups and video deployments remain operator-managed.
+
+**Placement** compares single-GPU, replica, tensor-parallel, and pipeline-parallel options for supported pinned profiles. Results include eligibility, memory budget, benchmark or measured performance, and whether both hosts report active RDMA ports. A model card uses the card preflight and shows its recommended peer and GPU allocation. Apply a placement through the existing deployment flows.
+
+Upgrade paired peers before enabling replica scaling. Headless operators can use `mindcluster intelligence` for policies, history, and placement comparisons.
+
+## Use the OpenAI SDK
+
+Issue a dedicated key through **Settings** or `build/mindcluster issue '{"name":"game","state":true}'`. Set `MINDCLUSTER_KEY` to the returned key in the application environment. A client application authenticates its own users and supplies their stable IDs.
+
+To stop one application from using all capacity, give its key limits: add `"limits":{"concurrency":4,"requests_per_minute":120}` when issuing it, or choose **Limits** next to the key in **Settings**. Requests over a limit get HTTP 429 with code `rate_limit_exceeded` and a `Retry-After` header. Retry after that many seconds. See [operations](docs/operations.md#limit-an-application-key) for details.
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(
+    api_key=os.environ["MINDCLUSTER_KEY"],
+    base_url="http://127.0.0.1:9091/v1",
+    default_headers={"X-MindCluster-User": "player-42"},
+)
+model = "test-model"  # replace with a deployed alias
+with client.responses.stream(model=model, input="Hello") as events:
+    for event in events:
+        if event.type == "response.output_text.delta":
+            print(event.delta, end="", flush=True)
+
+thread = client.conversations.create()
+first = client.responses.create(model=model, conversation=thread.id, input="I like blue.")
+again = client.responses.create(model=model, conversation=thread.id, input="What color do I like?")
+print(again.output_text)
+```
+
+### State policy
+
+Ordinary requests are **stateless by default**. A request with `store: false` never accesses saved memory or writes prompt content. Volatile prefix reuse is scoped to the application, supplied user and storage mode. Clients without a user header share their application's anonymous cache scope.
+
+Enable managed state with `store: true`, a conversation ID, or a previous response ID. All three require a state-enabled key and `X-MindCluster-User`. Each key defines a distinct application namespace. Explicit `store: false` conflicts with either reference. A conversation and a previous response cannot be supplied together.
+
+A conversation resolves the latest merged timeline. A previous response replays its recorded item ancestry, independent of later timeline merges. The caller supplies fresh instructions on each request. A response branch reuses only unchanged memories that its parent saw. Model workers receive expanded input with storage disabled. Most recent local notes, global memories and a rolling summary are distinct from caller instructions.
+
+Set `memory_scope` when creating a conversation. The API defaults to `global`, which uses both the current user’s global memories and notes from this conversation. The `conversation` scope recalls only that chat’s notes and saves newly learned facts there. Response ancestry and conversation branches retain the scope. Conversation lookup returns it, including `global` for legacy records. New chats in the desktop Conversations workspace default to conversation-only memory. Upgrade every API-serving peer before creating conversation-only chats in a cluster.
+
+| Method | Path |
+| --- | --- |
+| GET | `/v1/models`, `/v1/models/{model}` |
+| POST | `/v1/responses`, `/v1/conversations` |
+| GET, DELETE | `/v1/responses/{id}` |
+| GET | `/v1/responses/{id}/input_items` |
+| GET, POST, DELETE | `/v1/conversations/{id}` |
+| GET, POST | `/v1/conversations/{id}/items` |
+| GET, DELETE | `/v1/conversations/{id}/items/{item_id}` |
+
+Responses supports foreground text, SSE, client-executed function calls, string tool results and model-dependent JSON Schema. The GPT-OSS profile rejects JSON Schema before inference. Use the gateway’s chat completions endpoint for vision and its completions endpoint for legacy text completions.
+
+### Storage and trust
+
+The daemon uses a private SQLite database in WAL mode. Every paired peer receives managed data, including application credential hashes. The `X-MindCluster-User` ID is stored only as a SHA-256 hash inside each tenant key. Earlier versions also stored every raw ID and replicated it. This version erases those copies from the database and its event log on first start, and drops them from updates sent by peers that haven't been upgraded. Those peers keep their own copies until you upgrade them. Anyone with the database who guesses an ID, such as an email address, can confirm it against the hash, so send opaque IDs if that matters. Enrollment confers full cluster trust. Removing a peer stops further replication to it, but it keeps what it already received. Each side of a partition remains writable. Acknowledged writes are durable locally and may be lost if that host is destroyed before replication. Revocations also propagate asynchronously. Keep the API on loopback or behind an authenticated TLS proxy that only forwards the public API. Model workers listen on loopback and answer only requests that carry their key, which only the daemon holds, so other accounts on a GPU host can't bypass application keys or tenant isolation.
+
+Deletion creates a replicated tombstone. It removes access to the addressed resource. Conversation deletion leaves items and independently saved responses intact. Replication events keep content until they are pruned, by default an hour after every peer has them and at most 7 days. Ancestry snapshots, derived memories and backups can retain content. This is logical deletion, with no secure-erasure guarantee. Use stateless requests for data that should never be persisted.
+
+## Data and network access
+
+MindCluster uses local performance samples for placement and scaling. Paired peers exchange cluster state and replicate managed data. Native and Docker workers set `HF_HUB_DISABLE_TELEMETRY=1`. Model searches, downloads, provisioning and configured external tools or workers can still make network requests. Review those destinations before using private data.
+
+Keep the entire `MINDCLUSTER_HOME` outside the checkout or under the ignored `build/` directory. It can contain credentials, peer identities, conversation history and logs. Keep benchmark output, diagnostics and screenshots private. For source releases, review the tracked files and use `git archive` on the reviewed commit.
+
+## Tests and packages
+
+```sh
+python3 -m venv build/venv
+build/venv/bin/python -m pip install 'openai>=2,<3'
+cmake -S . -B build -DPython3_EXECUTABLE="$PWD/build/venv/bin/python"
+cmake --build build --parallel 4
+ctest --test-dir build --output-on-failure -j4
+(cd build && cpack -G TGZ)
+(cd desktop && pnpm build && pnpm test:unit && pnpm package)
+```
+
+The provisioning suite checks installation policy without external dependencies. To include the offline process and build tests, put `uv` on PATH, run `uv python install 3.12` and set `MC_TEST_UV_PYTHON` to the absolute directory printed by `uv python dir`. Those tests use real uv and a small local package in place of SGLang and Torch.
+
+The SDK test skips when the Python SDK is absent. The GPU suite skips unless the live environment is explicitly configured. To run the desktop end-to-end test, start a fresh simulated daemon in a dedicated directory and run `pnpm test` in `desktop` with `MINDCLUSTER_HOME` pointing to it. Set `MC_HEADLESS=1` on a host without a display. The test creates a conversation, memory and invitation in that profile. `pnpm test:unit` checks how the desktop app renders model replies, describes a deployment's progress and polls the daemon, with no daemon or window.
+
+See [Extraction performance](docs/extraction-performance.md) for background scheduling, queue latency and the foreground trade-off.
+
+See [Sustained memory testing](docs/memory-soak.md) for repeated correction, forgetting, compaction and crowded memory checks.
+
+See [Managed memory validation](docs/managed-memory-validation.md) for GPT-OSS-120B checks across two Sparks, desktop branching and privacy test coverage.
+
+See [Model card GPU validation](docs/model-card-validation.md) for the test matrix and live text, adapter, draft and audio probes.
+
+Read [Placement and learned performance](docs/scheduling.md) for hardware profiles, layout recommendations and safe eviction.
+
+See [Operations](docs/operations.md) for deployment, pairing, diagnostics, recovery, benchmarks and release requirements.

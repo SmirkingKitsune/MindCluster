@@ -1,0 +1,210 @@
+.home {
+  --map-text: #245e87;
+  --map-vision: #705397;
+  --map-audio: #9a542c;
+  --map-retrieval: #276d60;
+  --map-cluster: #545f70;
+  max-width: 1300px;
+  margin-inline: auto;
+}
+
+[data-theme="dark"] .home {
+  --map-text: #89c7f2;
+  --map-vision: #c7acf2;
+  --map-audio: #f0af84;
+  --map-retrieval: #8bd6c3;
+  --map-cluster: #bdc9d9;
+}
+
+.home-header h1 {
+  font-size: clamp(29px, 3vw, 43px);
+  line-height: 1.08;
+  letter-spacing: -0.045em;
+  font-weight: 650;
+  margin-bottom: var(--space-2);
+}
+
+.home-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.44fr) minmax(290px, 1fr);
+  gap: var(--space-6);
+  align-items: start;
+}
+
+.home-diagram {
+  display: grid;
+  place-items: center;
+  min-width: 0;
+  padding: clamp(0px, 1vw, 14px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: radial-gradient(
+    circle at center,
+    var(--bg-100) 38%,
+    var(--bg-000)
+  );
+}
+
+.home-diagram svg {
+  display: block;
+  width: 100%;
+  max-width: 575px;
+  color: var(--ink);
+}
+
+.home-guide {
+  fill: none;
+  stroke: var(--line-strong);
+  stroke-opacity: 0.55;
+  stroke-dasharray: 1 4;
+  stroke-linecap: round;
+}
+
+.home-hub {
+  fill: var(--bg-000);
+  stroke: var(--line);
+}
+
+.home-hub-label {
+  fill: var(--ink);
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.035em;
+}
+
+.home-sector {
+  color: var(--map-accent);
+}
+
+.home-sector > path {
+  cursor: pointer;
+  fill: color-mix(in srgb, var(--map-accent) 8%, var(--bg-100));
+  stroke: color-mix(in srgb, var(--map-accent) 29%, var(--line));
+  transition:
+    fill var(--dur-fast),
+    stroke var(--dur-fast);
+}
+
+.home-sector-category > path {
+  fill: color-mix(in srgb, var(--map-accent) 14%, var(--bg-100));
+}
+
+.home-sector:hover > path,
+.home-sector[data-selected="true"] > path {
+  fill: color-mix(in srgb, var(--map-accent) 24%, var(--bg-100));
+  stroke: var(--map-accent);
+}
+
+.home-sector > g {
+  pointer-events: none;
+}
+
+.home-sector text {
+  fill: currentColor;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.home-navigation {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--bg-100);
+  padding: var(--space-2);
+}
+
+.home-category + .home-category {
+  border-top: 1px solid var(--line);
+}
+
+.home-category-button,
+.home-family-button,
+.home-destination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: var(--space-2);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+}
+
+.home-navigation button {
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.home-category-button {
+  min-height: 51px;
+  padding: var(--space-2);
+  font-weight: 650;
+}
+
+.home-category-button > span:nth-child(2),
+.home-family-button > span:first-child {
+  flex: 1;
+}
+
+.home-category-icon {
+  display: grid;
+  place-items: center;
+  width: 29px;
+  height: 29px;
+  flex: none;
+  color: var(--map-accent);
+  background: color-mix(in srgb, var(--map-accent) 11%, var(--bg-100));
+  border-radius: var(--radius-sm);
+}
+
+.home-navigation button:hover,
+.home-family-button[aria-pressed="true"],
+.home-family-button[aria-expanded="true"] {
+  background: var(--bg-200);
+}
+
+.home-families,
+.home-destinations {
+  list-style: none;
+  margin: 0 0 var(--space-2) 22px;
+  border-left: 1px solid var(--line);
+  padding: 0 0 0 var(--space-2);
+}
+
+.home-family-button,
+.home-destination {
+  min-height: 36px;
+  padding: var(--space-1) var(--space-2);
+}
+
+.home-destinations {
+  margin: var(--space-1) 0 var(--space-2) var(--space-2);
+}
+
+button.home-destination {
+  font-weight: 650;
+  color: var(--map-accent);
+}
+
+.home-planned {
+  flex: none;
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+
+@media (max-width: 1050px) {
+  .page.home {
+    padding: var(--space-5);
+  }
+
+  .home-layout {
+    gap: var(--space-3);
+  }
+}
+
+@media (max-width: 850px) {
+  .home-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

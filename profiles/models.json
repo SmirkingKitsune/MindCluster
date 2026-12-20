@@ -1,0 +1,19 @@
+{
+  "qwen3": {
+    "repo": "Qwen/Qwen3-8B",
+    "schema": true,
+    "args": ["--tool-call-parser","qwen","--reasoning-parser","qwen3"]
+  },
+  "qwen3-small": {
+    "repo": "Qwen/Qwen3-0.6B",
+    "schema": true,
+    "args": ["--tool-call-parser","qwen","--reasoning-parser","qwen3",
+             "--context-length","8192","--max-total-tokens","32768",
+             "--max-running-requests","8"]
+  },
+  "gpt-oss": {
+    "repo": "openai/gpt-oss-120b",
+    "schema": false,
+    "args": ["--tool-call-parser","gpt-oss","--reasoning-parser","gpt-oss"]
+  }
+}
