@@ -152,7 +152,9 @@ J Intelligence::summary() {
                 recent += count.first;
             else if (from >= at - 2 * window_ms)
                 prior += count.first;
-            if (from >= at - bucket_ms)
+            // Rejections in any bucket that overlaps the last bucket_ms, so pressure
+            // doesn't vanish the moment a new bucket begins.
+            if (from > at - 2 * bucket_ms)
                 rejected += count.second;
         }
         view[model] = {{"recent", recent}, {"prior", prior}, {"pressure", rejected},

@@ -78,7 +78,7 @@ class Worker(BaseHTTPRequestHandler):
         calls.append((self.server.server_port, self.path))
         if "hold-this-lease" in json.dumps(q):
             holding.set()
-            assert release.wait(15)
+            assert release.wait(45)
         if self.path == "/v1/chat/completions":
             self.serve(
                 {"choices": [{"message": {"role": "assistant", "content": "gateway"}}]}
@@ -203,6 +203,7 @@ with ThreadPoolExecutor(1) as pool:
             {"model": "autoscale", "input": "burst causes saturation"},
             status=429,
         )
+        rejected_at = time.time()
         # Continue pressure through any post-load cooldown before the controller expands.
         end = time.monotonic() + 13
         while worker(other)["state"] != "ready" and time.monotonic() < end:
@@ -213,11 +214,19 @@ with ThreadPoolExecutor(1) as pool:
                     {"model": "autoscale", "input": "more demand"},
                     status=429,
                 )
+                rejected_at = time.time()
             except AssertionError:
                 if worker(other)["state"] == "ready":
                     break
                 raise
         assert worker(other)["state"] == "ready"
+        # Rejections are counted in 5 s buckets. One still counts as pressure after the
+        # next bucket begins, so the controller never sees it vanish at a boundary.
+        boundary = (rejected_at // 5 + 1) * 5
+        time.sleep(max(0.0, boundary + 0.3 - time.time()))
+        assert time.time() < boundary + 4.5, "the check started too late"
+        demand = host(ingress)["intelligence"]["demand"]
+        assert demand[name]["pressure"] > 0, demand
         # The ingress schedules from its heartbeat view of the new replica.
         wait(lambda: host(other)["workers"][name]["state"] == "ready", timeout=3)
         assert (

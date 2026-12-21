@@ -35,8 +35,10 @@ class Worker(BaseHTTPRequestHandler):
         result = {"id":"resp_" + str(len(seen)), "object":"response","output":[output],"status":"completed","usage":{"input_tokens_details":{"cached_tokens":9},"output_tokens":1}}
         asked = json.dumps(q["input"])
         if q["stream"] and ("paced" in asked or "quiet" in asked):
-            # Paced: a delta every 0.3 s for 2.4 s. Quiet: one delta, then 1.6 s of silence.
-            gaps = [0.3] * 8 if "paced" in asked else [0, 1.6]
+            # Paced: a delta every 0.3 s for 2.4 s. Quiet: one delta, then 3.5 s of silence.
+            # curl checks a silent transfer about once a second, so a 1 s limit can take
+            # up to 2 s to fire. The rest is room for a loaded host.
+            gaps = [0.3] * 8 if "paced" in asked else [0, 3.5]
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()

@@ -108,7 +108,10 @@ samples = watch(d, c.id, threads)
 assert all(samples), f"D saw C offline in {samples.count(False)}/{len(samples)} samples"
 assert all(r[0] == 200 and r[1] for r in results), [r[:3] for r in results]
 # Four streams on C's own API take its four API threads. Even /health is then refused.
-# Ask D for C's load, since a status request to C would take one of them.
+# Ask D for C's load, since a status request to C would take one of them. D learns it
+# from C's heartbeats, so first wait until D has seen the streams above end. Otherwise
+# their count still stands and the wait below passes before C's own streams have begun.
+wait(lambda: active(c, "slow", seen_by=d) == 0)
 threads, results = start(c, "slow", 4)
 wait(lambda: active(c, "slow", seen_by=d) == 4, timeout=3)
 try:
