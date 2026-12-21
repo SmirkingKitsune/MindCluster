@@ -360,7 +360,8 @@ J Performance::plan(const J &peers, const J &q) const {
         if (group)
             option["fabric"] = a.host->at("hardware").value("rdma", false) &&
                                        b->host->at("hardware").value("rdma", false)
-                                   ? "rdma_capable" : "tcp";
+                                   ? "rdma_capable"
+                                   : "tcp";
         if (samples >= 3 && all_latency)
             option["learned_ttft_ms"] = latency;
         if (samples >= 3 && all_rates)

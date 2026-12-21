@@ -1,4 +1,5 @@
 from common import *
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import worker
 from unittest.mock import patch
@@ -8,7 +9,9 @@ weights = root / "weights"
 weights.mkdir()
 f = weights / "model.safetensors"
 f.write_bytes(b"model")
-(root/"manifest.json").write_text(json.dumps({"files":{f.name:{"size":5,"sha256":worker.digest(f)}}}))
+(root / "manifest.json").write_text(
+    json.dumps({"files": {f.name: {"size": 5, "sha256": worker.digest(f)}}})
+)
 worker.verify(root)
 f.write_bytes(b"wrong")
 try:
@@ -17,51 +20,90 @@ except ValueError:
     pass
 else:
     raise AssertionError("corruption accepted")
-spec = dict(id="qwen",gpus=[0,1],image="lmsysorg/sglang@sha256:"+"a"*64,port=30100,profile="qwen3")
-args = worker.docker_args(spec,root,"test")
-assert args[args.index("--tp-size")+1]=="2" and "--tp" not in args and "--pp" not in args
+spec = dict(
+    id="qwen",
+    gpus=[0, 1],
+    image="lmsysorg/sglang@sha256:" + "a" * 64,
+    port=30100,
+    profile="qwen3",
+)
+args = worker.docker_args(spec, root, "test")
+assert (
+    args[args.index("--tp-size") + 1] == "2"
+    and "--tp" not in args
+    and "--pp" not in args
+)
 assert "127.0.0.1:30100:30000" in args and "--enable-response-store" not in args
-multi = worker.docker_args(dict(spec, nodes=2, rank=1, rendezvous="host:5000", pp=2),root,"test")
-assert multi[multi.index("--node-rank")+1]=="1" and multi[multi.index("--tp-size")+1]=="2"
+multi = worker.docker_args(
+    dict(spec, nodes=2, rank=1, rendezvous="host:5000", pp=2), root, "test"
+)
+assert (
+    multi[multi.index("--node-rank") + 1] == "1"
+    and multi[multi.index("--tp-size") + 1] == "2"
+)
 assert not worker.PROFILES["gpt-oss"]["schema"]
+
 
 # A second, incompatible checkpoint is published under original/. Only
 # provision the files consumed by the top-level Transformers index.
 def shard(name):
-    return {"rfilename":name,"size":5,"lfs":{"sha256":worker.hashlib.sha256(b"model").hexdigest()}}
+    return {
+        "rfilename": name,
+        "size": 5,
+        "lfs": {"sha256": worker.hashlib.sha256(b"model").hexdigest()},
+    }
 
-meta = {"sha":"b"*40,"siblings":[shard("model.safetensors"),shard("original/model.safetensors")]}
-with patch.object(worker.urllib.request, "urlopen") as hub, patch.object(worker, "fetch") as fetch:
+
+meta = {
+    "sha": "b" * 40,
+    "siblings": [shard("model.safetensors"), shard("original/model.safetensors")],
+}
+with (
+    patch.object(worker.urllib.request, "urlopen") as hub,
+    patch.object(worker, "fetch") as fetch,
+):
     hub.return_value.__enter__.return_value.read.return_value = json.dumps(meta)
     fetch.side_effect = lambda source, path, *args: path.write_bytes(b"model")
-    manifest = worker.snapshot("openai/gpt-oss-120b", meta["sha"], root/"oss")
+    manifest = worker.snapshot("openai/gpt-oss-120b", meta["sha"], root / "oss")
     assert list(manifest["files"]) == ["model.safetensors"] and fetch.call_count == 1
-    (root/"oss/weights/tokenizer.json").write_text('{"model":{"vocab":{"a":0}}}')
+    (root / "oss/weights/tokenizer.json").write_text('{"model":{"vocab":{"a":0}}}')
     try:
-        worker.native.harmony_vocab(root/"oss")
+        worker.native.harmony_vocab(root / "oss")
     except ValueError as exc:
         assert "o200k_base" in str(exc)
     else:
         raise AssertionError("invalid vocabulary accepted")
 
-with patch.object(worker,"hardware",return_value={"gpus":[1]}),patch.object(worker,"command",return_value="pinned"),patch.object(worker,"snapshot",return_value={"revision":"commit"}),patch.object(worker,"launch") as launch,patch.object(worker.subprocess,"run"):
+with (
+    patch.object(worker, "hardware", return_value={"gpus": [1]}),
+    patch.object(worker, "command", return_value="pinned"),
+    patch.object(worker, "snapshot", return_value={"revision": "commit"}),
+    patch.object(worker, "launch") as launch,
+    patch.object(worker.subprocess, "run"),
+):
     old = root / "models/qwen"
     old.mkdir(parents=True)
-    (old/"deployment.json").write_text(json.dumps(dict(spec,revision="previous")))
-    staging = root / "staging" / ("qwen-" + worker.hashlib.sha256(b"Qwen/Qwen3-8Bmain").hexdigest()[:16])
+    (old / "deployment.json").write_text(json.dumps(dict(spec, revision="previous")))
+    staging = (
+        root
+        / "staging"
+        / ("qwen-" + worker.hashlib.sha256(b"Qwen/Qwen3-8Bmain").hexdigest()[:16])
+    )
     staging.mkdir(parents=True)
+
     def start_candidate(candidate, folder, name):
         if candidate["revision"] != "previous":
             raise RuntimeError("simulated failure")
         candidate["state"] = "ready"
+
     launch.side_effect = start_candidate
-    restored = worker.worker("deploy",dict(spec,key="k"*64),root)
+    restored = worker.worker("deploy", dict(spec, key="k" * 64), root)
     assert launch.call_count == 2 and restored["revision"] == "previous"
     # Both launches use the daemon's key, and the saved deployment doesn't keep it.
-    assert [call.args[0]["key"] for call in launch.call_args_list] == ["k"*64]*2
-    assert "k"*64 not in (staging/"deployment.json").read_text()
+    assert [call.args[0]["key"] for call in launch.call_args_list] == ["k" * 64] * 2
+    assert "k" * 64 not in (staging / "deployment.json").read_text()
     assert restored["state"] == "ready" and "simulated failure" in restored["error"]
-    assert json.loads((old/"deployment.json").read_text())["revision"] == "previous"
+    assert json.loads((old / "deployment.json").read_text())["revision"] == "previous"
 
 # Downloads resume after a connection drops mid-transfer, and report curl's
 # error once attempts stop making progress.
@@ -76,7 +118,10 @@ echo "curl: (56) Recv failure: Connection reset by peer https://cdn.example/sign
 exit 56
 """)
 (curl_bin / "curl").chmod(0o755)
-with patch.dict(os.environ, PATH=f"{curl_bin}:{os.environ['PATH']}"), patch.object(worker.time, "sleep") as pause:
+with (
+    patch.dict(os.environ, PATH=f"{curl_bin}:{os.environ['PATH']}"),
+    patch.object(worker.time, "sleep") as pause,
+):
     part = root / "model.safetensors.part"
     worker.fetch("https://example/x", part, 15, {}, "model.safetensors")
     assert part.read_bytes() == b"12345" * 3 and pause.call_count == 2
@@ -89,35 +134,50 @@ with patch.dict(os.environ, PATH=f"{curl_bin}:{os.environ['PATH']}"), patch.obje
         worker.fetch("https://example/x", stuck, 15, {}, "stuck.safetensors")
     except RuntimeError as e:
         message = str(e)
-        assert "Recv failure" in message and "[url]" in message and "token" not in message, message
-        assert message.startswith("Downloading stuck.safetensors failed") and "Deploy again" in message
+        assert (
+            "Recv failure" in message and "[url]" in message and "token" not in message
+        ), message
+        assert (
+            message.startswith("Downloading stuck.safetensors failed")
+            and "Deploy again" in message
+        )
     else:
         raise AssertionError("stalled download accepted")
 
 # A native worker that exits during startup reports the server's last line.
 crashed = root / "models" / "crash"
 crashed.mkdir(parents=True)
-worker.native.server_log(crashed).write_text("starting\nsglang serve: error: ambiguous option: --pp\n\n")
-assert worker.native.last_error(crashed) == "sglang serve: error: ambiguous option: --pp"
+worker.native.server_log(crashed).write_text(
+    "starting\nsglang serve: error: ambiguous option: --pp\n\n"
+)
+assert (
+    worker.native.last_error(crashed) == "sglang serve: error: ambiguous option: --pp"
+)
 dead = subprocess.Popen(["true"])
 dead.wait()
-with patch.object(worker.native, "spawn", return_value=dead), patch.object(worker.native, "stop"):
+with (
+    patch.object(worker.native, "spawn", return_value=dead),
+    patch.object(worker.native, "stop"),
+):
     try:
         worker.launch(dict(spec, runtime="native"), crashed, "crash")
     except RuntimeError as e:
-        assert str(e) == "Worker exited during startup: sglang serve: error: ambiguous option: --pp", e
+        assert (
+            str(e)
+            == "Worker exited during startup: sglang serve: error: ambiguous option: --pp"
+        ), e
     else:
         raise AssertionError("startup exit ignored")
 
 # A worker's key reaches Docker in its environment, never in the command line.
 assert "MC_WORKER_KEY" not in args
-assert args[args.index(spec["image"]) + 1:][:2] == ["-m", "sglang.launch_server"]
+assert args[args.index(spec["image"]) + 1 :][:2] == ["-m", "sglang.launch_server"]
 keyed = worker.docker_args(dict(spec, key="k" * 64), root, "test")
 assert "k" * 64 not in " ".join(keyed)
 assert keyed[keyed.index("MC_WORKER_KEY") - 1] == "-e"
 launcher = Path(worker.__file__).resolve().with_name("serve.py")
 assert f"{launcher}:/mindcluster/serve.py:ro" in keyed
-entry = keyed[keyed.index(spec["image"]) + 1:][:4]
+entry = keyed[keyed.index(spec["image"]) + 1 :][:4]
 assert entry == ["/mindcluster/serve.py", "api-key", "-m", "sglang.launch_server"]
 
 # Native workers start through serve.py too. A server without a key option is
@@ -127,7 +187,11 @@ python = [root / "bin/python", "-I", launcher]
 module = [root / "bin/python", "-I", "-m", "sglang.launch_server"]
 assert native.keyed(root, module) == [*python, "api-key", "-m", "sglang.launch_server"]
 lora = Path(native.__file__).resolve().with_name("lora_server.py")
-assert native.keyed(root, [root / "bin/python", "-I", lora]) == [*python, "api-key", lora]
+assert native.keyed(root, [root / "bin/python", "-I", lora]) == [
+    *python,
+    "api-key",
+    lora,
+]
 diffusion = [root / "bin/sglang", "serve", "--model-type", "diffusion"]
 assert native.keyed(root, diffusion) == [*python, "guard", *diffusion]
 

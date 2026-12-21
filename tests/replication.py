@@ -1,4 +1,5 @@
 """Bound the replication log: prune events every peer holds, copy a snapshot to peers behind it."""
+
 from common import *
 import sqlite3
 
@@ -33,8 +34,11 @@ def items(node):
 
 
 def turn(node, text):
-    reply = node.call("/v1/responses", {"model": "test-model", "conversation": cid, "input": text},
-                      key=key)
+    reply = node.call(
+        "/v1/responses",
+        {"model": "test-model", "conversation": cid, "input": text},
+        key=key,
+    )
     assert reply["status"] == "completed"
 
 

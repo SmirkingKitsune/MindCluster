@@ -10,8 +10,7 @@ struct Runtime {
     J history();
     J plan(const J &peers, const J &request);
     void observe(const J &worker, bool large, bool success, double elapsed, double first = -1,
-                 int output = 0, int bytes = 0, int input = 0, int cached = -1,
-                 int status = 0);
+                 int output = 0, int bytes = 0, int input = 0, int cached = -1, int status = 0);
     J manage(J);
     J catalog(const string &action, const J &request);
     J worker_details(const J &request);

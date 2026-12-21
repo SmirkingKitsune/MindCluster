@@ -28,8 +28,7 @@ Cluster::Cluster(const Config &cfg)
     : c(cfg), liveness(std::max<int64_t>(1000, c.options.value("peer_timeout_ms", 5000))),
       keep(std::max<int64_t>(0, c.options.value("event_keep_ms", 3600000))),
       retention(std::max<int64_t>(0, c.options.value("event_retention_ms", 604800000))),
-      started(now()), state(c),
-      scheduler(c), intelligence(c, *this) {
+      started(now()), state(c), scheduler(c), intelligence(c, *this) {
     if (fs::exists(c.dir / "peers.json"))
         peers = J::parse(read_file(c.dir / "peers.json"));
     if (fs::exists(c.dir / "removed.json"))
@@ -112,14 +111,14 @@ Cluster::Cluster(const Config &cfg)
             for (auto &id : ids)
                 if (!beats.contains(id))
                     beats.emplace(id, std::jthread([this, id](std::stop_token beat) {
-                        while (!beat.stop_requested()) {
-                            try {
-                                sync(id, true);
-                            } catch (const std::exception &) {
-                            }
-                            pause(beat, 250ms);
-                        }
-                    }));
+                                      while (!beat.stop_requested()) {
+                                          try {
+                                              sync(id, true);
+                                          } catch (const std::exception &) {
+                                          }
+                                          pause(beat, 250ms);
+                                      }
+                                  }));
             pause(stop, 250ms);
         }
         for (auto &[_, beat] : beats)
@@ -702,9 +701,10 @@ Reply Cluster::rpc(Request &r, const Sink &emit) {
     if (r.path == "/extract")
         return scheduler.execute(q, {}, true);
     if (r.path == "/gateway") {
-        GatewayCall call{r.headers["x-mc-method"], r.headers["x-mc-path"],
-                         r.headers["x-mc-model"], std::move(r.bytes), r.headers["content-type"],
-                         r.headers["range"], r.headers["x-mc-instance"], r.headers["x-mc-cache-salt"]};
+        GatewayCall call{r.headers["x-mc-method"],   r.headers["x-mc-path"],
+                         r.headers["x-mc-model"],    std::move(r.bytes),
+                         r.headers["content-type"],  r.headers["range"],
+                         r.headers["x-mc-instance"], r.headers["x-mc-cache-salt"]};
         bool buffer = (call.path == "/v1/videos" ||
                        (call.path.starts_with("/v1/videos/") && !call.path.ends_with("/content")));
         return scheduler.forward(std::move(call), buffer ? WireSink{} : r.wire);
@@ -726,7 +726,8 @@ Reply Cluster::rpc(Request &r, const Sink &emit) {
     throw Error(404, "not_found", "Unknown peer operation");
 }
 string Cluster::pick(const J &nodes, const string &model, const string &prefix, bool schema,
-                     bool large, bool dispatch, bool extraction, string preferred, const string &endpoint) {
+                     bool large, bool dispatch, bool extraction, string preferred,
+                     const string &endpoint) {
     // A burst can arrive entirely between two heartbeats. Use this ingress's
     // outstanding requests as a lower bound, without counting them twice once
     // the host reports them. The host still enforces the actual capacity.
@@ -744,7 +745,8 @@ string Cluster::pick(const J &nodes, const string &model, const string &prefix, 
                 preferred.clear();
         }
     }
-    auto selected = Scheduler::select(view, model, prefix, schema, large, preferred, extraction, endpoint);
+    auto selected =
+        Scheduler::select(view, model, prefix, schema, large, preferred, extraction, endpoint);
     if (dispatch)
         ++dispatched[{selected, model}];
     return selected;
@@ -807,8 +809,8 @@ J Cluster::generate(J r, const Sink &emit, bool extraction) {
         })) {
         intelligence.request(model);
         intelligence.load_on_demand(nodes, model, [&](const J &worker) {
-            return worker.value("chat_capable", true) && (!schema || worker.value("schema", true)) &&
-                   model_adapter(worker, requested);
+            return worker.value("chat_capable", true) &&
+                   (!schema || worker.value("schema", true)) && model_adapter(worker, requested);
         });
     }
     if (separator != string::npos) {
@@ -883,8 +885,10 @@ WireReply Cluster::forward_to(const string &node, GatewayCall call, const WireSi
     auto peer = client(node);
     peer.timeout = std::max(c.response_timeout, 600000L) + 10000;
     peer.idle = c.idle_timeout + 10000;
-    peer.headers = {{"X-MC-Method", call.method}, {"X-MC-Path", call.path},
-                    {"X-MC-Model", call.model}, {"X-MC-Instance", call.instance},
+    peer.headers = {{"X-MC-Method", call.method},
+                    {"X-MC-Path", call.path},
+                    {"X-MC-Model", call.model},
+                    {"X-MC-Instance", call.instance},
                     {"X-MC-Cache-Salt", call.cache_salt}};
     if (!call.range.empty())
         peer.headers["Range"] = call.range;
@@ -892,8 +896,12 @@ WireReply Cluster::forward_to(const string &node, GatewayCall call, const WireSi
 }
 
 namespace {
-bool good(int status) { return status >= 200 && status < 300; }
-bool retryable(int status) { return status == 429 || status >= 500; }
+bool good(int status) {
+    return status >= 200 && status < 300;
+}
+bool retryable(int status) {
+    return status == 429 || status >= 500;
+}
 WireReply video_response(WireReply reply, const string &id) {
     if (!good(reply.status))
         return reply;
@@ -933,7 +941,8 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
     auto colon = call.model.find(':');
     string alias = call.model.substr(0, colon);
     if (!call.model.empty())
-        require(model_alias(alias) && (colon == string::npos || model_alias(call.model.substr(colon + 1))),
+        require(model_alias(alias) &&
+                    (colon == string::npos || model_alias(call.model.substr(colon + 1))),
                 "Invalid model name");
     auto compatible = [&](const J &worker) {
         return supports_gateway(worker, call) && model_adapter(worker, call.model);
@@ -986,7 +995,8 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
     }
     if (alias.empty()) {
         require(!available.empty(), "No ready model supports this endpoint", "not_found", 404);
-        require(available.size() == 1, "Specify a model when multiple models support this endpoint");
+        require(available.size() == 1,
+                "Specify a model when multiple models support this endpoint");
         alias = call.model = *available.begin();
         intelligence.request(alias);
     } else if (named && std::none_of(nodes.begin(), nodes.end(), [&](const J &peer) {
@@ -1002,8 +1012,8 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
         string node;
         try {
             try {
-                node = pick(nodes, alias, "", false, call.bytes.size() >= 32768,
-                            true, false, {}, call.path);
+                node = pick(nodes, alias, "", false, call.bytes.size() >= 32768, true, false, {},
+                            call.path);
             } catch (const Error &e) {
                 if (e.code != "capacity")
                     throw;
@@ -1014,8 +1024,8 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
                     if (id != c.id && peer.value("online", false) &&
                         peer["workers"].contains(alias))
                         peer["workers"][alias]["active"] = 0;
-                node = pick(fresh, alias, "", false, call.bytes.size() >= 32768,
-                            true, false, {}, call.path);
+                node = pick(fresh, alias, "", false, call.bytes.size() >= 32768, true, false, {},
+                            call.path);
             }
         } catch (const Error &e) {
             if (e.status == 429)
@@ -1043,9 +1053,14 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
                 string id = data.at("id");
                 require(video_id(id), "Worker returned an invalid video ID", "upstream_error", 502);
                 auto public_id = random_id("video_");
-                state.put("video_jobs", owner, {{"id", public_id}, {"worker_id", id},
-                          {"node", node}, {"worker", call.model}, {"instance", call.instance},
-                          {"model", alias}, {"created_at", now() / 1000}});
+                state.put("video_jobs", owner,
+                          {{"id", public_id},
+                           {"worker_id", id},
+                           {"node", node},
+                           {"worker", call.model},
+                           {"instance", call.instance},
+                           {"model", alias},
+                           {"created_at", now() / 1000}});
                 return video_response(std::move(response), public_id);
             }
             if (sent || !retryable(response.status) || (video && response.status != 429))

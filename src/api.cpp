@@ -17,10 +17,9 @@ J page(J data, Headers q = {}) {
     int limit = 20;
     if (q.contains("limit")) {
         const auto &text = q.at("limit");
-        bool digits = !text.empty() && text.size() <= 3 &&
-                      std::all_of(text.begin(), text.end(), [](unsigned char c) {
-                          return std::isdigit(c);
-                      });
+        bool digits =
+            !text.empty() && text.size() <= 3 &&
+            std::all_of(text.begin(), text.end(), [](unsigned char c) { return std::isdigit(c); });
         limit = digits ? std::stoi(text) : 0;
     }
     require(limit > 0 && limit <= 100, "Limit must be 1 to 100");
@@ -190,7 +189,10 @@ J model_list(Cluster &cluster) {
             return;
         auto &row = catalog[id];
         if (row.is_null())
-            row = {{"object", "model"}, {"id", id}, {"created", 0}, {"owned_by", "mindcluster"},
+            row = {{"object", "model"},
+                   {"id", id},
+                   {"created", 0},
+                   {"owned_by", "mindcluster"},
                    {"endpoints", J::array()}};
         if (!row.contains("availability") || availability == "ready" ||
             (availability == "loading" && row.at("availability") == "sleeping"))
@@ -209,14 +211,19 @@ J model_list(Cluster &cluster) {
     for (auto &[node, m] : nodes.items())
         if (m.at("online") == true && m.contains("workers"))
             for (auto &[id, w] : m.at("workers").items())
-                if (w.value("rank", 0) == 0 && (w["state"] == "ready" ||
-                    ((w["state"] == "stopped" || w["state"] == "updating" || w["state"] == "starting") &&
-                      rules.contains(id) && cluster.intelligence.governed(rules.at(id), node, w)))) {
-                    auto endpoints = m.value("gateway", false) ? gateway_endpoints(w) :
-                                     (w.value("chat_capable", true) ?
-                                      J::array({"/v1/responses"}) : J::array());
-                    string availability = w["state"] == "ready" ? "ready" :
-                                          w["state"] == "stopped" ? "sleeping" : "loading";
+                if (w.value("rank", 0) == 0 &&
+                    (w["state"] == "ready" ||
+                     ((w["state"] == "stopped" || w["state"] == "updating" ||
+                       w["state"] == "starting") &&
+                      rules.contains(id) &&
+                      cluster.intelligence.governed(rules.at(id), node, w)))) {
+                    auto endpoints = m.value("gateway", false) ? gateway_endpoints(w)
+                                                               : (w.value("chat_capable", true)
+                                                                      ? J::array({"/v1/responses"})
+                                                                      : J::array());
+                    string availability = w["state"] == "ready"     ? "ready"
+                                          : w["state"] == "stopped" ? "sleeping"
+                                                                    : "loading";
                     add(id, endpoints, availability);
                     if (w.contains("card")) {
                         J adapter_paths = J::array();
@@ -320,10 +327,11 @@ Api::Admission Api::admit(const J &application) {
     ++u.active;
     return {this, app};
 }
-Api::Api(const Config &cfg) : c(cfg), cluster(cfg), db(cluster.state),
-    agents(c, cluster, [this](const J &request, const string &tenant, const string &memory) {
-        return respond(request, tenant, true, {}, memory);
-    }) {
+Api::Api(const Config &cfg)
+    : c(cfg), cluster(cfg), db(cluster.state),
+      agents(c, cluster, [this](const J &request, const string &tenant, const string &memory) {
+          return respond(request, tenant, true, {}, memory);
+      }) {
     auto key = secret(c.dir / "app.key");
     if (!fs::exists(c.dir / "bootstrapped")) {
         db.issue("Desktop", true, key);
@@ -682,8 +690,7 @@ J Api::respond(const J &q, const string &t, bool store, const Sink &emit,
         extend(turn, res.at("output"));
         J job;
         if (res["status"] == "completed" && memory_mode != "off" &&
-            c.options.value("extract", true) &&
-            !text_of(res.at("output")).empty())
+            c.options.value("extract", true) && !text_of(res.at("output")).empty())
             job = {{"tenant", t},
                    {"model", model},
                    {"response", res.at("id")},
@@ -707,7 +714,8 @@ J Api::admin(const string &path, const J &q) {
     if (path == "desktop-process") {
         bool managed = c.options.value("desktop_managed", false);
         if (q.value("stop", false)) {
-            require(managed, "This daemon is managed outside MindCluster Desktop", "forbidden", 403);
+            require(managed, "This daemon is managed outside MindCluster Desktop", "forbidden",
+                    403);
             std::raise(SIGTERM);
         }
         return {{"managed", managed}, {"pid", getpid()}};
@@ -716,9 +724,8 @@ J Api::admin(const string &path, const J &q) {
         return agents.handle(q);
     if (path == "intelligence") {
         if (q.value("action", "") == "save")
-            return cluster.serial("scaling-policy:" + q.at("model").get<string>(), [&] {
-                return cluster.intelligence.admin(q);
-            });
+            return cluster.serial("scaling-policy:" + q.at("model").get<string>(),
+                                  [&] { return cluster.intelligence.admin(q); });
         return cluster.intelligence.admin(q);
     }
     if (path == "aliases") {
@@ -741,7 +748,8 @@ J Api::admin(const string &path, const J &q) {
             if (!peer.contains("workers"))
                 continue;
             auto &workers = peer.at("workers");
-            require(!workers.contains(alias), "Alias is already a deployed model name", "conflict", 409);
+            require(!workers.contains(alias), "Alias is already a deployed model name", "conflict",
+                    409);
             if (workers.contains(base) && model_adapter(workers.at(base), model))
                 found = true;
         }
@@ -819,7 +827,7 @@ J Api::admin(const string &path, const J &q) {
         if (node != c.id)
             return cluster.client(node).call("/" + path, q);
         return path == "worker-benchmark" ? cluster.scheduler.benchmark(q)
-                                            : cluster.scheduler.runtime.worker_details(q);
+                                          : cluster.scheduler.runtime.worker_details(q);
     }
     if (path == "worker") {
         string node = q.value("node", c.id);
@@ -905,7 +913,9 @@ Reply Api::handle(Request &r, const Sink &emit) {
         if (call.path == "/v1/videos" && call.method == "GET") {
             auto jobs = db.list("video_jobs", tenant);
             for (auto &job : jobs)
-                job = {{"id", job.at("id")}, {"object", "video"}, {"model", job.at("model")},
+                job = {{"id", job.at("id")},
+                       {"object", "video"},
+                       {"model", job.at("model")},
                        {"created_at", job.at("created_at")}};
             return page(std::move(jobs), r.query);
         }

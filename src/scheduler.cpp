@@ -349,13 +349,14 @@ J Scheduler::execute(J req, const Sink &emit, bool extraction, J *measurement,
     runtime.observe(w, large, success, elapsed(), first, out, bytes, in, hits);
     if (measurement) {
         auto ms = elapsed();
-        *measurement = {{"status", response.value("status", "")},
-                        {"revision", w.value("revision", "")},
-                        {"runtime", w.value("runtime", "")},
-                        {"elapsed_ms", ms},
-                        {"first_text_ms", first < 0 ? J(nullptr) : J(first)},
-                        {"output_tokens", out},
-                        {"tokens_per_second", out > 0 && ms > 0 ? J(1000. * out / ms) : J(nullptr)}};
+        *measurement = {
+            {"status", response.value("status", "")},
+            {"revision", w.value("revision", "")},
+            {"runtime", w.value("runtime", "")},
+            {"elapsed_ms", ms},
+            {"first_text_ms", first < 0 ? J(nullptr) : J(first)},
+            {"output_tokens", out},
+            {"tokens_per_second", out > 0 && ms > 0 ? J(1000. * out / ms) : J(nullptr)}};
         if (success)
             runtime.record_benchmark(w, *measurement);
     }
@@ -377,12 +378,13 @@ J Scheduler::execute(J req, const Sink &emit, bool extraction, J *measurement,
 }
 J Scheduler::benchmark(const J &request) {
     J measurement;
-    J query = {{"model", request.at("id")},
-               {"cache_salt", sha(random_id())},
-               {"input", J::array({{{"role", "user"},
-                                    {"content", "Describe how rain forms in one short paragraph."}}})},
-               {"temperature", 0},
-               {"max_output_tokens", 128}};
+    J query = {
+        {"model", request.at("id")},
+        {"cache_salt", sha(random_id())},
+        {"input", J::array({{{"role", "user"},
+                             {"content", "Describe how rain forms in one short paragraph."}}})},
+        {"temperature", 0},
+        {"max_output_tokens", 128}};
     execute(std::move(query), [](const string &) {}, false, &measurement, request.at("card_id"));
     return measurement;
 }
@@ -416,8 +418,9 @@ WireReply Scheduler::forward(GatewayCall call, const WireSink &stream) {
     auto start = std::chrono::steady_clock::now();
     auto observe = [&](int status) {
         if (admission) {
-            auto elapsed = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - start).count();
+            auto elapsed =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                    .count();
             runtime.observe(worker, call.bytes.size() >= 32768, status >= 200 && status < 300,
                             elapsed, -1, 0, 0, 0, -1, status);
         }

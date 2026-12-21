@@ -19,7 +19,9 @@ helper.parent.mkdir(parents=True)
 (prefix / "bin").mkdir()
 common.daemon = prefix / "bin/mindclusterd"
 shutil.copy2(daemon, common.daemon)
-helper.write_text(monitor_adapter + """
+helper.write_text(
+    monitor_adapter
+    + """
 import json, os, sys, time
 from pathlib import Path
 op, job = sys.argv[1], Path(sys.argv[2])
@@ -37,7 +39,8 @@ elif op == "cards" and spec.get("action") == "hold":
         time.sleep(0.05)
 else:
     job.write_text(json.dumps({"cards": []}))
-""")
+"""
+)
 
 
 def jobs(node):

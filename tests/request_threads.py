@@ -1,4 +1,5 @@
 """Long streams must not hold up other requests, on either listener."""
+
 from common import *
 import http.client
 import subprocess
@@ -11,7 +12,9 @@ def online(node, peer):
 
 def active(node, model, seen_by=None):
     """Streams running on `node`'s worker, as `seen_by` sees them through heartbeats."""
-    return (seen_by or node).admin("status")["peers"][node.id]["workers"][model]["active"]
+    return (seen_by or node).admin("status")["peers"][node.id]["workers"][model][
+        "active"
+    ]
 
 
 def pair(a, b, model):
@@ -24,19 +27,34 @@ def stream(node, model, results, i):
     """Stream one response through `node`. Records status, completion, seconds, body and Retry-After."""
     begin = time.monotonic()
     c = http.client.HTTPConnection("127.0.0.1", node.cfg["port"], timeout=60)
-    c.request("POST", "/v1/responses", json.dumps({"model": model, "input": "x", "stream": True}),
-              {"Authorization": "Bearer " + node.key, "Content-Type": "application/json",
-               "X-MindCluster-User": "u"})
+    c.request(
+        "POST",
+        "/v1/responses",
+        json.dumps({"model": model, "input": "x", "stream": True}),
+        {
+            "Authorization": "Bearer " + node.key,
+            "Content-Type": "application/json",
+            "X-MindCluster-User": "u",
+        },
+    )
     r = c.getresponse()
     body = r.read().decode()
-    results[i] = (r.status, "response.completed" in body, time.monotonic() - begin, body,
-                  r.getheader("Retry-After"))
+    results[i] = (
+        r.status,
+        "response.completed" in body,
+        time.monotonic() - begin,
+        body,
+        r.getheader("Retry-After"),
+    )
     c.close()
 
 
 def start(node, model, count):
     results = [None] * count
-    threads = [threading.Thread(target=stream, args=(node, model, results, i)) for i in range(count)]
+    threads = [
+        threading.Thread(target=stream, args=(node, model, results, i))
+        for i in range(count)
+    ]
     for t in threads:
         t.start()
     return threads, results
@@ -90,7 +108,9 @@ b.stop()
 # 2. A listener refuses requests beyond request_threads at once with 503 and Retry-After,
 # instead of queueing them behind streams. Heartbeats and conversation leases may run
 # past the limit. Each listener has its own limit.
-c = Node(fake_model="slow", extract=False, capacity=16, fake_delay_ms=4000, request_threads=4)
+c = Node(
+    fake_model="slow", extract=False, capacity=16, fake_delay_ms=4000, request_threads=4
+)
 d = Node(fake_model="local", extract=False)
 pair(d, c, "slow")
 assert c.admin("status")["options"]["request_threads"] == 4
@@ -133,9 +153,16 @@ d.stop()
 # 3. request_threads must be an integer from 4 through 16384.
 for bad in (3, 16385, 8.5, "64"):
     config = Path(tmp.name) / "bad.json"
-    config.write_text(json.dumps({"fake": True, "port": port(), "peer_port": port(),
-                                  "request_threads": bad}))
-    out = subprocess.run([daemon, "--config", config, "--data", Path(tmp.name) / "bad"],
-                         capture_output=True, text=True, timeout=10)
+    config.write_text(
+        json.dumps(
+            {"fake": True, "port": port(), "peer_port": port(), "request_threads": bad}
+        )
+    )
+    out = subprocess.run(
+        [daemon, "--config", config, "--data", Path(tmp.name) / "bad"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
     assert out.returncode and "request_threads" in out.stderr, (bad, out.stderr)
 print("Invalid request_threads is refused at startup")

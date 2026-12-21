@@ -5,8 +5,8 @@
 #include <fstream>
 #include <iostream>
 #include <openssl/evp.h>
-#include <regex>
 #include <poll.h>
+#include <regex>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -144,7 +144,8 @@ J Runtime::ask_monitor(const J &request, int timeout_ms) {
         auto place = (c.dir / "monitor").string();
         const char *args[] = {"python3", script.c_str(), "monitor", place.c_str(), nullptr};
         pid_t pid;
-        int err = posix_spawnp(&pid, "python3", &files, nullptr, const_cast<char **>(args), environ);
+        int err =
+            posix_spawnp(&pid, "python3", &files, nullptr, const_cast<char **>(args), environ);
         posix_spawn_file_actions_destroy(&files);
         close(to[0]);
         close(from[1]);
@@ -421,12 +422,18 @@ J Runtime::status() {
             w["required_mib"] = performance.required(key);
         }
     }
-    return {{"hardware", hw}, {"workers", view},
+    return {{"hardware", hw},
+            {"workers", view},
             {"busy", !jobs.empty() || reserved_until > now()},
-            {"gateway", true}, {"hardware_sample_at", sampled_at},
-            {"inference_totals", {{"started_at", started_at}, {"requests", requests},
-             {"failures", failures}, {"tokens", output_tokens},
-             {"first_samples", first_samples}, {"first_total_ms", first_total}}}};
+            {"gateway", true},
+            {"hardware_sample_at", sampled_at},
+            {"inference_totals",
+             {{"started_at", started_at},
+              {"requests", requests},
+              {"failures", failures},
+              {"tokens", output_tokens},
+              {"first_samples", first_samples},
+              {"first_total_ms", first_total}}}};
 }
 J Runtime::history() {
     std::lock_guard l(mu);
@@ -514,8 +521,8 @@ void Runtime::deployment_defaults(J &spec) {
 }
 string Runtime::replica_key(const J &worker) {
     if (!worker.value("managed", false) || worker.value("fake", false) ||
-        worker.value("external", false) || worker.contains("members") || worker.value("nodes", 1) != 1 ||
-        worker.value("gpus", J::array()).empty())
+        worker.value("external", false) || worker.contains("members") ||
+        worker.value("nodes", 1) != 1 || worker.value("gpus", J::array()).empty())
         return "";
     auto model = worker.value("card", J::object());
     // A stopped video process loses its job state. Leave its lifetime under operator control.
@@ -553,7 +560,7 @@ J Runtime::catalog(const string &action, const J &request) {
         return job;
     }
     if (action == "cards" && (operation == "downloads" || operation == "pause-download" ||
-                                operation == "cancel-download")) {
+                              operation == "cancel-download")) {
         std::lock_guard lock(download_mu);
         auto query = request;
         query["active"] = active_download;
@@ -572,9 +579,8 @@ J Runtime::worker_details(const J &request) {
         std::lock_guard lock(mu);
         require(workers.contains(id), "Worker not found", "not_found", 404);
         spec = workers.at(id);
-        require(spec.value("managed", false) &&
-                    spec.value("card", J::object()).value("id", "") ==
-                        request.at("card_id").get<string>(),
+        require(spec.value("managed", false) && spec.value("card", J::object()).value("id", "") ==
+                                                    request.at("card_id").get<string>(),
                 "Worker does not belong to this card", "not_found", 404);
         errors = activity[id].errors;
     }
@@ -679,15 +685,18 @@ J Runtime::change(J spec) {
                     spec.value("lease_epoch", "") == activity[id].epoch,
                 "Replica changed since scheduling", "busy", 409);
         if (cmd == "auto-start") {
-            int need = std::max(spec.value("required_mib", 0), performance.required(Performance::identity(hw, prev)));
+            int need = std::max(spec.value("required_mib", 0),
+                                performance.required(Performance::identity(hw, prev)));
             require(prev.at("state") == "stopped" && now() - sampled_at < 15000 && need > 0 &&
                         Performance::available(hw, prev) >= need,
-                    "Replica needs a fresh memory reading and enough free memory", "insufficient_memory", 409);
+                    "Replica needs a fresh memory reading and enough free memory",
+                    "insufficient_memory", 409);
             cmd = "start";
         } else {
             require(prev.at("state") == "ready" && prev.value("active", 0) == 0 &&
                         !prev.value("pinned", false) &&
-                        now() - activity[id].last >= std::max(10000LL, spec.value("idle_ms", 10000LL)),
+                        now() - activity[id].last >=
+                            std::max(10000LL, spec.value("idle_ms", 10000LL)),
                     "Replica is active, pinned, or recently used", "busy", 409);
             cmd = "stop";
         }
@@ -735,8 +744,7 @@ J Runtime::change(J spec) {
                      (profile == "card" && spec.at("card").at("repo") == "Qwen/Qwen3-0.6B");
         int capacity = spec.value("capacity", small || profile == "gpt-oss" ? 8 : 16);
         require(capacity > 0, "Capacity must be positive");
-        require(!small || capacity <= 8,
-                "Small profile supports up to 8 requests");
+        require(!small || capacity <= 8, "Small profile supports up to 8 requests");
         spec["state"] = "provisioning";
         spec["managed"] = true;
         // The worker answers only requests with this key, so other local accounts
@@ -746,9 +754,9 @@ J Runtime::change(J spec) {
         spec["capacity"] = capacity;
         spec["gpus"] = spec.value("gpus", J::array({0}));
         if (profile == "card")
-            spec["replacing_live"] = !prev.empty() && prev.value("gpus", J::array()) == spec["gpus"] &&
-                                     (prev.value("state", "") == "ready" ||
-                                      prev.value("state", "") == "draining");
+            spec["replacing_live"] =
+                !prev.empty() && prev.value("gpus", J::array()) == spec["gpus"] &&
+                (prev.value("state", "") == "ready" || prev.value("state", "") == "draining");
         require(spec["gpus"].is_array() && !spec["gpus"].empty() &&
                     std::all_of(
                         spec["gpus"].begin(), spec["gpus"].end(),
@@ -947,8 +955,8 @@ void Runtime::transfer(const Client &client, const string &id) {
                             .at("data")
                             .get<string>();
             string decoded(data.size(), 0);
-            int n = EVP_DecodeBlock((unsigned char *)decoded.data(),
-                                    (unsigned char *)data.data(), data.size());
+            int n = EVP_DecodeBlock((unsigned char *)decoded.data(), (unsigned char *)data.data(),
+                                    data.size());
             n -= data.ends_with("==") ? 2 : data.ends_with("=") ? 1 : 0;
             require(n > 0, "Invalid artifact chunk");
             write(std::string_view(decoded.data(), n));

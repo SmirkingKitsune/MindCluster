@@ -56,7 +56,11 @@ class Agents {
     Agents(const Config &, Cluster &, Infer);
     J handle(const J &, bool relayed = false);
     void stop();
-    size_t concurrency() const { return limit; }
-    size_t retained() const { return history; }
+    size_t concurrency() const {
+        return limit;
+    }
+    size_t retained() const {
+        return history;
+    }
 };
 } // namespace mc

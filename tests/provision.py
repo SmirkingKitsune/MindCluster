@@ -25,7 +25,8 @@ spec = {"id": "qa", "gpus": [0], "profile": "qwen3", "port": 30000}
 assert worker.backend(spec) == "native"
 assert worker.backend(dict(spec, image="legacy")) == "docker"
 args = worker.server_args(
-    dict(spec, rank=1, nodes=2, rendezvous="node:5000", startup_seconds=1800), "/weights"
+    dict(spec, rank=1, nodes=2, rendezvous="node:5000", startup_seconds=1800),
+    "/weights",
 )
 assert args[args.index("--host") + 1] == "127.0.0.1"
 assert args[args.index("--tp-size") + 1] == "2"
@@ -42,7 +43,9 @@ with patch.object(worker.platform, "machine", return_value="aarch64"):
         loader = json.loads(flags[flags.index("--model-loader-extra-config") + 1])
         assert loader == {"enable_multithread_load": False, "num_threads": 1}
     assert "--weight-loader-disable-mmap" not in worker.server_args(spec, "/weights")
-    assert "--weight-loader-disable-mmap" not in worker.server_args(oss, "/weights", True)
+    assert "--weight-loader-disable-mmap" not in worker.server_args(
+        oss, "/weights", True
+    )
 with patch.object(worker.platform, "machine", return_value="x86_64"):
     assert "--weight-loader-disable-mmap" not in worker.server_args(oss, "/weights")
 native.server_log(base).write_text(
@@ -229,7 +232,9 @@ with (
     patch.object(native.platform, "machine", return_value="aarch64"),
     patch.object(native, "detect", return_value="13.0"),
     patch.object(native, "probe") as probe,
-    patch.object(native, "install", return_value={"version": "1.0.0", "method": "wheel"}),
+    patch.object(
+        native, "install", return_value={"version": "1.0.0", "method": "wheel"}
+    ),
 ):
     family = policy_base / "runtimes/aarch64-cuda13.0-py312/1.0.0"
     family.mkdir(parents=True)
@@ -247,7 +252,8 @@ with (
     ):
         (family / name).mkdir()
         native.write_record(
-            family / name / "ready.json", {"version": "1.0.0", "method": "wheel", **record}
+            family / name / "ready.json",
+            {"version": "1.0.0", "method": "wheel", **record},
         )
     locked = native.prepare(policy_base, dict(spec, install="wheel"))
     assert locked["lock"] == "sglang-1.0.0-aarch64-cuda13"
@@ -333,7 +339,9 @@ def fixture(name, version, contents, requires=()):
     contents[dist + "WHEEL"] = (
         "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
     )
-    contents[dist + "RECORD"] = "".join(k + ",,\n" for k in [*contents, dist + "RECORD"])
+    contents[dist + "RECORD"] = "".join(
+        k + ",,\n" for k in [*contents, dist + "RECORD"]
+    )
     with zipfile.ZipFile(wheels / f"{name}-{version}-py3-none-any.whl", "w") as archive:
         for path, data in contents.items():
             archive.writestr(path, data)

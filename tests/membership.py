@@ -1,4 +1,5 @@
 """Remove a peer: it stops receiving data, cannot sync or rejoin, and stops blocking policies."""
+
 from common import *
 import shutil
 import ssl
@@ -14,9 +15,15 @@ def online(node, *others):
 
 
 def attempt(node, path, body, key):
-    req = urllib.request.Request(node.url + path, json.dumps(body).encode(),
-                                 {"Authorization": "Bearer " + key,
-                                  "Content-Type": "application/json", "X-MindCluster-User": "u"})
+    req = urllib.request.Request(
+        node.url + path,
+        json.dumps(body).encode(),
+        {
+            "Authorization": "Bearer " + key,
+            "Content-Type": "application/json",
+            "X-MindCluster-User": "u",
+        },
+    )
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             return r.status, json.load(r)
@@ -31,10 +38,11 @@ def peer_call(node, path, body, token, identity=None):
     ctx.verify_mode = ssl.CERT_NONE  # local test daemon with a self-signed certificate
     if identity:
         ctx.load_cert_chain(identity / "cert.pem", identity / "key.pem")
-    req = urllib.request.Request(f"https://127.0.0.1:{node.cfg['peer_port']}{path}",
-                                 json.dumps(body).encode(),
-                                 {"Authorization": "Bearer " + token,
-                                  "Content-Type": "application/json"})
+    req = urllib.request.Request(
+        f"https://127.0.0.1:{node.cfg['peer_port']}{path}",
+        json.dumps(body).encode(),
+        {"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+    )
     try:
         with urllib.request.urlopen(req, context=ctx, timeout=5) as r:
             return r.status, json.load(r)
@@ -45,7 +53,11 @@ def peer_call(node, path, body, token, identity=None):
 a, b, c, d = [Node(extract=False) for _ in range(4)]
 for n in (b, c, d):
     n.admin("pair", a.admin("invite"))
-wait(lambda: all(online(n, *(o for o in (a, b, c, d) if o is not n)) for n in (a, b, c, d)))
+wait(
+    lambda: all(
+        online(n, *(o for o in (a, b, c, d) if o is not n)) for n in (a, b, c, d)
+    )
+)
 token = (a.root / "peer.key").read_text()
 before = a.call("/v1/conversations", {})["id"]
 wait(lambda: c.call("/v1/conversations/" + before, key=a.key)["id"] == before)
@@ -53,8 +65,14 @@ wait(lambda: c.call("/v1/conversations/" + before, key=a.key)["id"] == before)
 # A dead peer blocks new scaling policies until it is removed.
 d.stop()
 wait(lambda: not online(a, d))
-policy = {"action": "save", "owner": a.id, "model": "test-model", "peers": [a.id],
-          "min_replicas": 1, "max_replicas": 1}
+policy = {
+    "action": "save",
+    "owner": a.id,
+    "model": "test-model",
+    "peers": [a.id],
+    "min_replicas": 1,
+    "max_replicas": 1,
+}
 status, error = attempt(a, "/admin/intelligence", policy, a.admin_key)
 assert status == 503 and error["error"]["code"] == "unavailable", (status, error)
 a.admin("unpair", {"id": d.id})
@@ -64,7 +82,9 @@ assert status != 503, (status, reply)
 # Removing a peer reaches every other peer and survives their restarts.
 a.admin("unpair", {"id": c.id})
 for n in (a, b):
-    wait(lambda n=n: c.id not in peers(n) and c.id in n.admin("status")["removed_peers"])
+    wait(
+        lambda n=n: c.id not in peers(n) and c.id in n.admin("status")["removed_peers"]
+    )
 b.stop()
 b.start()
 assert c.id not in peers(b) and c.id in b.admin("status")["removed_peers"]

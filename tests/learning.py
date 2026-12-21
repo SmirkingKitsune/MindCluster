@@ -19,7 +19,9 @@ shutil.copytree(
     Path(__file__).resolve().parents[1] / "profiles", helper.parents[1] / "profiles"
 )
 common.daemon = Path(shutil.copy2(common.daemon, root / "bin"))
-helper.write_text(monitor_adapter + """
+helper.write_text(
+    monitor_adapter
+    + """
 import json, sys
 from pathlib import Path
 file = Path(sys.argv[2])
@@ -36,7 +38,8 @@ if sys.argv[1]=="stop":
     memory.write_text("115000")
     data.update(state="stopped")
 file.write_text(json.dumps(data))
-""")
+"""
+)
 blocked = threading.Event()
 release = threading.Event()
 

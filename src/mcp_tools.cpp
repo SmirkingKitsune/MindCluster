@@ -54,8 +54,9 @@ McpTools::McpTools(const Config &config, const J &server)
 // Earlier revisions keep state in a session, opened by this handshake.
 void McpTools::open() {
     session.clear();
-    auto ready = request("initialize", {{"protocolVersion", version},
-                         {"capabilities", J::object()}, {"clientInfo", identity}});
+    auto ready = request(
+        "initialize",
+        {{"protocolVersion", version}, {"capabilities", J::object()}, {"clientInfo", identity}});
     version = ready.value("protocolVersion", "");
     require(version == "2025-11-25" || version == "2025-06-18" || version == "2025-03-26",
             "MCP protocol version unavailable", "mcp_error", 502);

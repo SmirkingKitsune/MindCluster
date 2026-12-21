@@ -71,7 +71,6 @@ struct State {
     void store(const J &op, const string &stamp, int64_t &position);
     void advance(int64_t ts);
     void forget_user_ids();
-    void note_removal(const string &tenant, const string &id, const J &next,
-                      const string &stamp);
+    void note_removal(const string &tenant, const string &id, const J &next, const string &stamp);
 };
 } // namespace mc

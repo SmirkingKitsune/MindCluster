@@ -429,8 +429,7 @@ def inspect(card, cache=None, download_only=False, *, spec=None):
         if key != "tokenizer":
             cards.check(
                 any(name.endswith(WEIGHTS) for name in files),
-                "No supported checkpoint weights in "
-                + cards.within(part["repo"], sub),
+                "No supported checkpoint weights in " + cards.within(part["repo"], sub),
             )
         cards.check(
             all(type(f.get("size")) is int and f["size"] >= 0 for f in files.values()),

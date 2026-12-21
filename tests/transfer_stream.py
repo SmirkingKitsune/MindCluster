@@ -1,4 +1,5 @@
 """Weight transfers stream raw bytes: no base64, a request per 64 MiB, resumable."""
+
 from common import *
 import base64
 import hashlib
@@ -71,8 +72,12 @@ model = source.root / "models" / "demo"
 for name, content in files.items():
     (model / "weights" / name).parent.mkdir(parents=True, exist_ok=True)
     (model / "weights" / name).write_bytes(content)
-manifest = {"files": {n: {"size": len(c), "sha256": hashlib.sha256(c).hexdigest()}
-                      for n, c in files.items()}}
+manifest = {
+    "files": {
+        n: {"size": len(c), "sha256": hashlib.sha256(c).hexdigest()}
+        for n, c in files.items()
+    }
+}
 (model / "manifest.json").write_text(json.dumps(manifest))
 imported = dest.root / "imports" / "demo" / "weights"
 total = sum(len(c) for c in files.values())
@@ -106,7 +111,9 @@ with open(imported / "big.bin", "r+b") as f:
 proxy.cut = 40 * MiB
 transfer(status=502)
 partial = (imported / "big.bin").read_bytes()
-assert 0 < len(partial) < 64 * MiB and files["big.bin"].startswith(partial), len(partial)
+assert 0 < len(partial) < 64 * MiB and files["big.bin"].startswith(partial), len(
+    partial
+)
 proxy.cut = None
 reply, sent = transfer()
 assert reply["verified"] and (imported / "big.bin").read_bytes() == files["big.bin"]
@@ -123,9 +130,12 @@ tls.load_cert_chain(dest.root / "cert.pem", dest.root / "key.pem")
 
 
 def ask(body, context=tls):
-    conn = http.client.HTTPSConnection("127.0.0.1", source.cfg["peer_port"], timeout=10,
-                                       context=context)
-    conn.request("POST", "/artifact-data", json.dumps(body), {"Content-Type": "application/json"})
+    conn = http.client.HTTPSConnection(
+        "127.0.0.1", source.cfg["peer_port"], timeout=10, context=context
+    )
+    conn.request(
+        "POST", "/artifact-data", json.dumps(body), {"Content-Type": "application/json"}
+    )
     r = conn.getresponse()
     data = r.read()
     conn.close()
@@ -133,20 +143,40 @@ def ask(body, context=tls):
 
 
 status, kind, data = ask({"id": "demo", "file": "big.bin", "offset": 5, "length": 1000})
-assert (status, kind, data) == (200, "application/octet-stream", files["big.bin"][5:1005])
-status, _, data = ask({"id": "demo", "file": "nested/small.bin", "offset": 690, "length": MiB})
+assert (status, kind, data) == (
+    200,
+    "application/octet-stream",
+    files["big.bin"][5:1005],
+)
+status, _, data = ask(
+    {"id": "demo", "file": "nested/small.bin", "offset": 690, "length": MiB}
+)
 assert status == 200 and data == files["nested/small.bin"][690:]
-status, _, data = ask({"id": "demo", "file": "big.bin", "offset": len(files["big.bin"]), "length": 1})
-assert status == 400 and json.loads(data)["error"]["message"] == "Invalid artifact range"
-status, _, data = ask({"id": "demo", "file": "../manifest.json", "offset": 0, "length": 1})
+status, _, data = ask(
+    {"id": "demo", "file": "big.bin", "offset": len(files["big.bin"]), "length": 1}
+)
+assert (
+    status == 400 and json.loads(data)["error"]["message"] == "Invalid artifact range"
+)
+status, _, data = ask(
+    {"id": "demo", "file": "../manifest.json", "offset": 0, "length": 1}
+)
 assert status == 400 and json.loads(data)["error"]["message"] == "Unknown file"
-status, _, _ = ask({"id": "demo", "file": "big.bin", "offset": 0, "length": 1}, anonymous)
+status, _, _ = ask(
+    {"id": "demo", "file": "big.bin", "offset": 0, "length": 1}, anonymous
+)
 assert status == 401
 
 # Peers that only know the base64 chunks still get them.
-peer = http.client.HTTPSConnection("127.0.0.1", source.cfg["peer_port"], timeout=10, context=tls)
-peer.request("POST", "/artifact", json.dumps({"id": "demo", "file": "big.bin", "offset": 0}),
-             {"Content-Type": "application/json"})
+peer = http.client.HTTPSConnection(
+    "127.0.0.1", source.cfg["peer_port"], timeout=10, context=tls
+)
+peer.request(
+    "POST",
+    "/artifact",
+    json.dumps({"id": "demo", "file": "big.bin", "offset": 0}),
+    {"Content-Type": "application/json"},
+)
 chunk = base64.b64decode(json.load(peer.getresponse())["data"])
-assert chunk == files["big.bin"][:768 * 1024]
+assert chunk == files["big.bin"][: 768 * 1024]
 print("transfer stream ok")

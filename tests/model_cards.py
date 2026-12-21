@@ -1368,9 +1368,12 @@ with hub_patches[0], hub_patches[1], hub_patches[2]:
     assert set(inspected["target"]["files"]) == {first, "Q4/m-00002-of-00002.gguf"}
     # Joining needs the GGUF's size again in free space.
     size = sum(len(files["org/split"][n]) for n in inspected["target"]["files"])
-    assert provisioning.remaining_bytes(
-        {"target": inspected["target"]}, {"target": Path(tmp.name) / "none"}
-    ) == 2 * size
+    assert (
+        provisioning.remaining_bytes(
+            {"target": inspected["target"]}, {"target": Path(tmp.name) / "none"}
+        )
+        == 2 * size
+    )
 
     # Pausing while the files are joined keeps them for the next attempt.
     folder = Path(tmp.name) / "split"
@@ -1402,7 +1405,6 @@ with hub_patches[0], refetch:
     assert worker.snapshot("org/split", "main", folder, gguf=first) == manifest
 args = worker.server_args(dict(spec, card=split), "/weights")
 assert "/weights/Q4/m.gguf" in args
-
 
 
 # Diffusers repositories keep each component in its own folder, and SGLang loads
@@ -1575,10 +1577,9 @@ with hub_patches[0], hub_patches[1]:
     with patch.object(
         provisioning,
         "model_config",
-        side_effect=lambda part, snap, name="config.json": reads.append(
-            (part["repo"], name)
-        )
-        or config_of(part, snap, name),
+        side_effect=lambda part, snap, name="config.json": (
+            reads.append((part["repo"], name)) or config_of(part, snap, name)
+        ),
     ):
         drafted = provisioning.inspect(plain, spec={"runtime": "native"})
 assert ("org/drafts", "b/config.json") in reads
@@ -1677,10 +1678,16 @@ files["org/quants"] = {
     "engram/M-engram-Q8_0.gguf_file": b"unused",
 }
 # A model named Eagle keeps its files: nothing beside them looks like a model.
-files["org/eagle"] = {"Eagle-7B-Q4_K_M.gguf": b"unused", "Eagle-7B-Q8_0.gguf": b"unused"}
+files["org/eagle"] = {
+    "Eagle-7B-Q4_K_M.gguf": b"unused",
+    "Eagle-7B-Q8_0.gguf": b"unused",
+}
 with hub_patches[0], hub_patches[1], hub_patches[2]:
     info = cards.huggingface({"repo": "org/quants"})
-    assert sorted(info["gguf"]) == ["M-Q8_0.gguf", "Q4_K_M/M-Q4_K_M-00001-of-00002.gguf"]
+    assert sorted(info["gguf"]) == [
+        "M-Q8_0.gguf",
+        "Q4_K_M/M-Q4_K_M-00001-of-00002.gguf",
+    ]
     assert sorted(info["gguf_drafts"], key=lambda d: d["file"]) == [
         {"file": "MTP/dflash-M-Q8_0.gguf", "algorithm": "DFLASH", "parts": 1},
         {"file": "MTP/mtp-M-Q8_0.gguf", "algorithm": "NEXTN", "parts": 1},

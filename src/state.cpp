@@ -6,10 +6,10 @@ namespace {
 // Earlier versions kept each user's raw ID in "users". Nothing reads it, so this version
 // drops those rows wherever they come from. The kind stays so older peers' events and
 // copies are still accepted.
-const std::set<string> kinds = {"applications", "users",    "conversations", "responses",
-                                "items",        "memories", "summaries",     "model_aliases",
-                                "video_jobs", "agents", "agent_routines", "agent_runs",
-                                "mcp_servers", "scaling_policies"};
+const std::set<string> kinds = {
+    "applications",   "users",      "conversations", "responses",       "items",
+    "memories",       "summaries",  "model_aliases", "video_jobs",      "agents",
+    "agent_routines", "agent_runs", "mcp_servers",   "scaling_policies"};
 string table(const string &kind) {
     require(kinds.contains(kind), "Unknown collection");
     return kind;
@@ -144,10 +144,12 @@ J State::list(string k, string t, string p) {
 J State::recent(string k, string t, size_t limit) {
     std::lock_guard l(mu);
     J out = J::array();
-    for (auto &r : sql("SELECT data FROM " + table(k) +
-                           " WHERE tenant=? AND parent='' ORDER BY stamp DESC,position DESC,id DESC "
-                           "LIMIT " + std::to_string(limit),
-                       {t}))
+    for (auto &r :
+         sql("SELECT data FROM " + table(k) +
+                 " WHERE tenant=? AND parent='' ORDER BY stamp DESC,position DESC,id DESC "
+                 "LIMIT " +
+                 std::to_string(limit),
+             {t}))
         out.push_back(J::parse(r[0]));
     return out;
 }
@@ -356,10 +358,8 @@ J State::export_rows(const J &cursor) {
                 break;
         }
     }
-    return {{"rows", std::move(rows)},
-            {"next", nullptr},
-            {"versions", versions()},
-            {"clock", clock}};
+    return {
+        {"rows", std::move(rows)}, {"next", nullptr}, {"versions", versions()}, {"clock", clock}};
 }
 void State::import_rows(const J &rows) {
     std::lock_guard l(mu);
@@ -465,7 +465,8 @@ size_t State::trim_runs(const string &t, size_t keep) {
     std::lock_guard l(mu);
     std::vector<string> stale;
     for (auto &r : sql("SELECT id,data FROM agent_runs WHERE tenant=? AND parent='' ORDER BY "
-                       "stamp DESC,position DESC,id DESC LIMIT -1 OFFSET " + std::to_string(keep),
+                       "stamp DESC,position DESC,id DESC LIMIT -1 OFFSET " +
+                           std::to_string(keep),
                        {t})) {
         auto run = J::parse(r[1], nullptr, false);
         if (!run.is_object() || run.value("status", "") != "running")
@@ -657,8 +658,8 @@ void State::finish_job(const J &job, Outcome outcome, const J &records) {
         // branches that saw it still do.
         J again;
         string previous;
-        for (auto &row : sql("SELECT stamp,data FROM memories WHERE tenant=? AND parent=?",
-                             {t, scope})) {
+        for (auto &row :
+             sql("SELECT stamp,data FROM memories WHERE tenant=? AND parent=?", {t, scope})) {
             auto m = J::parse(row[1]);
             if (m.value("content", "") == content) {
                 previous = m.value("source_stamp", row[0]);

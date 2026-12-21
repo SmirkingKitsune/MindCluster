@@ -18,7 +18,7 @@ case "$1" in
   pull)
     [ -e {tmp.name}/PULL_RETURNS ] && exit 0
     sleep 300 & echo $! > {grandchild}; wait ;;
-  image) echo "lmsysorg/sglang@sha256:{'a' * 64}" ;;
+  image) echo "lmsysorg/sglang@sha256:{"a" * 64}" ;;
   run) echo container ;;
   inspect) echo true ;;
 esac
@@ -30,7 +30,11 @@ os.environ["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
 
 
 def helpers(node):
-    out = subprocess.run(["pgrep", "-f", f"worker.py deploy {node.root}/"], capture_output=True, text=True)
+    out = subprocess.run(
+        ["pgrep", "-f", f"worker.py deploy {node.root}/"],
+        capture_output=True,
+        text=True,
+    )
     return out.stdout.split()
 
 
@@ -47,7 +51,15 @@ def worker_state(node, alias):
 
 
 def deploy(node, alias, **extra):
-    spec = dict(action="deploy", id=alias, profile="qwen3", runtime="docker", gpus=[0], port=port(), **extra)
+    spec = dict(
+        action="deploy",
+        id=alias,
+        profile="qwen3",
+        runtime="docker",
+        gpus=[0],
+        port=port(),
+        **extra,
+    )
     node.admin("worker", spec)
 
 
@@ -85,7 +97,9 @@ weights.write_bytes(b"weights")
 manifest = {
     "repo": "Qwen/Qwen3-8B",
     "revision": "b" * 40,
-    "files": {weights.name: {"size": 7, "sha256": hashlib.sha256(b"weights").hexdigest()}},
+    "files": {
+        weights.name: {"size": 7, "sha256": hashlib.sha256(b"weights").hexdigest()}
+    },
 }
 (imported / "manifest.json").write_text(json.dumps(manifest))
 deploy(node, "late", **{"import": True})
@@ -93,6 +107,9 @@ wait(lambda: "inspect -f" in log.read_text())
 node.proc.terminate()
 node.proc.wait(timeout=10)
 wait(lambda: not helpers(node), timeout=8)
-assert any(line.startswith("rm -f ") and line.endswith("-late") for line in log.read_text().splitlines()), log.read_text()
+assert any(
+    line.startswith("rm -f ") and line.endswith("-late")
+    for line in log.read_text().splitlines()
+), log.read_text()
 assert imported.is_dir() and not (node.root / "models" / "late").exists()
 print("Deployment jobs stop with the daemon")

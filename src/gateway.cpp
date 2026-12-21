@@ -15,33 +15,72 @@ struct Endpoint {
     bool native_model = true;
 };
 const Endpoint endpoints[] = {
-    {"/v1/chat/completions", {"llm","vlm","omni","audio"},
-     {"model","messages","stream","stream_options","temperature","top_p","max_tokens",
-      "max_completion_tokens","stop","n","presence_penalty","frequency_penalty","seed",
-      "logprobs","top_logprobs","logit_bias","response_format","tools","tool_choice",
-      "parallel_tool_calls","reasoning_effort","modalities","audio","user","store"}},
-    {"/v1/completions", {"llm"}, {"model","prompt","stream","stream_options","temperature",
-      "top_p","max_tokens","stop","n","echo","best_of","presence_penalty","frequency_penalty",
-      "seed","logprobs","logit_bias","user"}},
-    {"/generate", {"llm","vlm","diffusion-language"},
-     {"model","text","input_ids","sampling_params","stream","return_logprob"}, {}, false, false},
-    {"/v1/embeddings", {"embedding"}, {"model","input","encoding_format","dimensions","user"}},
-    {"/v1/rerank", {"rerank"}, {"model","query","documents","top_n","return_documents"}},
-    {"/classify", {"rerank","reward"}, {"model","text","input_ids"}, {}, false, false},
-    {"/v1/score", {"reward","rerank","decision"}, {"model","query","items","label_token_ids",
-      "apply_softmax","item_first","return_logprobs"}},
-    {"/v1/decisions", {"decision"}, {"model","input","questions","temperature","prompt_format_version"}},
-    {"/v1/images/generations", {"diffusion-media"}, {"model","prompt","negative_prompt","n",
-      "size","width","height","seed","quality","guidance_scale","num_inference_steps",
-      "output_format","response_format"}},
-    {"/v1/videos", {"diffusion-media"}, {"model","prompt","negative_prompt","n","seconds","size",
-      "width","height","fps","num_frames","seed","guidance_scale","num_inference_steps"},
-      {"input_reference","video_reference"}},
-    {"/v1/audio/speech", {"tts","omni","audio"}, {"model","input","voice","language","instructions",
-      "speed","response_format","stream"}},
-    {"/v1/audio/transcriptions", {"asr","omni","audio"},
-     {"model","language","prompt","temperature","response_format","stream","timestamp_granularities[]"},
-     {"file"}, true},
+    {"/v1/chat/completions",
+     {"llm", "vlm", "omni", "audio"},
+     {"model",
+      "messages",
+      "stream",
+      "stream_options",
+      "temperature",
+      "top_p",
+      "max_tokens",
+      "max_completion_tokens",
+      "stop",
+      "n",
+      "presence_penalty",
+      "frequency_penalty",
+      "seed",
+      "logprobs",
+      "top_logprobs",
+      "logit_bias",
+      "response_format",
+      "tools",
+      "tool_choice",
+      "parallel_tool_calls",
+      "reasoning_effort",
+      "modalities",
+      "audio",
+      "user",
+      "store"}},
+    {"/v1/completions",
+     {"llm"},
+     {"model", "prompt", "stream", "stream_options", "temperature", "top_p", "max_tokens", "stop",
+      "n", "echo", "best_of", "presence_penalty", "frequency_penalty", "seed", "logprobs",
+      "logit_bias", "user"}},
+    {"/generate",
+     {"llm", "vlm", "diffusion-language"},
+     {"model", "text", "input_ids", "sampling_params", "stream", "return_logprob"},
+     {},
+     false,
+     false},
+    {"/v1/embeddings", {"embedding"}, {"model", "input", "encoding_format", "dimensions", "user"}},
+    {"/v1/rerank", {"rerank"}, {"model", "query", "documents", "top_n", "return_documents"}},
+    {"/classify", {"rerank", "reward"}, {"model", "text", "input_ids"}, {}, false, false},
+    {"/v1/score",
+     {"reward", "rerank", "decision"},
+     {"model", "query", "items", "label_token_ids", "apply_softmax", "item_first",
+      "return_logprobs"}},
+    {"/v1/decisions",
+     {"decision"},
+     {"model", "input", "questions", "temperature", "prompt_format_version"}},
+    {"/v1/images/generations",
+     {"diffusion-media"},
+     {"model", "prompt", "negative_prompt", "n", "size", "width", "height", "seed", "quality",
+      "guidance_scale", "num_inference_steps", "output_format", "response_format"}},
+    {"/v1/videos",
+     {"diffusion-media"},
+     {"model", "prompt", "negative_prompt", "n", "seconds", "size", "width", "height", "fps",
+      "num_frames", "seed", "guidance_scale", "num_inference_steps"},
+     {"input_reference", "video_reference"}},
+    {"/v1/audio/speech",
+     {"tts", "omni", "audio"},
+     {"model", "input", "voice", "language", "instructions", "speed", "response_format", "stream"}},
+    {"/v1/audio/transcriptions",
+     {"asr", "omni", "audio"},
+     {"model", "language", "prompt", "temperature", "response_format", "stream",
+      "timestamp_granularities[]"},
+     {"file"},
+     true},
 };
 string canonical(const string &path) {
     if (path == "/v1/classify")
@@ -146,8 +185,8 @@ Form parse_form(const Endpoint &route, std::string_view bytes, const string &con
 
 bool base64_data(std::string_view data) {
     return !data.empty() && std::all_of(data.begin(), data.end(), [](unsigned char ch) {
-        return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
-               (ch >= '0' && ch <= '9') || ch == '+' || ch == '/' || ch == '=';
+        return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+               ch == '+' || ch == '/' || ch == '=';
     });
 }
 bool data_image(std::string_view url) {
@@ -164,8 +203,8 @@ void validate_messages(const J &q, const string &family_name = "") {
     for (const auto &message : q.at("messages")) {
         require(message.is_object(), "Expected message object");
         for (const auto &[key, _] : message.items())
-            require(key == "role" || key == "content" || key == "name" ||
-                        key == "tool_calls" || key == "tool_call_id" || key == "refusal",
+            require(key == "role" || key == "content" || key == "name" || key == "tool_calls" ||
+                        key == "tool_call_id" || key == "refusal",
                     "Unsupported message field: " + key);
         if (!message.contains("content") || !message["content"].is_array())
             continue;
@@ -173,10 +212,11 @@ void validate_messages(const J &q, const string &family_name = "") {
             string type = part.value("type", "");
             if (type == "image_url") {
                 const auto &image = part.at("image_url");
-                require(part.size() == 2 && image.is_object() && image.contains("url") &&
-                            (image.size() == 1 || (image.size() == 2 && image.contains("detail"))) &&
-                            data_image(image.at("url").get<string>()),
-                        "Use an inline base64 image for vision requests");
+                require(
+                    part.size() == 2 && image.is_object() && image.contains("url") &&
+                        (image.size() == 1 || (image.size() == 2 && image.contains("detail"))) &&
+                        data_image(image.at("url").get<string>()),
+                    "Use an inline base64 image for vision requests");
                 require(family_name.empty() || family_name == "vlm" || family_name == "omni",
                         "Choose a vision-capable model", "unsupported_model");
             } else if (type == "input_audio") {
@@ -217,7 +257,8 @@ J validate_json(const Endpoint &route, J q, const string &family_name = "") {
         // The gateway does not persist chat completions. Some worker versions don't accept store.
         q.erase("store");
         if (auto it = q.find("audio"); it != q.end() && !it->is_null()) {
-            require(it->is_object() && std::all_of(it->begin(), it->end(), [](const J &v) { return v.is_string(); }),
+            require(it->is_object() && std::all_of(it->begin(), it->end(),
+                                                   [](const J &v) { return v.is_string(); }),
                     "Invalid audio options");
             for (const auto &[key, _] : it->items())
                 require(key == "voice" || key == "format", "Unsupported audio option");
@@ -308,7 +349,8 @@ GatewayCall gateway_request(Request &request) {
     auto header = request.headers.find("content-type");
     call.content_type = header == request.headers.end() ? "application/json" : header->second;
     if (lower(call.content_type).starts_with("multipart/form-data")) {
-        require(!route->files.empty(), "This endpoint requires JSON", "unsupported_media_type", 415);
+        require(!route->files.empty(), "This endpoint requires JSON", "unsupported_media_type",
+                415);
         call.bytes = std::move(request.bytes);
         call.model = parse_form(*route, call.bytes, call.content_type).model;
     } else {
@@ -352,7 +394,9 @@ void gateway_payload(GatewayCall &call, const J &worker) {
         if (form.has_model)
             call.bytes.replace(form.start, form.end - form.start, model);
         else {
-            auto field = form.boundary + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" + model + "\r\n";
+            auto field = form.boundary +
+                         "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" + model +
+                         "\r\n";
             call.bytes.insert(0, field);
         }
     } else {
@@ -361,8 +405,9 @@ void gateway_payload(GatewayCall &call, const J &worker) {
         if (worker.value("omni_text_only", false) && q.contains("modalities")) {
             const auto &modalities = q.at("modalities");
             require(modalities.is_null() ||
-                        (modalities.is_array() && std::none_of(modalities.begin(), modalities.end(),
-                            [](const J &modality) { return modality != "text"; })),
+                        (modalities.is_array() &&
+                         std::none_of(modalities.begin(), modalities.end(),
+                                      [](const J &modality) { return modality != "text"; })),
                     "This model produces text output only", "unsupported_model");
         }
         if (route->native_model)

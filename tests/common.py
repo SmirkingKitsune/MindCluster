@@ -106,10 +106,18 @@ class Node:
             self.proc.wait(timeout=10)
 
     def call(self, path, body=None, method=None, key=None, user="u", status=200):
-        headers = {"Authorization": "Bearer " + (key or self.key), "Content-Type": "application/json"}
+        headers = {
+            "Authorization": "Bearer " + (key or self.key),
+            "Content-Type": "application/json",
+        }
         if user:
             headers["X-MindCluster-User"] = user
-        req = urllib.request.Request(self.url + path, None if body is None else json.dumps(body).encode(), headers, method=method)
+        req = urllib.request.Request(
+            self.url + path,
+            None if body is None else json.dumps(body).encode(),
+            headers,
+            method=method,
+        )
         try:
             r = urllib.request.urlopen(req, timeout=15)
         except urllib.error.HTTPError as e:

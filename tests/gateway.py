@@ -295,7 +295,9 @@ vision = {
     ]
 }
 assert wire("/v1/chat/completions", vision)[0] == 400
-assert payload("/v1/chat/completions", dict(vision, model="vision"))["model"] == "vision"
+assert (
+    payload("/v1/chat/completions", dict(vision, model="vision"))["model"] == "vision"
+)
 status, h, data = wire(
     "/v1/chat/completions", {**vision, "model": "assistant", "stream": True}
 )

@@ -1,5 +1,6 @@
 """Connections stay open between requests: on the API and peer ports, from peer to
 peer, and to upstream workers."""
+
 from common import *
 import http.client
 import socket
@@ -46,15 +47,20 @@ idle.sendall(HEALTH)
 status, headers, _ = read_reply(idle)
 assert status == "HTTP/1.1 200 OK" and headers["keep-alive"] == "timeout=30", headers
 closed_after = []
-waiter = threading.Thread(target=lambda: closed_after.append(seconds_until_closed(idle)))
+waiter = threading.Thread(
+    target=lambda: closed_after.append(seconds_until_closed(idle))
+)
 waiter.start()
 
 # The API port answers several requests on one connection, errors included.
 api = http.client.HTTPConnection("127.0.0.1", a.cfg["port"], timeout=10)
 api.connect()
 first = api.sock
-auth = {"Authorization": "Bearer " + a.key, "Content-Type": "application/json",
-        "X-MindCluster-User": "u"}
+auth = {
+    "Authorization": "Bearer " + a.key,
+    "Content-Type": "application/json",
+    "X-MindCluster-User": "u",
+}
 for method, path, body, expected in [
     ("GET", "/health", None, 200),
     ("POST", "/v1/responses", "{not json", 400),
@@ -68,8 +74,12 @@ for method, path, body, expected in [
     assert reply.status == expected, (path, reply.status)
     assert not reply.will_close and api.sock is first, path
 # A streamed response still ends its connection.
-api.request("POST", "/v1/responses",
-            json.dumps({"model": "test-model", "input": "hi", "stream": True}), auth)
+api.request(
+    "POST",
+    "/v1/responses",
+    json.dumps({"model": "test-model", "input": "hi", "stream": True}),
+    auth,
+)
 reply = api.getresponse()
 assert reply.status == 200 and reply.getheader("Content-Type") == "text/event-stream"
 assert b"response.completed" in reply.read() and reply.will_close
@@ -84,6 +94,7 @@ with socket.create_connection(("127.0.0.1", a.cfg["port"]), timeout=10) as raw:
     while chunk := raw.recv(4096):
         rest += chunk
     assert rest.startswith(b"HTTP/1.1 200 OK") and b"Connection: close" in rest, rest
+
 
 # Peers reuse their connections. The heartbeat syncs each peer every 250 ms, which
 # used to cost a TCP connection and a TLS handshake each time. b advertises a proxy
@@ -151,7 +162,9 @@ tls = ssl.create_default_context()
 tls.check_hostname = False
 tls.verify_mode = ssl.CERT_NONE  # local test daemon with a self-signed certificate
 tls.load_cert_chain(b.root / "cert.pem", b.root / "key.pem")
-peer = http.client.HTTPSConnection("127.0.0.1", a.cfg["peer_port"], timeout=10, context=tls)
+peer = http.client.HTTPSConnection(
+    "127.0.0.1", a.cfg["peer_port"], timeout=10, context=tls
+)
 peer.connect()
 first = peer.sock
 for _ in range(3):
@@ -164,7 +177,9 @@ peer.close()
 # response on a new TLS connection waited for a delayed acknowledgement, about 40 ms.
 took = []
 for _ in range(5):
-    peer = http.client.HTTPSConnection("127.0.0.1", a.cfg["peer_port"], timeout=10, context=tls)
+    peer = http.client.HTTPSConnection(
+        "127.0.0.1", a.cfg["peer_port"], timeout=10, context=tls
+    )
     peer.connect()
     start = time.monotonic()
     peer.request("GET", "/no-such-route")
@@ -206,30 +221,49 @@ class Worker(BaseHTTPRequestHandler):
         q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         served.append(self.number)
         n = len(served)
-        output = {"type": "message", "id": f"msg_{n}", "role": "assistant",
-                  "content": [{"type": "output_text", "text": "ok", "annotations": []}]}
-        result = {"id": f"resp_{n}", "object": "response", "output": [output],
-                  "status": "completed", "usage": {"output_tokens": 1}}
+        output = {
+            "type": "message",
+            "id": f"msg_{n}",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+        }
+        result = {
+            "id": f"resp_{n}",
+            "object": "response",
+            "output": [output],
+            "status": "completed",
+            "usage": {"output_tokens": 1},
+        }
         if q["stream"]:
             event = {"type": "response.completed", "response": result}
-            self.send(("data: " + json.dumps(event) + "\n\n").encode(), "text/event-stream")
+            self.send(
+                ("data: " + json.dumps(event) + "\n\n").encode(), "text/event-stream"
+            )
         else:
             self.send(json.dumps(result).encode())
 
 
 server = ThreadingHTTPServer(("127.0.0.1", 0), Worker)
 threading.Thread(target=server.serve_forever, daemon=True).start()
-c = Node(extract=False, workers=[dict(id="kept", url=f"http://127.0.0.1:{server.server_port}")])
+c = Node(
+    extract=False,
+    workers=[dict(id="kept", url=f"http://127.0.0.1:{server.server_port}")],
+)
 wait(lambda: c.call("/v1/models/kept")["id"] == "kept")
 for i in range(6):
     if i != 2:
         c.call("/v1/responses", {"model": "kept", "input": str(i)})
         continue
     # A streamed reply in between leaves the connection usable too.
-    req = urllib.request.Request(c.url + "/v1/responses",
-                                 json.dumps({"model": "kept", "input": "s", "stream": True}).encode(),
-                                 {"Authorization": "Bearer " + c.key,
-                                  "Content-Type": "application/json", "X-MindCluster-User": "u"})
+    req = urllib.request.Request(
+        c.url + "/v1/responses",
+        json.dumps({"model": "kept", "input": "s", "stream": True}).encode(),
+        {
+            "Authorization": "Bearer " + c.key,
+            "Content-Type": "application/json",
+            "X-MindCluster-User": "u",
+        },
+    )
     with urllib.request.urlopen(req, timeout=15) as r:
         assert b"response.completed" in r.read()
 # Health checks can briefly hold the kept connection, which opens a second one.

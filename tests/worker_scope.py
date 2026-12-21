@@ -24,7 +24,7 @@ calls = root / "calls"
 (fake / "systemd-run").write_text(
     "#!/bin/sh\n"
     f'echo "$*" >> "{calls}"\n'
-    'for last; do :; done\n'
+    "for last; do :; done\n"
     '[ "$last" = true ] && exit "${FAKE_PROBE:-0}"\n'
     "exit 0\n"
 )
@@ -38,9 +38,13 @@ assert not calls.exists()
 # Under the service, the worker runs in a scope named after its folder.
 wrapped = native.scoped(folder, command, env)
 systemd_run = str(fake / "systemd-run")
-assert wrapped[:5] == [systemd_run, "--user", "--scope", "--quiet", "--collect"], wrapped
+assert wrapped[:5] == [systemd_run, "--user", "--scope", "--quiet", "--collect"], (
+    wrapped
+)
 unit = wrapped[5]
-assert unit.startswith("--unit=mindcluster-worker-qwen3_small_1-0123456789abcdef-"), unit
+assert unit.startswith("--unit=mindcluster-worker-qwen3_small_1-0123456789abcdef-"), (
+    unit
+)
 assert len(unit.rsplit("-", 1)[1]) == 8, unit
 assert wrapped[6] == f"--description=MindCluster worker {folder.name}"
 assert wrapped[7:] == ["--", *command]
@@ -55,11 +59,14 @@ assert native.scoped(folder, command, env | {"PATH": "/nonexistent"}) == command
 # On a host with a systemd user manager, the real worker keeps the process ID and
 # session that native.identity() records, and runs in its scope.
 real = shutil.which("systemd-run")
-if real and not subprocess.run(
-    [real, "--user", "--scope", "--quiet", "--collect", "--", "true"],
-    capture_output=True,
-    check=False,
-).returncode:
+if (
+    real
+    and not subprocess.run(
+        [real, "--user", "--scope", "--quiet", "--collect", "--", "true"],
+        capture_output=True,
+        check=False,
+    ).returncode
+):
     env = os.environ | {"MC_SYSTEMD_SCOPE": "user"}
     proc = subprocess.Popen(
         native.scoped(folder, ["sleep", "30"], env),

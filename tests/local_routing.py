@@ -1,4 +1,5 @@
 """A peer routes each request with its own view, without asking the coordinator first."""
+
 from common import *
 import selectors
 import ssl
@@ -60,13 +61,20 @@ ingress.admin("pair", leader.admin("invite"))
 
 def ready():
     views = [n.admin("status") for n in (ingress, leader)]
-    return all(len(s["peers"]) == 2 and s["coordinator"] == leader.id and
-               all(p["online"] for p in s["peers"].values()) for s in views)
+    return all(
+        len(s["peers"]) == 2
+        and s["coordinator"] == leader.id
+        and all(p["online"] for p in s["peers"].values())
+        for s in views
+    )
 
 
 wait(ready)
 # Requests for the coordinator's model still reach it.
-assert ingress.call("/v1/responses", {"model": "alternate", "input": "x"})["status"] == "completed"
+assert (
+    ingress.call("/v1/responses", {"model": "alternate", "input": "x"})["status"]
+    == "completed"
+)
 
 
 def timed():
@@ -92,8 +100,14 @@ tls.check_hostname = False
 tls.verify_mode = ssl.CERT_NONE  # local test daemon with a self-signed certificate
 tls.load_cert_chain(ingress.root / "cert.pem", ingress.root / "key.pem")
 question = {"model": "test-model", "prefix": "", "schema": False, "large": False}
-req = urllib.request.Request(f"https://127.0.0.1:{leader.cfg['peer_port']}/pick",
-                             json.dumps(question).encode(), {"Content-Type": "application/json"})
+req = urllib.request.Request(
+    f"https://127.0.0.1:{leader.cfg['peer_port']}/pick",
+    json.dumps(question).encode(),
+    {"Content-Type": "application/json"},
+)
 with urllib.request.urlopen(req, context=tls, timeout=5) as r:
     assert json.load(r)["id"] == ingress.id
-print("local routing ok: %.0f ms median with a slow coordinator" % (statistics.median(took) * 1000))
+print(
+    "local routing ok: %.0f ms median with a slow coordinator"
+    % (statistics.median(took) * 1000)
+)

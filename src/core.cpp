@@ -191,7 +191,8 @@ struct Buffer {
                     auto value = v.substr(i + 1);
                     auto first = value.find_first_not_of(" \t\r\n");
                     auto last = value.find_last_not_of(" \t\r\n");
-                    if (first != value.npos && value.substr(first, last - first + 1).find_first_of("\r\n") == value.npos)
+                    if (first != value.npos &&
+                        value.substr(first, last - first + 1).find_first_of("\r\n") == value.npos)
                         b.headers[name] = value.substr(first, last - first + 1);
                 }
             }
@@ -433,8 +434,8 @@ WireReply Client::forward(const string &method, const string &path, const string
     require(content_type.find_first_of("\r\n") == string::npos, "Invalid content type");
     Buffer b{};
     b.capture_headers = true;
-    b.capture_mcp = headers.contains("Accept") &&
-                    headers.at("Accept") == "application/json, text/event-stream";
+    b.capture_mcp =
+        headers.contains("Accept") && headers.at("Accept") == "application/json, text/event-stream";
     b.wire = stream;
     request(*this, method, path, body.empty() ? nullptr : &body, content_type, b);
     return {int(b.status), std::move(b.headers), std::move(b.buf)};

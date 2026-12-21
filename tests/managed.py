@@ -207,8 +207,15 @@ def conversation_path(chat):
 
 n.call(conversation_path(local_chat), {"memory_scope": "global"}, user=user, status=400)
 n.call(conversation_path(local_chat), {"metadata": {"label": "Local"}}, user=user)
-for content, chat in [("global seed", None), ("local seed", local_chat), ("other seed", global_chat)]:
-    n.admin("edit", {"user": user, "content": content, "conversation": chat["id"] if chat else ""})
+for content, chat in [
+    ("global seed", None),
+    ("local seed", local_chat),
+    ("other seed", global_chat),
+]:
+    n.admin(
+        "edit",
+        {"user": user, "content": content, "conversation": chat["id"] if chat else ""},
+    )
 
 
 def from_peer(path, body=None):
@@ -236,7 +243,10 @@ wait(lambda: from_peer("/v1/models/test-model")["id"] == "test-model")
 
 
 def scoped_turn(message, **flags):
-    return from_peer("/v1/responses", {"model": "test-model", "input": "scope-check " + message, **flags})
+    return from_peer(
+        "/v1/responses",
+        {"model": "test-model", "input": "scope-check " + message, **flags},
+    )
 
 
 root = scoped_turn("root", conversation=local_chat["id"])
@@ -245,8 +255,16 @@ child = scoped_turn("child", previous_response_id=root["id"])
 assert model_memories() == {"local seed"}
 grandchild = scoped_turn("grandchild", previous_response_id=child["id"])
 assert model_memories() == {"local seed"}
-branch = peer.admin("branch", {"app": app, "user": user, "id": local_chat["id"],
-                              "through": root["output"][-1]["id"], "label": "Scoped branch"})
+branch = peer.admin(
+    "branch",
+    {
+        "app": app,
+        "user": user,
+        "id": local_chat["id"],
+        "through": root["output"][-1]["id"],
+        "label": "Scoped branch",
+    },
+)
 assert branch["memory_scope"] == "conversation"
 branch_response = scoped_turn("branch", conversation=branch["id"])
 assert isinstance(normal[-1]["input"][0]["content"], list)

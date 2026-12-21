@@ -1,6 +1,6 @@
 #pragma once
-#include "cluster.hpp"
 #include "agents.hpp"
+#include "cluster.hpp"
 #include <condition_variable>
 
 namespace mc {

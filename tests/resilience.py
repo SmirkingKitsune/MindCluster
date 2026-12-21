@@ -1,4 +1,5 @@
 """Keep serving through slow peers, lost leases, descriptor exhaustion and long streams."""
+
 from common import *
 import base64
 import functools
@@ -37,8 +38,15 @@ hung.bind(("127.0.0.1", 0))
 hung.listen(64)
 pin = "sha256//" + base64.b64encode(os.urandom(32)).decode()
 stuck = hashlib.sha256(pin.encode()).hexdigest()[:24]
-join(a, {"id": stuck, "url": f"https://127.0.0.1:{hung.getsockname()[1]}",
-         "pin": pin, "token": os.urandom(32).hex()})
+join(
+    a,
+    {
+        "id": stuck,
+        "url": f"https://127.0.0.1:{hung.getsockname()[1]}",
+        "pin": pin,
+        "token": os.urandom(32).hex(),
+    },
+)
 samples = []
 end = time.monotonic() + 7
 while time.monotonic() < end:
@@ -46,7 +54,9 @@ while time.monotonic() < end:
     assert not peers[stuck]["online"]
     samples.append(peers[b.id]["online"])
     time.sleep(0.1)
-assert all(samples), f"healthy peer offline in {samples.count(False)}/{len(samples)} samples"
+assert all(samples), (
+    f"healthy peer offline in {samples.count(False)}/{len(samples)} samples"
+)
 a.stop()
 b.stop()
 
@@ -95,27 +105,35 @@ class Proxy:
         except OSError:
             client.close()
             return
-        threading.Thread(target=self.pump, args=(client, upstream, False), daemon=True).start()
+        threading.Thread(
+            target=self.pump, args=(client, upstream, False), daemon=True
+        ).start()
         self.pump(upstream, client, True)
         client.close()
         upstream.close()
 
 
 proxy = Proxy()
-leader, follower = sorted([Node(extract=False), Node(extract=False)], key=lambda n: n.id)
+leader, follower = sorted(
+    [Node(extract=False), Node(extract=False)], key=lambda n: n.id
+)
 leader.stop()
 proxy.target = leader.cfg["peer_port"]
 leader.cfg["advertise"] = f"https://127.0.0.1:{proxy.port}"
 # Make the leader's sync replies much larger than lease replies, so the proxy
 # can fail syncs while letting /lock and /unlock through.
-leader.cfg["workers"] = [{"id": "padding", "url": "http://127.0.0.1:9", "note": "x" * 262144}]
+leader.cfg["workers"] = [
+    {"id": "padding", "url": "http://127.0.0.1:9", "note": "x" * 262144}
+]
 leader.start()
 follower.admin("pair", leader.admin("invite"))
 
 
 def led():
     s = follower.admin("status")
-    return s["coordinator"] == leader.id and "padding" in s["peers"][leader.id]["workers"]
+    return (
+        s["coordinator"] == leader.id and "padding" in s["peers"][leader.id]["workers"]
+    )
 
 
 wait(led)
@@ -123,7 +141,9 @@ cid = follower.call("/v1/conversations", {})["id"]
 
 
 def turn(text):
-    return follower.call("/v1/responses", {"model": "test-model", "conversation": cid, "input": text})
+    return follower.call(
+        "/v1/responses", {"model": "test-model", "conversation": cid, "input": text}
+    )
 
 
 assert turn("before")["status"] == "completed"
@@ -145,7 +165,8 @@ follower.stop()
 LIMIT = 128
 spawn = subprocess.Popen
 subprocess.Popen = functools.partial(
-    spawn, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (LIMIT, LIMIT)))
+    spawn, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (LIMIT, LIMIT))
+)
 try:
     small = Node(extract=False)
 finally:
@@ -156,8 +177,10 @@ def descriptors():
     return len(os.listdir(f"/proc/{small.proc.pid}/fd"))
 
 
-held = [socket.create_connection(("127.0.0.1", small.cfg["port"]))
-        for _ in range(LIMIT - descriptors() + 32)]
+held = [
+    socket.create_connection(("127.0.0.1", small.cfg["port"]))
+    for _ in range(LIMIT - descriptors() + 32)
+]
 wait(lambda: descriptors() >= LIMIT - 1)
 time.sleep(0.5)
 for s in held:
@@ -171,10 +194,20 @@ small.stop()
 # 4. Streams may outlast the response deadline while data keeps arriving, and
 # end when the worker goes silent. Buffered responses keep the deadline.
 DEADLINE, IDLE = 2000, 1500
-RESULT = {"id": "resp_slow", "object": "response", "status": "completed",
-          "output": [{"type": "message", "id": "msg_1", "role": "assistant",
-                      "content": [{"type": "output_text", "text": "ok", "annotations": []}]}],
-          "usage": {"input_tokens": 1, "output_tokens": 1}}
+RESULT = {
+    "id": "resp_slow",
+    "object": "response",
+    "status": "completed",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
 
 
 class Worker(BaseHTTPRequestHandler):
@@ -198,7 +231,9 @@ class Worker(BaseHTTPRequestHandler):
                 self.reply(b"", "text/event-stream")
                 for _ in range(10):
                     time.sleep(0.4)
-                    self.wfile.write(b'data: {"object":"chat.completion.chunk","choices":[]}\n\n')
+                    self.wfile.write(
+                        b'data: {"object":"chat.completion.chunk","choices":[]}\n\n'
+                    )
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
                 return
@@ -207,14 +242,23 @@ class Worker(BaseHTTPRequestHandler):
                 time.sleep(1.8 if "quick" in text else 5)
                 self.reply(json.dumps(RESULT).encode())
                 return
-            created = {"type": "response.created",
-                       "response": {**RESULT, "status": "in_progress", "output": []}}
-            self.reply(b"data: " + json.dumps(created).encode() + b"\n\n", "text/event-stream")
+            created = {
+                "type": "response.created",
+                "response": {**RESULT, "status": "in_progress", "output": []},
+            }
+            self.reply(
+                b"data: " + json.dumps(created).encode() + b"\n\n", "text/event-stream"
+            )
             gaps = [6] if "stall" in text else [0.4] * 10
             for gap in gaps:
                 time.sleep(gap)
-                delta = {"type": "response.output_text.delta", "item_id": "msg_1",
-                         "output_index": 0, "content_index": 0, "delta": "x"}
+                delta = {
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": "x",
+                }
                 self.wfile.write(b"data: " + json.dumps(delta).encode() + b"\n\n")
                 self.wfile.flush()
             done = {"type": "response.completed", "response": RESULT}
@@ -225,16 +269,27 @@ class Worker(BaseHTTPRequestHandler):
 
 server = ThreadingHTTPServer(("127.0.0.1", 0), Worker)
 threading.Thread(target=server.serve_forever, daemon=True).start()
-node = Node(extract=False, inference_timeout_ms=DEADLINE, stream_idle_timeout_ms=IDLE,
-            workers=[dict(id="slow", family="llm", url=f"http://127.0.0.1:{server.server_port}")])
+node = Node(
+    extract=False,
+    inference_timeout_ms=DEADLINE,
+    stream_idle_timeout_ms=IDLE,
+    workers=[
+        dict(id="slow", family="llm", url=f"http://127.0.0.1:{server.server_port}")
+    ],
+)
 wait(lambda: node.call("/v1/models/slow")["id"] == "slow")
 
 
 def stream(path, body):
-    req = urllib.request.Request(node.url + path, json.dumps({**body, "stream": True}).encode(),
-                                 {"Authorization": "Bearer " + node.key,
-                                  "Content-Type": "application/json",
-                                  "X-MindCluster-User": "u"})
+    req = urllib.request.Request(
+        node.url + path,
+        json.dumps({**body, "stream": True}).encode(),
+        {
+            "Authorization": "Bearer " + node.key,
+            "Content-Type": "application/json",
+            "X-MindCluster-User": "u",
+        },
+    )
     start = time.monotonic()
     with urllib.request.urlopen(req, timeout=15) as r:
         lines = [l.decode().strip() for l in r]
@@ -244,17 +299,33 @@ def stream(path, body):
 
 elapsed, data = stream("/v1/responses", {"model": "slow", "input": "long stream"})
 events = [json.loads(d)["type"] for d in data]
-assert elapsed * 1000 > DEADLINE + IDLE and events[-1] == "response.completed", (elapsed, events)
+assert elapsed * 1000 > DEADLINE + IDLE and events[-1] == "response.completed", (
+    elapsed,
+    events,
+)
 assert events.count("response.output_text.delta") == 10
-elapsed, data = stream("/v1/chat/completions", {"model": "slow", "messages": [{"role": "user", "content": "hi"}]})
-assert elapsed * 1000 > DEADLINE + IDLE and data[-1] == "[DONE]" and len(data) == 11, (elapsed, data)
-assert node.call("/v1/responses", {"model": "slow", "input": "quick buffered"})["status"] == "completed"
+elapsed, data = stream(
+    "/v1/chat/completions",
+    {"model": "slow", "messages": [{"role": "user", "content": "hi"}]},
+)
+assert elapsed * 1000 > DEADLINE + IDLE and data[-1] == "[DONE]" and len(data) == 11, (
+    elapsed,
+    data,
+)
+assert (
+    node.call("/v1/responses", {"model": "slow", "input": "quick buffered"})["status"]
+    == "completed"
+)
 elapsed, data = stream("/v1/responses", {"model": "slow", "input": "stall"})
 events = [json.loads(d) for d in data]
 assert events[-1]["type"] in ("error", "response.failed"), events
 assert elapsed < 5.5, elapsed
 start = time.monotonic()
-error = node.call("/v1/responses", {"model": "slow", "input": "slow buffered"}, status=502)
-assert error["error"]["code"] == "upstream_timeout" and time.monotonic() - start < 4.5, error
+error = node.call(
+    "/v1/responses", {"model": "slow", "input": "slow buffered"}, status=502
+)
+assert (
+    error["error"]["code"] == "upstream_timeout" and time.monotonic() - start < 4.5
+), error
 server.shutdown()
 print("Resilience checks passed")

@@ -29,6 +29,8 @@ planted = []
 def schedule(name):
     arguments = {"name": name, "prompt": "Self-run body", "delay_minutes": 1}
     return ("schedule_routine", arguments)
+
+
 target = ""
 schema = {
     "name": "lookup",
@@ -429,15 +431,17 @@ assert "schedule_routine" not in offered(planner_requests(mark)[0])
 assert refused in reply and len(self_created()) == existing
 
 # Agent-created routines are limited to one per run and ten a day.
-assert "Only one routine can be scheduled per run" in (
-    chat(owner, aid, "Twice", "schedule twice")["text"]
+assert (
+    "Only one routine can be scheduled per run"
+    in (chat(owner, aid, "Twice", "schedule twice")["text"])
 )
 names = [row["name"] for row in self_created()]
 assert "Twice A" in names and "Twice B" not in names
 for _ in range(10 - len(self_created())):
     chat(owner, aid, "Again", "schedule please")
-assert "10 routines in the past 24 hours" in (
-    chat(owner, aid, "Over", "schedule please")["text"]
+assert (
+    "10 routines in the past 24 hours"
+    in (chat(owner, aid, "Over", "schedule please")["text"])
 )
 assert len(self_created()) == 10
 for row in self_created():

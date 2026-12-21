@@ -35,7 +35,9 @@ helper.parent.mkdir(parents=True)
 (root / "bin").mkdir()
 shutil.copytree(project / "profiles", helper.parents[1] / "profiles")
 common.daemon = Path(shutil.copy2(common.daemon, root / "bin"))
-helper.write_text(monitor_adapter + """
+helper.write_text(
+    monitor_adapter
+    + """
 import json, sys
 from pathlib import Path
 op, path = sys.argv[1:3]
@@ -52,7 +54,8 @@ if op in ("deploy", "start"):
 if op == "stop":
     data.update(state="stopped")
 file.write_text(json.dumps(data))
-""")
+"""
+)
 
 holding = threading.Event()
 release = threading.Event()

@@ -66,7 +66,9 @@ class Cluster {
     bool admitted(const string &authorization, const string &caller);
     J unpair(const string &id);
     J removals();
-    void synchronize(const string &id) { sync(id); }
+    void synchronize(const string &id) {
+        sync(id);
+    }
     J group(J spec);
     J plan(const J &);
     J invite();

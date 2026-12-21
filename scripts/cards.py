@@ -591,7 +591,9 @@ def gguf_drafts(names):
 
     def by_folder(name):
         folders = [f.lower() for f in name.split("/")[:-1]]
-        return next((DRAFT_FOLDERS[f] for f in reversed(folders) if f in DRAFT_FOLDERS), None)
+        return next(
+            (DRAFT_FOLDERS[f] for f in reversed(folders) if f in DRAFT_FOLDERS), None
+        )
 
     def by_name(name):
         found = DRAFT_FILE.match(posixpath.basename(name))
@@ -817,9 +819,7 @@ def huggingface(request):
         weights = files
     names = [n for n in files if n.endswith(".gguf")]
     drafts = gguf_drafts(names)
-    gguf = gguf_choices(
-        [n for n in names if n not in drafts and not gguf_projector(n)]
-    )
+    gguf = gguf_choices([n for n in names if n not in drafts and not gguf_projector(n)])
     configs = {posixpath.dirname(n) for n in files if n.endswith("/config.json")}
     weighted = {posixpath.dirname(n) for n in files if n.endswith(".safetensors")}
     return {
@@ -867,8 +867,11 @@ def builtin_drafts(config, folders, weight_names=None):
     )
     if layers > 0:
         depth = next(
-            (c["num_hidden_layers"] for c in reversed(configs)
-             if type(c.get("num_hidden_layers")) is int),
+            (
+                c["num_hidden_layers"]
+                for c in reversed(configs)
+                if type(c.get("num_hidden_layers")) is int
+            ),
             None,
         )
         names = weight_names or []

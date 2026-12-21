@@ -1,9 +1,9 @@
 #include "mc/core.hpp"
+#include <algorithm>
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/beast.hpp>
 #include <boost/beast/ssl.hpp>
-#include <algorithm>
 #include <cctype>
 #include <condition_variable>
 #include <iostream>
@@ -180,7 +180,7 @@ static Request parse(http::request<http::string_body> &req, bool local, bool pee
     }
     if ((peer && r.path == "/gateway") ||
         boost::beast::iequals(boost::beast::string_view(r.headers["content-type"]).substr(0, 19),
-                             "multipart/form-data")) {
+                              "multipart/form-data")) {
         r.bytes = std::move(req.body());
         r.body = J::object();
         return r;
@@ -306,7 +306,8 @@ template <class Stream> struct Session : std::enable_shared_from_this<Session<St
                                      e.body().dump()};
                 return {e.status, e.body()};
             } catch (const J::out_of_range &e) {
-                // A required field is absent. Name it, as nlohmann reports it: key 'name' not found.
+                // A required field is absent. Name it, as nlohmann reports it: key 'name' not
+                // found.
                 string what = e.what(), field;
                 auto start = what.find("key '"), end = what.rfind("' not found");
                 if (e.id == 403 && start != string::npos && end != string::npos && end > start + 5)
@@ -406,8 +407,8 @@ void run_server(const Config &c, Handler handler) {
             }
             if (l.failing) {
                 boost::system::error_code ignored;
-                std::cerr << "Accepting connections again on "
-                          << l.acceptor.local_endpoint(ignored) << "\n";
+                std::cerr << "Accepting connections again on " << l.acceptor.local_endpoint(ignored)
+                          << "\n";
                 l.failing = false;
             }
             // A response can take more than one write, its TLS records for example. On a

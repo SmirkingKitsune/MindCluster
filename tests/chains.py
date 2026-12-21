@@ -1,4 +1,5 @@
 """previous_response_id chains: stored responses stay small, and long chains are compacted."""
+
 import sqlite3
 import threading
 import uuid
@@ -34,9 +35,20 @@ class Worker(BaseHTTPRequestHandler):
             turns.append(q)
             answer = "reply " + "r" * 60
         suffix = uuid.uuid4().hex
-        self.reply({"status": "completed", "id": "resp_" + suffix, "output": [
-            {"id": "msg_" + suffix, "type": "message", "role": "assistant",
-             "content": [{"type": "output_text", "text": answer}]}]})
+        self.reply(
+            {
+                "status": "completed",
+                "id": "resp_" + suffix,
+                "output": [
+                    {
+                        "id": "msg_" + suffix,
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": answer}],
+                    }
+                ],
+            }
+        )
 
 
 def database(node, query, *args):
@@ -54,20 +66,28 @@ def texts(request):
 
 
 def items(node, rid, status=200):
-    return node.call(f"/v1/responses/{rid}/input_items?order=asc&limit=100", status=status)
+    return node.call(
+        f"/v1/responses/{rid}/input_items?order=asc&limit=100", status=status
+    )
 
 
 server = ThreadingHTTPServer(("127.0.0.1", 0), Worker)
 threading.Thread(target=server.serve_forever, daemon=True).start()
-n = Node(fake=False, extract=False, compact_bytes=1500,
-         workers=[{"id": "test-model", "url": f"http://127.0.0.1:{server.server_port}"}])
+n = Node(
+    fake=False,
+    extract=False,
+    compact_bytes=1500,
+    workers=[{"id": "test-model", "url": f"http://127.0.0.1:{server.server_port}"}],
+)
 wait(lambda: n.call("/v1/models/test-model")["id"] == "test-model")
 
 # A 40-turn chain: each stored response holds only its own turn, and the replayed
 # context stays near the compaction budget instead of growing with the chain.
 chain = [n.respond("turn 0 " + "x" * 150, store=True)]
 for i in range(1, 40):
-    chain.append(n.respond(f"turn {i} " + "x" * 150, previous_response_id=chain[-1]["id"]))
+    chain.append(
+        n.respond(f"turn {i} " + "x" * 150, previous_response_id=chain[-1]["id"])
+    )
 sizes = [stored(n, r["id"]) for r in chain]
 assert sizes[-1] < 2 * sizes[1], sizes
 assert summaries, "the chain was never compacted"
@@ -95,7 +115,9 @@ cid = n.call("/v1/conversations", {})["id"]
 first = n.respond("conversation secret " + "s" * 20, conversation=cid)
 second = n.respond("conversation second", conversation=cid)
 follow = n.respond("chained from conversation", previous_response_id=second["id"])
-assert "conversation secret" in texts(turns[-1]) and "conversation second" in texts(turns[-1])
+assert "conversation secret" in texts(turns[-1]) and "conversation second" in texts(
+    turns[-1]
+)
 assert len(items(n, follow["id"])["data"]) == 5
 secret = n.call(f"/v1/conversations/{cid}/items?order=asc")["data"][0]
 assert "conversation secret" in json.dumps(secret)
@@ -112,8 +134,14 @@ assert "after deletion" not in json.dumps(items(n, first["id"])["data"])
 keyed = {row[0] for row in database(n, "SELECT id FROM summaries")}
 middle = next(r["id"] for r in chain[10:20] if r["id"] in keyed)
 n.call("/v1/responses/" + middle, method="DELETE")
+
+
 def attempt(previous, status):
-    body = {"input": "continue", "model": "test-model", "previous_response_id": previous}
+    body = {
+        "input": "continue",
+        "model": "test-model",
+        "previous_response_id": previous,
+    }
     return n.call("/v1/responses", body, status=status)
 
 
@@ -134,5 +162,7 @@ wait(lambda: n.call("/v1/models/test-model")["id"] == "test-model")
 again = n.respond("after restart", previous_response_id=fine["id"])
 assert "still fine" in texts(turns[-1]) and "chain facts" in texts(turns[-1])
 assert len(items(n, again["id"])["data"]) == 2 * 11 + 1
-print(f"Chain checks passed: stored response {sizes[1]} -> {sizes[-1]} bytes over 40 turns, "
-      f"replayed input {len(texts(last))} bytes, {len(summaries)} summaries")
+print(
+    f"Chain checks passed: stored response {sizes[1]} -> {sizes[-1]} bytes over 40 turns, "
+    f"replayed input {len(texts(last))} bytes, {len(summaries)} summaries"
+)

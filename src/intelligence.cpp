@@ -109,9 +109,10 @@ void Intelligence::request(const string &model, bool pressure) {
     std::lock_guard lock(mu);
     int64_t at = now();
     if (!demand.contains(model) && demand.size() >= 128) {
-        auto oldest = std::min_element(demand.begin(), demand.end(), [](const auto &a, const auto &b) {
-            return a.second.last < b.second.last;
-        });
+        auto oldest =
+            std::min_element(demand.begin(), demand.end(), [](const auto &a, const auto &b) {
+                return a.second.last < b.second.last;
+            });
         demand.erase(oldest);
     }
     auto &row = demand[model];
@@ -157,18 +158,22 @@ J Intelligence::summary() {
             if (from > at - 2 * bucket_ms)
                 rejected += count.second;
         }
-        view[model] = {{"recent", recent}, {"prior", prior}, {"pressure", rejected},
-                       {"last_request_at", row.last}, {"warming_requested", row.warm_until > at}};
+        view[model] = {{"recent", recent},
+                       {"prior", prior},
+                       {"pressure", rejected},
+                       {"last_request_at", row.last},
+                       {"warming_requested", row.warm_until > at}};
     }
     return {{"demand", view}, {"decisions", decisions}, {"supported", true}};
 }
 
 bool Intelligence::load_on_demand(J &nodes, const string &model,
-    const std::function<bool(const J &)> &compatible) {
+                                  const std::function<bool(const J &)> &compatible) {
     auto ready = [&](const J &members) {
         for (const auto &peer : members)
-            if (auto worker = worker_at(peer, model); worker && peer.value("online", false) &&
-                worker->at("state") == "ready" && worker->value("rank", 0) == 0 && compatible(*worker))
+            if (auto worker = worker_at(peer, model);
+                worker && peer.value("online", false) && worker->at("state") == "ready" &&
+                worker->value("rank", 0) == 0 && compatible(*worker))
                 return true;
         return false;
     };
@@ -181,8 +186,8 @@ bool Intelligence::load_on_demand(J &nodes, const string &model,
         return false;
     bool can_load = false;
     for (const auto &[id, peer] : nodes.items())
-        if (auto w = worker_at(peer, model); w && peer.value("online", false) &&
-            governed(rule, id, *w) && compatible(*w) &&
+        if (auto w = worker_at(peer, model);
+            w && peer.value("online", false) && governed(rule, id, *w) && compatible(*w) &&
             (w->at("state") == "updating" || w->at("state") == "starting" ||
              (w->at("state") == "stopped" && headroom(nodes, rule, peer, *w) >= 0)))
             can_load = true;
@@ -251,8 +256,9 @@ void Intelligence::capture(const J &node) {
 
 J Intelligence::series(int minutes) {
     std::lock_guard lock(history_mu);
-    auto begin = std::lower_bound(samples.begin(), samples.end(), now() - minutes * 60000LL,
-        [](const J &point, int64_t cutoff) { return point.at("at") < cutoff; });
+    auto begin =
+        std::lower_bound(samples.begin(), samples.end(), now() - minutes * 60000LL,
+                         [](const J &point, int64_t cutoff) { return point.at("at") < cutoff; });
     size_t step = std::max<size_t>(1, (samples.end() - begin + 238) / 239);
     J points = J::array();
     for (auto it = begin; it != samples.end();) {
@@ -260,9 +266,12 @@ J Intelligence::series(int minutes) {
         if (!points.empty()) {
             const auto &previous = points.back();
             const auto &a = previous.at("totals"), &b = point.at("totals");
-            double seconds = (point.at("at").get<int64_t>() - previous.at("at").get<int64_t>()) / 1000.;
+            double seconds =
+                (point.at("at").get<int64_t>() - previous.at("at").get<int64_t>()) / 1000.;
             if (seconds > 0 && a.at("started_at") == b.at("started_at")) {
-                auto delta = [&](const string &key) { return b.at(key).get<double>() - a.at(key).get<double>(); };
+                auto delta = [&](const string &key) {
+                    return b.at(key).get<double>() - a.at(key).get<double>();
+                };
                 point["requests_per_second"] = delta("requests") / seconds;
                 point["tokens_per_second"] = delta("tokens") / seconds;
                 point["failed_requests"] = delta("failures");
@@ -286,7 +295,8 @@ J Intelligence::admin(const J &q, bool relayed) {
     if (action == "list")
         return cluster.state.list("scaling_policies", "");
     auto forward = [&](const string &id) {
-        require(!relayed, "Request arrived on the wrong intelligence controller", "wrong_owner", 409);
+        require(!relayed, "Request arrived on the wrong intelligence controller", "wrong_owner",
+                409);
         auto client = cluster.client(id);
         client.timeout = 5000;
         auto result = client.call("/intelligence", q);
@@ -331,7 +341,8 @@ J Intelligence::admin(const J &q, bool relayed) {
         for (const auto &peer : nodes) {
             auto view = peer.value("intelligence", J::object()).value("decisions", J::object());
             if (view.contains(name))
-                observed = std::max(observed, int(std::ceil(view.at(name).value("forecast_concurrency", 0.))));
+                observed = std::max(
+                    observed, int(std::ceil(view.at(name).value("forecast_concurrency", 0.))));
         }
         auto request = q;
         request["clients"] = option(q, "clients", std::min(observed, 1024), 1, 1024);
@@ -350,10 +361,14 @@ J Intelligence::admin(const J &q, bool relayed) {
         return forward(owner);
     std::lock_guard lock(policies_mu);
     old = policy(name);
-    require(!old.is_null() || std::all_of(nodes.begin(), nodes.end(), [](const J &node) {
-                return node.value("online", false) &&
-                       node.value("intelligence", J::object()).value("supported", false);
-            }), "Bring all upgraded peers online to establish a policy controller", "unavailable", 503);
+    require(!old.is_null() ||
+                std::all_of(
+                    nodes.begin(), nodes.end(),
+                    [](const J &node) {
+                        return node.value("online", false) &&
+                               node.value("intelligence", J::object()).value("supported", false);
+                    }),
+            "Bring all upgraded peers online to establish a policy controller", "unavailable", 503);
     if (!old.is_null() && !q.value("enabled", true)) {
         old["enabled"] = false;
         return cluster.state.put("scaling_policies", "", old);
@@ -365,19 +380,27 @@ J Intelligence::admin(const J &q, bool relayed) {
     string key;
     for (const auto &id_value : enrolled) {
         string id = id_value;
-        require(unique.insert(id).second && nodes.contains(id) && nodes.at(id).value("online", false) &&
+        require(unique.insert(id).second && nodes.contains(id) &&
+                    nodes.at(id).value("online", false) &&
                     nodes.at(id).value("intelligence", J::object()).value("supported", false),
                 "Choose distinct, online peers that support scaling");
         auto worker = worker_at(nodes.at(id), name);
-        require(worker && installed(*worker), "Each replica must already be provisioned and ready or stopped");
+        require(worker && installed(*worker),
+                "Each replica must already be provisioned and ready or stopped");
         auto same = Runtime::replica_key(*worker);
-        require(key.empty() || key == same, "Choose matching pinned model revisions and runtime settings");
+        require(key.empty() || key == same,
+                "Choose matching pinned model revisions and runtime settings");
         key = same;
     }
     int max = option(q, "max_replicas", enrolled.size(), 1, enrolled.size());
     int min = option(q, "min_replicas", 0, 0, max);
-    J row = {{"id", name}, {"owner", c.id}, {"peers", enrolled}, {"replica_key", key},
-             {"enabled", q.value("enabled", true)}, {"min_replicas", min}, {"max_replicas", max},
+    J row = {{"id", name},
+             {"owner", c.id},
+             {"peers", enrolled},
+             {"replica_key", key},
+             {"enabled", q.value("enabled", true)},
+             {"min_replicas", min},
+             {"max_replicas", max},
              {"target_percent", option(q, "target_percent", 75, 25, 95)},
              {"idle_seconds", option(q, "idle_seconds", 300, 10, 86400)},
              {"minimum_free_mib", option(q, "minimum_free_mib", 0, 0, 16777216)},
@@ -454,12 +477,14 @@ J Intelligence::balance(const J &rule, const J &nodes) {
         } else if (state == "starting" || state == "updating" || state == "provisioning") {
             ++warming;
         }
-        placements.push_back({{"node", id}, {"state", state},
+        placements.push_back({{"node", id},
+                              {"state", state},
                               {"free_mib", Performance::available(host.at("hardware"), *w)},
                               {"required_mib", budget(nodes, rule, host, *w)},
                               {"start_eligible", margin >= 0}});
     }
-    double duration = latency_samples ? std::clamp(elapsed / latency_samples / 1000., .05, 180.) : 1.;
+    double duration =
+        latency_samples ? std::clamp(elapsed / latency_samples / 1000., .05, 180.) : 1.;
     double window = window_ms / 1000.;
     double lead = std::clamp(startup_seconds, 5., 120.);
     double rate = recent / window;
@@ -471,22 +496,33 @@ J Intelligence::balance(const J &rule, const J &nodes) {
     bool quiet = at - last >= idle_ms;
     // A short idle timeout can expire before the cold-start request window does.
     bool recent_request = !quiet && last && at - last < 12000;
-    J result = {{"ready", ready}, {"warming", warming}, {"capacity", capacity}, {"active", active},
-                {"requests_per_second", rate}, {"pressure", pressure}, {"forecast_concurrency", forecast},
-                {"lead_seconds", lead}, {"placements", placements}, {"reason", "within_target"}};
+    J result = {{"ready", ready},
+                {"warming", warming},
+                {"capacity", capacity},
+                {"active", active},
+                {"requests_per_second", rate},
+                {"pressure", pressure},
+                {"forecast_concurrency", forecast},
+                {"lead_seconds", lead},
+                {"placements", placements},
+                {"reason", "within_target"}};
     int64_t previous = events.empty() ? 0 : events.back().at("at").get<int64_t>();
     int64_t cooldown = std::clamp(idle_ms / 3, int64_t(5000), int64_t(60000));
     bool wake_after_stop = !capacity && (recent_request || pending_work) && !events.empty() &&
-                           events.back().at("action") == "stop" && events.back().at("status") == "accepted";
+                           events.back().at("action") == "stop" &&
+                           events.back().at("status") == "accepted";
     if (warming || (!wake_after_stop && at - previous < cooldown)) {
         result["reason"] = warming ? "loading" : "cooldown";
         return result;
     }
     string action, node, reason;
-    if (ready < max && (ready < min || (!capacity && (recent_request || pending_work)) || pressure > 0 ||
-                         (!quiet && capacity && recent >= 5 && forecast >= capacity * target))) {
-        reason = ready < min ? "minimum" : !capacity ? "incoming_request" :
-                 pressure ? "capacity_pressure" : "demand_forecast";
+    if (ready < max &&
+        (ready < min || (!capacity && (recent_request || pending_work)) || pressure > 0 ||
+         (!quiet && capacity && recent >= 5 && forecast >= capacity * target))) {
+        reason = ready < min ? "minimum"
+                 : !capacity ? "incoming_request"
+                 : pressure  ? "capacity_pressure"
+                             : "demand_forecast";
         if (cold.empty()) {
             result["reason"] = "no_eligible_replica";
             return result;
@@ -509,8 +545,11 @@ J Intelligence::balance(const J &rule, const J &nodes) {
     const auto &worker = host.at("workers").at(model);
     J event = {{"at", at}, {"action", action}, {"node", node}, {"reason", reason}};
     try {
-        J spec = {{"action", "auto-" + action}, {"id", model}, {"replica_key", rule.at("replica_key")},
-                  {"lease_epoch", worker.at("lease_epoch")}, {"idle_ms", idle_ms},
+        J spec = {{"action", "auto-" + action},
+                  {"id", model},
+                  {"replica_key", rule.at("replica_key")},
+                  {"lease_epoch", worker.at("lease_epoch")},
+                  {"idle_ms", idle_ms},
                   {"required_mib", budget(nodes, rule, host, worker)}};
         if (node == c.id)
             cluster.scheduler.runtime.manage(spec);
