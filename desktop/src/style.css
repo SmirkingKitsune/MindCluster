@@ -542,25 +542,6 @@ td.end {
   text-align: right;
 }
 
-.library-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(284px, 100%), 1fr));
-  gap: var(--space-4);
-}
-.library-card {
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  padding: var(--space-5);
-  background: var(--bg-000);
-}
-.library-actions {
-  margin-top: auto;
-}
-.library-hit {
-  border-top: 1px solid var(--line);
-  padding-top: var(--space-3);
-}
-
 .provisioning-budget {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -573,41 +554,6 @@ td.end {
   margin: 0;
   text-align: right;
   font-variant-numeric: tabular-nums;
-}
-.download-progress {
-  width: 100%;
-  accent-color: var(--accent);
-}
-
-.card-workspace {
-  gap: var(--space-5);
-}
-.card-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px;
-  border-bottom: 1px solid var(--line);
-  padding: 2px;
-}
-.card-tabs button {
-  background: transparent;
-  color: var(--ink-muted);
-  border: 0;
-  border-bottom: 2px solid transparent;
-  min-height: 40px;
-  padding: var(--space-2);
-  font: inherit;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.card-tabs button:hover {
-  color: var(--ink);
-  background: var(--bg-200);
-}
-.card-tabs button[aria-selected="true"] {
-  color: var(--ink);
-  border-bottom-color: var(--signal-ink);
-  font-weight: 650;
 }
 .card-facts {
   display: grid;
@@ -626,7 +572,8 @@ td.end {
 .card-table {
   overflow-x: auto;
 }
-.card-table th, .card-table td {
+.card-table th,
+.card-table td {
   white-space: nowrap;
 }
 .card-code {

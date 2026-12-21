@@ -1,14 +1,19 @@
 """Verify owner-run agents, isolated memory and both MCP HTTP transports."""
 
 import json
+import re
 import sqlite3
 import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from common import Node, wait
 
+# The daemon reports the project version from CMakeLists.txt to MCP servers.
+cmake = (Path(__file__).resolve().parents[1] / "CMakeLists.txt").read_text()
+version = re.search(r"project\(MindCluster VERSION (\S+)", cmake)[1]
 requests = []
 tool_calls = []
 # MCP requests as (path, method, session), the legacy server's open sessions with
@@ -84,10 +89,10 @@ class Backend(BaseHTTPRequestHandler):
         else:
             assert self.headers["MCP-Protocol-Version"] == "2026-07-28"
             assert self.headers["Mcp-Method"] == method
-            assert (
-                q["_meta"]["io.modelcontextprotocol/clientInfo"]["name"]
-                == "MindCluster"
-            )
+            assert q["_meta"]["io.modelcontextprotocol/clientInfo"] == {
+                "name": "MindCluster",
+                "version": version,
+            }
         if method == "tools/list":
             result = {"tools": [schema, {**schema, "name": "restricted"}]}
         else:

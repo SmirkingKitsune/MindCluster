@@ -4,7 +4,7 @@
 
 namespace mc {
 namespace {
-const J identity = {{"name", "MindCluster"}, {"version", "0.2.0"}};
+const J identity = {{"name", "MindCluster"}, {"version", MC_VERSION}};
 J rpc_result(const WireReply &response, int id) {
     auto envelope = J::parse(response.bytes, nullptr, false);
     if (!envelope.is_discarded())

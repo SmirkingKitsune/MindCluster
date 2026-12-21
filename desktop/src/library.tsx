@@ -1,159 +1,84 @@
-import { useEffect, useState } from "react";
-import { ArrowLeft, Box, Download, Plus, Search } from "lucide-react";
-import { call, reason, size, type App, type ModelCard } from "./data";
-import { Button, Working } from "./ui";
-import { CardEditor } from "./card-editor";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Plus, Search } from "lucide-react";
+import { call, plural, reason, type App, type ModelCard } from "./data";
+import { Button, Confirm, Working } from "./ui";
+import { AddModel } from "./card-add";
+import {
+  ACTIVE,
+  FAMILY_SHORT,
+  JOB_WORDS,
+  PARTIAL,
+  Track,
+  auxiliary,
+  gigabytes,
+  lifeOf,
+  shortRevision,
+  summary,
+  type Catalog,
+  type Job,
+  type Starter,
+  useJobs,
+} from "./lifecycle";
 
-type Catalog = {
-  cache: Record<string, boolean>;
-  downloads: { key: string; repo: string; revision: string; bytes: number }[];
-  cards: ModelCard[];
-  examples: Pick<
-    ModelCard,
-    "repo" | "revision" | "name" | "family" | "algorithm" | "media_kind"
-  >[];
-  families: Record<string, string>;
-  authenticated: boolean;
+// The Home map opens a family that groups several of the library's.
+const GROUPS: Record<string, string[]> = {
+  omni: ["omni", "audio", "asr", "tts"],
+  reward: ["reward", "decision"],
 };
-type DownloadJob = {
-  key: string;
-  card_id: string;
-  name: string;
-  repo: string;
-  bytes: number;
-  total: number;
-  state: string;
-  error: string;
-};
-type DownloadStatus = {
-  jobs: DownloadJob[];
-  total: number;
-  free: number;
-  active: string;
-  cached: number;
-};
-const downloadLabels: Record<string, string> = {
-  starting: "Inspecting checkpoint",
-  downloading: "Downloading",
-  paused: "Paused",
-  pausing: "Pausing",
-  cancelling: "Cancelling",
-  cancelled: "Cancelled",
-  completed: "Completed",
-  failed: "Failed",
-  interrupted: "Interrupted",
-};
-type Hit = { repo: string; task?: string; downloads: number };
-const tasks: Record<string, string> = {
-  "text-generation": "llm",
-  "image-text-to-text": "vlm",
-  "image-to-text": "vlm",
-  "text-to-image": "diffusion-media",
-  "text-to-video": "diffusion-media",
-  "text-to-speech": "tts",
-  "automatic-speech-recognition": "asr",
-  "feature-extraction": "embedding",
-  "sentence-similarity": "embedding",
-  "text-ranking": "rerank",
-  "text-classification": "rerank",
-  "audio-to-audio": "audio",
-};
-const auxiliary = (family: string) => family === "lora" || family === "draft";
-const emptyCard = (family: string, repo = ""): ModelCard => {
-  const name = repo.split("/").pop() ?? "";
-  return {
-    id: name.slice(0, 96),
-    name,
-    repo,
-    family: family || "llm",
-    revision: "main",
-    quantization: "auto",
-    implementation: "auto",
-  };
-};
+const inFamily = (filter: string, family: string) =>
+  !filter || family === filter || (GROUPS[filter] ?? []).includes(family);
 
-export function Library({
-  go,
-  family = "",
-  workers,
-  openDownloads,
-}: App & { family?: string; openDownloads?: boolean }) {
+export function Library(
+  app: App & { family?: string; openDownloads?: boolean; add?: boolean },
+) {
+  const { go, peers, family = "", openDownloads, add } = app;
   const [catalog, setCatalog] = useState<Catalog>();
+  // Add a model, opened on a tested card when one was picked here.
+  const [adding, setAdding] = useState<{ starter?: Starter } | false>(
+    add ? {} : false,
+  );
   const [query, filter] = useState("");
   const [selected, select] = useState(family);
-  const [screen, show] = useState<"library" | "hub" | "edit" | "downloads">(
-    openDownloads ? "downloads" : "library",
-  );
-  const [initial, edit] = useState<ModelCard>();
   const [error, warn] = useState("");
   const [busy, wait] = useState(false);
-  const [remove, confirm] = useState("");
-  const [downloads, setDownloads] = useState<DownloadStatus>();
-  useEffect(() => {
+  const [removing, confirmRemove] = useState<string>();
+  const [cancelling, confirmCancel] = useState<Job>();
+  const load = () =>
     call("cards")
       .then(setCatalog)
       .catch((e) => warn(reason(e)));
+  const { jobs, error: jobError, refresh, setJobs } = useJobs(load);
+  const downloadsRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    load();
   }, []);
   useEffect(() => {
-    if (screen !== "downloads") return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function refresh() {
-      try {
-        const status = await call("cards", { action: "downloads" });
-        if (!cancelled) setDownloads(status);
-      } catch (e) {
-        if (!cancelled) warn(reason(e));
-      } finally {
-        if (!cancelled) timer = setTimeout(refresh, 1000);
-      }
-    }
-    refresh();
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [screen]);
-  function change(next: typeof screen) {
-    warn("");
-    confirm("");
-    show(next);
-    if (next === "library")
-      call("cards")
-        .then(setCatalog)
-        .catch((e) => warn(reason(e)));
-  }
-  function open(card: ModelCard) {
-    edit(card);
-    change("edit");
-  }
-  async function request(action: string, card: ModelCard | string) {
+    if (openDownloads && jobs?.jobs.length)
+      downloadsRef.current?.scrollIntoView({ block: "start" });
+  }, [openDownloads, !!jobs?.jobs.length]);
+
+  const workers = useMemo(() => peers.flatMap((p) => p.workers), [peers]);
+  const lives = useMemo(
+    () =>
+      new Map(
+        (catalog?.cards ?? []).map((c) => [
+          c.id,
+          lifeOf(c, catalog!, workers, jobs?.jobs),
+        ]),
+      ),
+    [catalog, workers, jobs],
+  );
+
+  async function act(action: string, data: object) {
     wait(true);
     warn("");
     try {
-      const result = await call("cards", {
-        action,
-        id: typeof card === "string" ? card : card.id,
-        card,
-        previous: action === "delete" ? card : undefined,
-      });
+      const result = await call("cards", { action, ...data });
       if (action === "resolve") go("Deploy", { card: result });
-      else if (action === "start-download") {
-        change("downloads");
-      } else if (
-        action === "resume-download" ||
-        action === "pause-download" ||
-        action === "cancel-download"
-      ) {
-        setDownloads(await call("cards", { action: "downloads" }));
-        confirm("");
-      } else {
-        setCatalog(result);
-        if (action === "save") {
-          select("");
-          filter("");
-        }
-        change(action === "remove-download" ? "hub" : "library");
+      else if (action === "remove-download") setCatalog(result);
+      else {
+        setJobs(result);
+        refresh();
       }
     } catch (e) {
       warn(reason(e));
@@ -161,470 +86,557 @@ export function Library({
       wait(false);
     }
   }
-  const matches = (c: ModelCard) =>
-    (!selected ||
-      c.family === selected ||
-      (selected === "omni" && ["audio", "asr", "tts"].includes(c.family)) ||
-      (selected === "reward" && c.family === "decision")) &&
-    [c.name, c.repo, c.id, c.quantization, c.family]
-      .join(" ")
-      .toLowerCase()
-      .includes(query.trim().toLowerCase());
-  const cards = catalog?.cards.filter(matches) ?? [];
-  const examples =
-    catalog?.examples
-      .map((c) => ({ ...emptyCard(c.family, c.repo), ...c }))
-      .filter(matches) ?? [];
+
+  if (adding)
+    return (
+      <AddModel
+        catalog={catalog}
+        family={selected}
+        starter={adding.starter}
+        back={() => {
+          setAdding(false);
+          load();
+        }}
+        created={(card) => go("Card", { cardId: card.id })}
+      />
+    );
+
+  const cards = catalog?.cards ?? [];
+  const families = [...new Set(cards.map((c) => c.family))];
+  const text = query.trim().toLowerCase();
+  const shown = cards
+    .filter(
+      (c) =>
+        inFamily(selected, c.family) &&
+        [c.name, c.repo, c.id, c.family, FAMILY_SHORT[c.family]]
+          .join(" ")
+          .toLowerCase()
+          .includes(text),
+    )
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const models = shown.filter((c) => !auxiliary(c.family));
+  const parts = shown.filter((c) => auxiliary(c.family));
+  const serving = cards.filter((c) => lives.get(c.id)?.serving.length).length;
+  const openJobs = (jobs?.jobs ?? []).filter(
+    (j) => ACTIVE.includes(j.state) || PARTIAL.includes(j.state),
+  );
+  const starters = (catalog?.examples ?? []).filter((s) =>
+    inFamily(selected, s.family),
+  );
+
   return (
-    <div className="page">
-      <div className="row">
-        <Button
-          variant="ghost"
-          onClick={() =>
-            screen === "library" ? go("Models") : change("library")
-          }
-          disabled={busy}
-        >
-          <ArrowLeft size={15} />
-          {screen === "library" ? "Models" : "Model library"}
-        </Button>
-        {screen === "library" && catalog && (
-          <>
-            <Button
-              className="push"
-              disabled={busy}
-              onClick={() => change("hub")}
-            >
-              Hugging Face
-            </Button>
-            <Button disabled={busy} onClick={() => change("downloads")}>
-              <Download size={15} />
-              Downloads
-            </Button>
-            <Button
-              variant="primary"
-              disabled={busy}
-              onClick={() => open(emptyCard(selected))}
-            >
-              <Plus size={15} />
-              New card
-            </Button>
-          </>
-        )}
-      </div>
-      <div className="stack">
-        <h1 className="title">
-          {screen === "library"
-            ? "Model library"
-            : screen === "hub"
-              ? "Hugging Face"
-              : screen === "downloads"
-                ? "Downloads"
-                : "New model card"}
-        </h1>
-        {screen === "library" && (
-          <p className="muted">
-            Save cards here and deploy to any online peer. Pin all revisions to
-            download weights here in advance.
-          </p>
-        )}
-        {screen === "hub" && (
-          <p className="muted">
-            {catalog?.authenticated
-              ? "This daemon has an HF_TOKEN."
-              : "Public access. Set HF_TOKEN on the daemon for gated or private repositories."}
-          </p>
-        )}
-        {error && (
-          <div className="bad wrap" role="alert">
-            {error}
-          </div>
-        )}
-      </div>
-      {!catalog && !error && <Working>Opening library</Working>}
-      {screen === "downloads" && catalog && (
-        <div className="stack wide">
-          {!downloads && !error && <Working>Checking downloads</Working>}
-          {downloads && (
-            <>
-              <div className="stack tight">
-                <strong>This peer’s disk</strong>
-                <span>
-                  {size(downloads.free)} free of {size(downloads.total)}
-                </span>
-                <span className="muted">
-                  {size(downloads.cached)} in completed snapshots ·{" "}
-                  {size(
-                    downloads.jobs
-                      .filter((job) => job.state !== "completed")
-                      .reduce((total, job) => total + job.bytes, 0),
-                  )}{" "}
-                  in partial downloads
-                </span>
-              </div>
-              {!downloads.jobs.length && (
-                <p className="muted">
-                  Pin the revisions on a saved card to start a download.
-                </p>
-              )}
-              {downloads.jobs.map((job) => (
-                <section className="library-hit stack" key={job.key}>
-                  <div className="row">
-                    <div className="stack tight grow wrap">
-                      <strong>{job.name}</strong>
-                      <span className="code muted">{job.repo}</span>
-                    </div>
-                    <span>{downloadLabels[job.state] ?? job.state}</span>
-                  </div>
-                  {job.total > 0 && (
-                    <progress
-                      className="download-progress"
-                      aria-label={job.name + " download"}
-                      max={job.total}
-                      value={job.bytes}
-                    />
-                  )}
-                  {(job.total > 0 || job.bytes > 0) && (
-                    <span className="muted">
-                      {size(job.bytes)}
-                      {job.total > 0 && " of " + size(job.total)}
-                    </span>
-                  )}
-                  {job.error && <span className="bad">{job.error}</span>}
-                  <div className="row">
-                    {["starting", "downloading"].includes(job.state) && (
-                      <Button
-                        disabled={busy}
-                        onClick={() => request("pause-download", job.key)}
-                      >
-                        Pause
-                      </Button>
-                    )}
-                    {["paused", "failed", "interrupted"].includes(
-                      job.state,
-                    ) && (
-                      <Button
-                        disabled={busy || !!downloads.active}
-                        onClick={() => request("resume-download", job.key)}
-                      >
-                        Resume
-                      </Button>
-                    )}
-                    {[
-                      "starting",
-                      "downloading",
-                      "pausing",
-                      "paused",
-                      "failed",
-                      "interrupted",
-                    ].includes(job.state) &&
-                      (remove === job.key ? (
-                        <>
-                          <span>Cancel and delete partial files?</span>
-                          <Button disabled={busy} onClick={() => confirm("")}>
-                            Keep files
-                          </Button>
-                          <Button
-                            variant="danger"
-                            disabled={busy}
-                            onClick={() => request("cancel-download", job.key)}
-                          >
-                            Cancel download
-                          </Button>
-                        </>
-                      ) : (
-                        <Button
-                          disabled={busy}
-                          onClick={() => confirm(job.key)}
-                        >
-                          Cancel
-                        </Button>
-                      ))}
-                  </div>
-                </section>
-              ))}
-            </>
+    <div className="page library">
+      <header className="library-head">
+        <div className="stack tight grow">
+          <Button
+            variant="ghost"
+            className="library-back"
+            onClick={() => go("Models")}
+          >
+            <ArrowLeft size={15} />
+            Models
+          </Button>
+          <h1 className="display">Model library</h1>
+          {catalog && (
+            <p className="muted">
+              {cards.length
+                ? `${plural(cards.length, "card")}, ${serving ? serving + " serving" : "none serving"}.`
+                : "No cards yet."}{" "}
+              {jobs &&
+                `${gigabytes(jobs.cached) || "Nothing"} downloaded to this peer, ${gigabytes(jobs.free)} free.`}
+            </p>
           )}
         </div>
-      )}
-      {catalog && screen === "hub" && (
-        <>
-          <Hub
-            choose={(hit) =>
-              open(
-                emptyCard(selected || tasks[hit.task ?? ""] || "llm", hit.repo),
-              )
-            }
-          />
-          {catalog.downloads.length > 0 && (
-            <section className="stack wide">
-              <h2 className="heading">Cached on this peer</h2>
-              {catalog.downloads.map((item) => (
-                <div key={item.key} className="library-hit row">
-                  <span className="grow wrap">
-                    {item.repo} · {item.revision.slice(0, 12)} ·{" "}
-                    {(item.bytes / 1024 ** 3).toFixed(2)} GiB
-                  </span>
-                  {remove === item.key ? (
-                    <>
-                      <Button disabled={busy} onClick={() => confirm("")}>
-                        Cancel
-                      </Button>
-                      <Button
-                        variant="danger"
-                        disabled={busy}
-                        onClick={() => request("remove-download", item.key)}
-                      >
-                        Remove cached weights
-                      </Button>
-                    </>
-                  ) : (
-                    <Button disabled={busy} onClick={() => confirm(item.key)}>
-                      Remove
-                    </Button>
-                  )}
-                </div>
-              ))}
-            </section>
+        <div className="library-tools">
+          {cards.length > 0 && (
+            <label className="library-search">
+              <Search size={15} aria-hidden="true" />
+              <input
+                aria-label="Filter cards"
+                placeholder="Filter cards"
+                value={query}
+                onChange={(e) => filter(e.target.value)}
+                onKeyDown={(e) => e.key === "Escape" && filter("")}
+              />
+            </label>
           )}
-        </>
+          <Button
+            variant="primary"
+            disabled={!catalog}
+            onClick={() => setAdding({})}
+          >
+            <Plus size={15} />
+            Add a model
+          </Button>
+        </div>
+      </header>
+
+      {(error || jobError) && (
+        <div className="bad wrap" role="alert">
+          {error || jobError}
+        </div>
       )}
-      {catalog && screen === "edit" && initial && (
-        <CardEditor
-          initial={initial}
-          catalog={catalog}
-          existing={false}
-          busy={busy}
-          save={(card) => request("save", card)}
-          cancel={() => change("library")}
+      {!catalog && !error && <Working>Opening the library</Working>}
+
+      {catalog && (cards.length > 0 || selected) && (
+        <div
+          className="library-filters"
+          role="radiogroup"
+          aria-label="Model family"
+        >
+          {[
+            "",
+            ...families,
+            ...(selected && !families.includes(selected) ? [selected] : []),
+          ]
+            .filter((f, i, all) => all.indexOf(f) === i)
+            .map((f) => {
+              const n = cards.filter((c) => inFamily(f, c.family)).length;
+              return (
+                <button
+                  key={f || "all"}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected === f}
+                  className="library-filter"
+                  onClick={() => select(f)}
+                >
+                  {f ? (FAMILY_SHORT[f] ?? catalog.families[f]) : "All"}
+                  <span>{n}</span>
+                </button>
+              );
+            })}
+        </div>
+      )}
+
+      {openJobs.length > 0 && (
+        <section
+          className="library-section"
+          ref={downloadsRef}
+          aria-labelledby="downloads-heading"
+        >
+          <h2 className="title" id="downloads-heading">
+            Downloads
+          </h2>
+          <div className="library-jobs">
+            {openJobs.map((job) => (
+              <JobRow
+                key={job.key}
+                job={job}
+                busy={busy}
+                blocked={!!jobs?.active && jobs.active !== job.key}
+                open={() => go("Card", { cardId: job.card_id })}
+                pause={() => act("pause-download", { id: job.key })}
+                resume={() => act("resume-download", { id: job.key })}
+                cancel={() => confirmCancel(job)}
+              />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {catalog && !cards.length && (
+        <Empty
+          starters={starters}
+          add={() => setAdding({})}
+          pick={(starter) => setAdding({ starter })}
         />
       )}
-      {catalog && screen === "library" && (
-        <>
-          <div className="two">
-            <input
-              className="in"
-              aria-label="Filter model cards"
-              placeholder="Search cards or repositories"
-              value={query}
-              onChange={(e) => filter(e.target.value)}
-            />
-            <select
-              className="in"
-              aria-label="Filter by family"
-              value={selected}
-              onChange={(e) => select(e.target.value)}
-            >
-              <option value="">All model families</option>
-              {Object.entries(catalog.families).map(([key, label]) => (
-                <option value={key} key={key}>
-                  {label}
-                </option>
-              ))}
-            </select>
+      {catalog && cards.length > 0 && !shown.length && (
+        <div className="library-empty">
+          <p>
+            {text
+              ? `No cards match “${query.trim()}”.`
+              : `No ${(FAMILY_SHORT[selected] ?? "").toLowerCase()} cards yet.`}
+          </p>
+          <div className="row">
+            <Button onClick={() => setAdding({})}>
+              <Search size={15} />
+              Find one on Hugging Face
+            </Button>
+            {text && (
+              <Button variant="ghost" onClick={() => filter("")}>
+                Clear filter
+              </Button>
+            )}
           </div>
-          {!cards.length && !examples.length && (
-            <div className="muted">
-              {catalog.cards.length
-                ? "No cards match these filters."
-                : "Create a card or find a checkpoint on Hugging Face."}
-            </div>
-          )}
-          {cards.length > 0 && (
-            <div className="library-grid">
-              {cards.map((c) => {
-                const running = workers.filter(
-                  (w) => w.card?.id === c.id && w.state === "ready",
-                );
-                return (
-                  <article key={c.id} className="library-card stack wide">
-                    <div className="stack tight">
-                      <div className="row muted">
-                        <Box size={15} />
-                        {catalog.families[c.family]}
-                      </div>
-                      <h2 className="heading wrap">{c.name}</h2>
-                      <div className="code wrap muted">
-                        {c.repo} · {c.revision.slice(0, 12)}
-                      </div>
-                    </div>
-                    <div className="wrap">
-                      {c.family === "draft"
-                        ? [c.algorithm, c.specforge ? "SpecForge" : ""]
-                            .filter(Boolean)
-                            .join(" · ")
-                        : c.family === "lora"
-                          ? c.id
-                          : [
-                              c.quantization === "auto"
-                                ? "Checkpoint defaults"
-                                : c.quantization.toUpperCase(),
-                              c.implementation === "auto"
-                                ? ""
-                                : c.implementation,
-                              c.adapters?.length && c.adapters.length + " LoRA",
-                              c.draft && "Draft " + c.draft,
-                            ]
-                              .filter(Boolean)
-                              .join(" · ")}
-                      {running.length > 0 && (
-                        <div className="muted">
-                          Serving as {running.map((w) => w.id).join(", ")}
-                        </div>
-                      )}
-                      {catalog.cache[c.id] === true && (
-                        <p className="muted">Cached on this peer</p>
-                      )}
-                    </div>
-                    <div className="row library-actions">
-                      {remove === c.id ? (
-                        <>
-                          <span>Remove this card?</span>
-                          <Button size="sm" onClick={() => confirm("")}>
-                            Cancel
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="danger"
-                            disabled={busy}
-                            onClick={() => request("delete", c)}
-                          >
-                            Remove
-                          </Button>
-                        </>
-                      ) : (
-                        <>
-                          <Button
-                            size="sm"
-                            disabled={busy}
-                            onClick={() => go("Card", { cardId: c.id })}
-                          >
-                            Open card
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            disabled={busy}
-                            onClick={() => confirm(c.id)}
-                          >
-                            Delete
-                          </Button>
-                          {catalog.cache[c.id] === false && (
-                            <Button
-                              size="sm"
-                              disabled={busy}
-                              onClick={() => request("start-download", c)}
-                            >
-                              Download
-                            </Button>
-                          )}
-                          {!auxiliary(c.family) && (
-                            <Button
-                              className="push"
-                              size="sm"
-                              disabled={busy}
-                              onClick={() => request("resolve", c)}
-                            >
-                              Deploy
-                            </Button>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
-          )}
-          {examples.length > 0 && (
-            <section className="stack wide">
-              <h2 className="heading">Starter cards</h2>
-              <div className="library-grid">
-                {examples.map((c) => (
-                  <article key={c.repo} className="library-card stack wide">
-                    <div className="row muted">
-                      <Box size={15} />
-                      {catalog.families[c.family]}
-                    </div>
-                    <div className="stack tight">
-                      <h3 className="heading wrap">{c.name}</h3>
-                      <span className="code muted wrap">
-                        {c.repo} · {c.revision.slice(0, 12)}
-                      </span>
-                    </div>
-                    <div className="library-actions">
-                      <Button size="sm" onClick={() => open(c)}>
-                        Use template
-                      </Button>
-                    </div>
-                  </article>
-                ))}
-              </div>
-            </section>
-          )}
-        </>
+        </div>
+      )}
+
+      {models.length > 0 && (
+        <CardList
+          title={parts.length ? "Models" : undefined}
+          cards={models}
+          app={app}
+          catalog={catalog!}
+          lives={lives}
+          busy={busy}
+          deploy={(c) => act("resolve", { id: c.id, card: c })}
+        />
+      )}
+      {parts.length > 0 && (
+        <CardList
+          title="Adapters and drafts"
+          note="Attach these to a language model card. They load with it."
+          cards={parts}
+          app={app}
+          catalog={catalog!}
+          lives={lives}
+          busy={busy}
+        />
+      )}
+
+      {catalog && catalog.downloads.length > 0 && (
+        <Stored
+          catalog={catalog}
+          busy={busy}
+          remove={(key) => confirmRemove(key)}
+        />
+      )}
+
+      {removing && catalog && (
+        <Confirm
+          title="Remove downloaded weights?"
+          keep="Keep weights"
+          action="Remove weights"
+          onClose={() => confirmRemove(undefined)}
+          onConfirm={() => {
+            act("remove-download", { id: removing });
+            confirmRemove(undefined);
+          }}
+        >
+          Cards that use this checkpoint download it again before they deploy on
+          this peer. Workers already running keep their copy.
+        </Confirm>
+      )}
+      {cancelling && (
+        <Confirm
+          title={`Cancel the download of ${cancelling.name}?`}
+          keep="Keep downloading"
+          action="Cancel download"
+          onClose={() => confirmCancel(undefined)}
+          onConfirm={() => {
+            act("cancel-download", { id: cancelling.key });
+            confirmCancel(undefined);
+          }}
+        >
+          The partial files are deleted. Downloading again starts from the
+          beginning.
+        </Confirm>
       )}
     </div>
   );
 }
 
-function Hub({ choose }: { choose: (hit: Hit) => void }) {
-  const [query, type] = useState("");
-  const [hits, setHits] = useState<Hit[]>();
-  const [error, warn] = useState("");
-  const [pending, wait] = useState(false);
-  async function search() {
-    if (pending || !query.trim()) return;
-    wait(true);
-    warn("");
-    setHits(undefined);
-    try {
-      setHits((await call("huggingface", { query })).results);
-    } catch (e) {
-      warn(reason(e));
-    } finally {
-      wait(false);
-    }
-  }
+function CardList({
+  title,
+  note,
+  cards,
+  app,
+  catalog,
+  lives,
+  busy,
+  deploy,
+}: {
+  title?: string;
+  note?: string;
+  cards: ModelCard[];
+  app: App;
+  catalog: Catalog;
+  lives: Map<string, ReturnType<typeof lifeOf>>;
+  busy: boolean;
+  deploy?: (card: ModelCard) => void;
+}) {
+  const { go } = app;
   return (
-    <div className="stack wide">
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          search();
-        }}
-      >
-        <input
-          className="in grow"
-          aria-label="Search Hugging Face"
-          placeholder="Model name or owner/repository"
-          value={query}
-          onChange={(e) => type(e.target.value)}
-        />
-        <Button type="submit" disabled={pending || !query.trim()}>
-          <Search size={14} />
-          Search
-        </Button>
-      </form>
-      {pending && <Working>Searching Hugging Face</Working>}
-      {error && (
-        <div role="alert" className="bad">
-          {error}
+    <section className="library-section">
+      {title && (
+        <div className="library-section-head">
+          <h2 className="title">{title}</h2>
+          {note && <p className="muted">{note}</p>}
         </div>
       )}
-      {hits?.length === 0 && <p>No matching repositories.</p>}
-      {hits?.map((hit) => (
-        <div key={hit.repo} className="row library-hit">
-          <div className="stack tight grow wrap">
-            <strong>{hit.repo}</strong>
-            <span className="muted">
-              {hit.task} · {hit.downloads.toLocaleString()} downloads
-            </span>
-          </div>
-          <Button onClick={() => choose(hit)}>Use repository</Button>
+      <ul className="library-rows">
+        {cards.map((c) => {
+          const life = lives.get(c.id)!;
+          const ready = life.serving.find(
+            (w) => w.chat_capable !== false && !life.aux,
+          );
+          return (
+            <li key={c.id} className="library-row">
+              <div className="library-name">
+                <button
+                  type="button"
+                  className="library-open"
+                  onClick={() => go("Card", { cardId: c.id })}
+                >
+                  {c.name}
+                </button>
+                <span className="code muted wrap">
+                  {c.repo}
+                  <span className="library-rev">
+                    {" "}
+                    @ {shortRevision(c.revision)}
+                  </span>
+                </span>
+              </div>
+              <div className="library-detail">
+                <span>
+                  {FAMILY_SHORT[c.family] ?? catalog.families[c.family]}
+                </span>
+                <span className="muted">{detail(c, catalog)}</span>
+              </div>
+              <div className="library-life">
+                <Track life={life} />
+                <span
+                  className={
+                    life.broken.length || life.failed.length ? "bad" : "muted"
+                  }
+                >
+                  {summary(life, c)}
+                </span>
+              </div>
+              <div className="library-action">
+                {ready ? (
+                  <Button
+                    size="sm"
+                    onClick={() => go("Conversations", { worker: ready })}
+                  >
+                    Try it
+                  </Button>
+                ) : (
+                  deploy &&
+                  !life.broken.length && (
+                    <Button
+                      size="sm"
+                      disabled={busy}
+                      aria-label={"Deploy " + c.name}
+                      onClick={() => deploy(c)}
+                    >
+                      Deploy
+                    </Button>
+                  )
+                )}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+/** A card's settings in a phrase: its weights, draft and adapters. */
+function detail(c: ModelCard, catalog: Catalog) {
+  const draftOf = (id: string) => catalog.cards.find((x) => x.id === id);
+  if (c.family === "draft")
+    return [c.algorithm, c.specforge && "trained with SpecForge"]
+      .filter(Boolean)
+      .join(", ");
+  if (c.family === "lora") return "LoRA adapter";
+  const parts = [
+    c.quantization === "auto"
+      ? "Checkpoint weights"
+      : c.quantization === "gguf"
+        ? (c.gguf?.split("/").pop() ?? "GGUF")
+        : c.quantization.toUpperCase() + " weights",
+    c.implementation !== "auto" && c.implementation,
+    c.media_kind && c.media_kind !== "auto" && c.media_kind + " generation",
+    c.draft && (draftOf(c.draft)?.algorithm ?? "speculative") + " draft",
+    c.adapters?.length && plural(c.adapters.length, "adapter"),
+  ];
+  return parts.filter(Boolean).join(", ");
+}
+
+function JobRow({
+  job,
+  busy,
+  blocked,
+  open,
+  pause,
+  resume,
+  cancel,
+}: {
+  job: Job;
+  busy: boolean;
+  blocked: boolean;
+  open: () => void;
+  pause: () => void;
+  resume: () => void;
+  cancel: () => void;
+}) {
+  const moving = ACTIVE.includes(job.state);
+  return (
+    <div className="library-job">
+      <div className="library-name">
+        <button type="button" className="library-open" onClick={open}>
+          {job.name}
+        </button>
+        <span className="code muted wrap">{job.repo}</span>
+      </div>
+      <div className="library-job-progress">
+        <div
+          className={"meter" + (moving ? "" : " meter-still")}
+          role="progressbar"
+          aria-label={job.name + " download"}
+          aria-valuemin={0}
+          aria-valuemax={job.total || 1}
+          aria-valuenow={job.bytes}
+        >
+          <i
+            style={{
+              width: job.total ? (100 * job.bytes) / job.total + "%" : "0%",
+            }}
+          />
         </div>
-      ))}
+        <span className="numeric muted">
+          {JOB_WORDS[job.state] ?? job.state}
+          {job.total > 0 &&
+            `, ${gigabytes(job.bytes) || "0 KB"} of ${gigabytes(job.total)}`}
+        </span>
+        {job.error && <span className="bad wrap">{job.error}</span>}
+      </div>
+      <div className="row library-action">
+        {["starting", "downloading"].includes(job.state) && (
+          <Button size="sm" disabled={busy} onClick={pause}>
+            Pause
+          </Button>
+        )}
+        {PARTIAL.includes(job.state) && (
+          <Button
+            size="sm"
+            disabled={busy || blocked}
+            title={blocked ? "Another download is running" : undefined}
+            onClick={resume}
+          >
+            Resume
+          </Button>
+        )}
+        {(moving || PARTIAL.includes(job.state)) &&
+          job.state !== "cancelling" && (
+            <Button size="sm" variant="ghost" disabled={busy} onClick={cancel}>
+              Cancel
+            </Button>
+          )}
+      </div>
+    </div>
+  );
+}
+
+/** Checkpoints on this peer's disk, with the cards that use each. */
+function Stored({
+  catalog,
+  busy,
+  remove,
+}: {
+  catalog: Catalog;
+  busy: boolean;
+  remove: (key: string) => void;
+}) {
+  const users = (key: string) =>
+    catalog.cards.filter(
+      (c) =>
+        !auxiliary(c.family) &&
+        lifeOf(c, catalog, []).parts.some((p) => p.stored?.key === key),
+    );
+  const total = catalog.downloads.reduce((n, d) => n + d.bytes, 0);
+  return (
+    <details className="library-section library-stored">
+      <summary>
+        <h2 className="title">Stored on this peer</h2>
+        <span className="muted">
+          {plural(catalog.downloads.length, "checkpoint")}, {gigabytes(total)}.
+          Cards that share a checkpoint share its files.
+        </span>
+      </summary>
+      <ul className="library-rows">
+        {catalog.downloads
+          .slice()
+          .sort((a, b) => b.bytes - a.bytes)
+          .map((d) => {
+            const used = users(d.key);
+            return (
+              <li key={d.key} className="library-row library-row-stored">
+                <div className="library-name">
+                  <span className="code wrap">{d.repo}</span>
+                  <span className="code muted">
+                    {shortRevision(d.revision)}
+                    {d.selection?.gguf && " " + d.selection.gguf}
+                    {d.selection?.tokenizer && ", tokenizer only"}
+                  </span>
+                </div>
+                <span className="numeric">{gigabytes(d.bytes)}</span>
+                <span className="muted wrap">
+                  {used.length
+                    ? "Used by " + used.map((c) => c.name).join(", ")
+                    : "No card uses it"}
+                </span>
+                <div className="library-action">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={busy}
+                    onClick={() => remove(d.key)}
+                  >
+                    Remove
+                  </Button>
+                </div>
+              </li>
+            );
+          })}
+      </ul>
+    </details>
+  );
+}
+
+function Empty({
+  starters,
+  add,
+  pick,
+}: {
+  starters: Starter[];
+  add: () => void;
+  pick: (starter: Starter) => void;
+}) {
+  return (
+    <div className="library-empty library-empty-first">
+      <div className="stack">
+        <h2 className="title">Start with a model</h2>
+        <p className="muted">
+          A card names a Hugging Face checkpoint and how to run it. Find one on
+          Hugging Face, or start from a card that’s been tested on this runtime.
+        </p>
+        <div className="row">
+          <Button onClick={add}>
+            <Search size={15} />
+            Search Hugging Face
+          </Button>
+        </div>
+      </div>
+      {starters.length > 0 && (
+        <section className="library-section" aria-labelledby="tested-heading">
+          <h3 className="heading" id="tested-heading">
+            Tested cards
+          </h3>
+          <ul className="add-hits">
+            {starters.map((s) => (
+              <li key={s.repo}>
+                <button
+                  type="button"
+                  className="add-hit"
+                  onClick={() => pick(s)}
+                >
+                  <span className="add-hit-repo add-hit-name">{s.name}</span>
+                  <span className="add-hit-meta code muted">{s.repo}</span>
+                  <span className="add-hit-tags">
+                    <span className="tag">{FAMILY_SHORT[s.family]}</span>
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
     </div>
   );
 }

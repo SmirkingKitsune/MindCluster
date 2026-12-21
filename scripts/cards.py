@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import sys
@@ -37,7 +38,62 @@ SPECIAL = OMNI | {"diffusion-media"}
 QUANTIZATION = ("auto", "fp8", "int4", "awq", "gptq", "gguf")
 # Files selected only for families with their own checkpoint loader.
 EXTRA_FILES = (".bin", ".pt", ".pth", ".npy", ".npz", ".onnx")
-ALGORITHMS = ("EAGLE3", "EAGLE", "STANDALONE", "DFLASH")
+# llama.cpp's gguf-split names the files of a divided GGUF stem-00001-of-00003.gguf.
+SPLIT_GGUF = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf")
+# SGLang loads the top-level safetensors this index names, and no others.
+SHARD_INDEX = "model.safetensors.index.json"
+# A diffusers pipeline keeps each component's weights in a folder this file names.
+PIPELINE_INDEX = "model_index.json"
+SINGLE_FILE_WEIGHTS = (".safetensors", ".bin", ".pt", ".pth", ".ckpt")
+# Search choices, as the Hub API names them.
+SEARCH_FORMATS = {"sglang": ["safetensors"], "gguf": ["gguf"], "any": []}
+SEARCH_SORTS = ("downloads", "trendingScore", "likes", "lastModified", "createdAt")
+SEARCH_TASKS = (
+    "text-generation",
+    "image-text-to-text",
+    "text-to-image",
+    "text-to-video",
+    "any-to-any",
+    "text-to-speech",
+    "automatic-speech-recognition",
+    "feature-extraction",
+    "text-ranking",
+    "text-classification",
+)
+# The Hugging Face token saved in Settings, which takes the place of HF_TOKEN.
+TOKEN_FILE = "huggingface.json"
+ENVIRONMENT_TOKEN = os.environ.get("HF_TOKEN")
+ALGORITHMS = ("EAGLE3", "EAGLE", "STANDALONE", "DFLASH", "DSPARK")
+# Speculating with a draft in the model's own repository. NEXTN is SGLang's name
+# for the multi-token prediction (MTP) layers some checkpoints carry.
+BUILTIN_ALGORITHMS = ("NEXTN", "DSPARK", "EAGLE3", "EAGLE", "DFLASH")
+# The config keys that mark MTP layers, and a DSpark draft bundled in the weights.
+MTP_KEYS = ("num_nextn_predict_layers", "mtp_num_hidden_layers", "num_mtp_layers")
+DSPARK_KEYS = (
+    "dspark_block_size",
+    "dspark_markov_rank",
+    "dspark_noise_token_id",
+    "dspark_target_layer_ids",
+)
+# Folders in a model's repository that hold a draft, and the algorithm each takes.
+DRAFT_FOLDERS = {
+    "dspark": "DSPARK",
+    "mtp": "NEXTN",
+    "nextn": "NEXTN",
+    "eagle3": "EAGLE3",
+    "eagle": "EAGLE",
+    "dflash": "DFLASH",
+    "draft": "EAGLE3",
+    "drafter": "EAGLE3",
+    "speculator": "EAGLE3",
+}
+# Drafts and llama.cpp vision projectors kept as GGUF files beside a model's,
+# named like dflash-Model-Q8_0.gguf and mmproj-Model-F16.gguf.
+DRAFT_FILE = re.compile(
+    r"(dflash|dspark|eagle3|eagle|mtp|nextn|drafter|draft|speculator)[-_.]", re.I
+)
+PROJECTOR_FILE = re.compile(r"mmproj[-_.]", re.I)
+FOLDER = re.compile(r"[A-Za-z0-9_+-][A-Za-z0-9_.+-]*(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)*")
 IDENTIFIER = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}"
 
 
@@ -61,6 +117,21 @@ def source(data):
         "Specify a revision, tag or commit",
     )
     return {"repo": repo, "revision": revision}
+
+
+def folder(value):
+    """A folder in a repository, such as dspark or adapters/v2. Empty for the top."""
+    check(
+        value == ""
+        or (isinstance(value, str) and len(value) <= 200 and FOLDER.fullmatch(value)),
+        "Enter a folder in the repository, such as dspark",
+    )
+    return value
+
+
+def within(sub, name):
+    """`name` in the repository folder `sub`."""
+    return posixpath.join(sub, name) if sub else name
 
 
 def validate(data):
@@ -93,6 +164,19 @@ def validate(data):
             and ".." not in filename,
             "Choose a single GGUF file in the repository",
         )
+        split = gguf_split(filename)
+        check(not split or split[1] == 1, "Choose the first file of a split GGUF")
+        name = posixpath.basename(filename)
+        check(
+            not gguf_projector(filename),
+            f"{name} is a vision projector for llama.cpp, not the model. "
+            "Choose the model's own GGUF file",
+        )
+        check(
+            not gguf_drafts([filename]),
+            f"{name} is a speculative draft, not the model. "
+            "Choose the model's own GGUF file",
+        )
         card.update(gguf=filename, tokenizer=source(data.get("tokenizer", {})))
     if family == "diffusion-language":
         algorithm = data.get("dllm", "LowConfidence")
@@ -102,6 +186,9 @@ def validate(data):
         check(data.get("algorithm") in ALGORITHMS, "Select a draft algorithm")
         card["algorithm"] = data["algorithm"]
         card["specforge"] = data.get("specforge") is True
+    if family in AUXILIARY and folder(data.get("folder", "")):
+        # An adapter or draft that is one of several in its repository.
+        card["folder"] = data["folder"]
     if family in ("llm", "vlm"):
         adapters = data.get("adapters", [])
         check(
@@ -123,9 +210,23 @@ def validate(data):
         default = data.get("default_adapter", "")
         check(default == "" or default in adapters, "Default adapter must be selected")
         card["default_adapter"] = default
-    if family == "llm" and data.get("draft"):
+    if family in ("llm", "vlm") and data.get("draft"):
         check(isinstance(data["draft"], str), "Invalid draft ID")
         card["draft"] = data["draft"]
+    builtin = data.get("builtin_draft")
+    if family in ("llm", "vlm") and builtin:
+        check(
+            isinstance(builtin, dict)
+            and builtin.get("algorithm") in BUILTIN_ALGORITHMS
+            and set(builtin) <= {"algorithm", "folder"},
+            "Choose how SGLang speculates with the draft in this checkpoint",
+        )
+        check(not card.get("draft"), "Choose one draft")
+        check(quant != "gguf", "SGLang loads a GGUF without its draft layers")
+        card["builtin_draft"] = {
+            "algorithm": builtin["algorithm"],
+            "folder": folder(builtin.get("folder", "")),
+        }
     return card
 
 
@@ -180,6 +281,8 @@ def checkpoints(card):
             "extra": card["family"] in SPECIAL,
         }
     }
+    if card.get("folder"):
+        found["target"]["folder"] = card["folder"]
     for key, part in sources(card).items():
         found[key] = {
             "repo": part["repo"],
@@ -188,13 +291,31 @@ def checkpoints(card):
             "tokenizer": key == "tokenizer",
             "extra": False,
         }
+        if part.get("folder"):
+            found[key]["folder"] = part["folder"]
     return found
+
+
+def own(card):
+    """A resolved card with only its own checkpoints: the ones it downloads.
+
+    A model's adapters and draft are cards of their own, downloaded from their
+    cards or when the model is deployed, so one that can't be downloaded never
+    stops the model."""
+    result = {**card, "parts": {}}
+    result.pop("draft", None)
+    if "adapters" in result:
+        result.update(adapters=[], default_adapter="")
+    return result
 
 
 def part_key(selection):
     """Cached weights are keyed on what selects their files, never on card settings."""
     fields = ("repo", "revision", "gguf", "tokenizer", "extra")
     identity = {k: selection[k] for k in fields}
+    # Keys from before folders keep their value.
+    if selection.get("folder"):
+        identity["folder"] = selection["folder"]
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
@@ -394,9 +515,7 @@ def catalog(base, request):
         migrate(base)
         cache, cached_bytes = {}, {}
         for key, card in library.items():
-            if card["family"] in AUXILIARY:
-                continue
-            paths = cache_paths(base, resolve(card, library))
+            paths = cache_paths(base, own(card))
             if paths:
                 cache[key] = all(path.is_dir() for path in paths.values())
                 try:
@@ -427,6 +546,210 @@ def headers():
     return {"Authorization": "Bearer " + token} if token else {}
 
 
+def gguf_split(name):
+    """(stem, number, count) for one file of a GGUF divided into several, else None."""
+    found = SPLIT_GGUF.fullmatch(name or "")
+    if not found or int(found[3]) < 2 or not 1 <= int(found[2]) <= int(found[3]):
+        return None
+    return found[1], int(found[2]), int(found[3])
+
+
+def gguf_files(name):
+    """Every file of the GGUF that `name` names, in order."""
+    split = gguf_split(name)
+    if not split:
+        return [name]
+    stem, _, count = split
+    return [f"{stem}-{n:05d}-of-{count:05d}.gguf" for n in range(1, count + 1)]
+
+
+def gguf_joined(name):
+    """The one file a split GGUF becomes after downloading. SGLang loads one file."""
+    split = gguf_split(name)
+    return split[0] + ".gguf" if split else name
+
+
+def gguf_choices(names):
+    """The GGUF files a card can name, with how many files each is split into."""
+    present = set(names)
+    choices = {}
+    for name in names:
+        split = gguf_split(name)
+        if not split:
+            choices[name] = 1
+        elif split[1] == 1 and all(n in present for n in gguf_files(name)):
+            choices[name] = split[2]
+    return choices
+
+
+def gguf_drafts(names):
+    """The GGUF files among `names` that hold a speculative draft, with its algorithm.
+
+    A draft sits in a draft folder, such as MTP/ or dflash/, or is named for one,
+    such as dflash-Model-Q8_0.gguf. A name counts only beside GGUF files not
+    named that way, so a model that happens to be called Eagle keeps its files."""
+
+    def by_folder(name):
+        folders = [f.lower() for f in name.split("/")[:-1]]
+        return next((DRAFT_FOLDERS[f] for f in reversed(folders) if f in DRAFT_FOLDERS), None)
+
+    def by_name(name):
+        found = DRAFT_FILE.match(posixpath.basename(name))
+        return DRAFT_FOLDERS[found[1].lower()] if found else None
+
+    plain = any(
+        not by_folder(n) and not by_name(n) and not gguf_projector(n) for n in names
+    )
+    found = {}
+    for name in names:
+        algorithm = (plain and by_name(name)) or by_folder(name)
+        if algorithm:
+            found[name] = algorithm
+    return found
+
+
+def gguf_projector(name):
+    """Whether a GGUF is a llama.cpp vision projector rather than a model."""
+    return bool(PROJECTOR_FILE.match(posixpath.basename(name)))
+
+
+def shards(files, read):
+    """`files` without the top-level safetensors SGLang wouldn't load.
+
+    Some repositories hold the same weights twice, such as Mistral's
+    consolidated.safetensors beside model-00001-of-00003.safetensors. Like SGLang,
+    keep the top-level files that model.safetensors.index.json names or, without an
+    index, model.safetensors over consolidated.safetensors. `files` maps names to
+    file records and `read(name)` returns the bytes of one of them."""
+    top = {n for n in files if n.endswith(".safetensors") and "/" not in n}
+    if SHARD_INDEX in files and top:
+        try:
+            used = set(json.loads(read(SHARD_INDEX))["weight_map"].values())
+        except (KeyError, TypeError, AttributeError, ValueError):
+            return files
+        unused = top - used if top & used else set()
+    elif top == {"consolidated.safetensors", "model.safetensors"}:
+        unused = {"consolidated.safetensors"}
+    else:
+        return files
+    return {n: f for n, f in files.items() if n not in unused}
+
+
+def components(files):
+    """`files` without the top-level weights of a diffusers repository.
+
+    A diffusers pipeline keeps each component's weights in its own folder, named
+    in model_index.json, and SGLang loads those folders. Some repositories also
+    ship the whole model as top-level files for other tools, such as FLUX.1's
+    flux1-schnell.safetensors and ae.safetensors."""
+    if PIPELINE_INDEX not in files:
+        return files
+    return {
+        n: f
+        for n, f in files.items()
+        if "/" in n or not n.endswith(SINGLE_FILE_WEIGHTS)
+    }
+
+
+def saved_token(base):
+    path = base / TOKEN_FILE
+    if not path.is_file():
+        return None
+    with contextlib.suppress(ValueError, OSError):
+        saved = json.loads(path.read_text())
+        if isinstance(saved, dict) and isinstance(saved.get("token"), str):
+            return saved
+    return None
+
+
+def use_token(base):
+    """Use the token saved in Settings, if there is one, in place of HF_TOKEN."""
+    saved = saved_token(base)
+    if saved:
+        os.environ["HF_TOKEN"] = saved["token"]
+
+
+def token_status(base):
+    """Which Hugging Face token the daemon uses, without the token itself."""
+    saved = saved_token(base)
+    if saved:
+        return {
+            "source": "settings",
+            "ending": saved["token"][-4:],
+            "account": saved.get("account"),
+        }
+    return {"source": "environment" if os.getenv("HF_TOKEN") else None}
+
+
+def whoami(token):
+    """The Hugging Face account a token belongs to."""
+    request = urllib.request.Request(
+        "https://huggingface.co/api/whoami-v2",
+        headers={"Authorization": "Bearer " + token},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            account = json.loads(response.read(1024**2))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise ValueError("Hugging Face didn’t accept this token") from exc
+        raise RuntimeError(f"Hugging Face returned HTTP {exc.code}") from exc
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            "Couldn’t reach Hugging Face to check the token, so it wasn’t saved"
+        ) from exc
+    return account.get("name") if isinstance(account, dict) else None
+
+
+def save_token(base, token):
+    check(
+        isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9_-]{8,256}", token.strip()),
+        "Paste a Hugging Face access token, such as hf_…",
+    )
+    token = token.strip()
+    record = {"token": token, "account": whoami(token)}
+    path = base / TOKEN_FILE
+    tmp = path.with_suffix(".tmp")
+    # Only the daemon's account can read the token.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(record, f)
+    os.replace(tmp, path)
+    return token_status(base)
+
+
+def remove_token(base):
+    (base / TOKEN_FILE).unlink(missing_ok=True)
+    if ENVIRONMENT_TOKEN:
+        os.environ["HF_TOKEN"] = ENVIRONMENT_TOKEN
+    else:
+        os.environ.pop("HF_TOKEN", None)
+    return token_status(base)
+
+
+def hub_file(repo, revision, name, limit=64 * 1024**2):
+    """A small file from a repository at a commit, such as a shard index."""
+    source({"repo": repo, "revision": revision})
+    url = "https://huggingface.co/{}/resolve/{}/{}".format(
+        repo, revision, urllib.parse.quote(name)
+    )
+    request = urllib.request.Request(url)
+    # The token goes to Hugging Face only, not to the storage it redirects to.
+    for key, value in headers().items():
+        request.add_unredirected_header(key, value)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            data = response.read(limit + 1)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(
+            f"Hugging Face returned HTTP {exc.code} for {name} in {repo}"
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(f"Could not read {name} from Hugging Face") from exc
+    check(len(data) <= limit, f"{name} in {repo} is too large")
+    return data
+
+
 def hub(path):
     url = "https://huggingface.co/api/models" + path
     try:
@@ -437,7 +760,8 @@ def hub(path):
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             raise ValueError(
-                "Check the daemon’s HF_TOKEN and repository access"
+                "Check the Hugging Face token in Settings and your access to "
+                "this repository"
             ) from exc
         if exc.code == 404:
             raise ValueError("Repository or revision not found") from exc
@@ -459,30 +783,124 @@ def huggingface(request):
     if "query" in request:
         query = request["query"].strip()
         check(1 <= len(query) <= 150, "Enter a model name")
-        rows = hub(
-            "?"
-            + urllib.parse.urlencode(
-                {"search": query, "limit": 20, "sort": "downloads"}
-            )
-        )
+        form = request.get("format", "sglang")
+        sort = request.get("sort", "downloads")
+        task = request.get("task", "")
+        check(form in SEARCH_FORMATS, "Unknown weight format")
+        check(sort in SEARCH_SORTS, "Unknown sort order")
+        check(task == "" or task in SEARCH_TASKS, "Unknown task")
+        params = [("search", query), ("limit", 30), ("sort", sort)]
+        params += [("filter", tag) for tag in SEARCH_FORMATS[form]]
+        if task:
+            params.append(("pipeline_tag", task))
+        rows = hub("?" + urllib.parse.urlencode(params))
         return {
             "results": [
                 {
                     "repo": row["id"],
                     "task": row.get("pipeline_tag"),
                     "downloads": row.get("downloads", 0),
+                    **listing(row),
                 }
                 for row in rows
             ]
         }
+    repo = source(request)["repo"]
     meta = metadata(**source(request))
-    files = meta["siblings"]
+    files = {f["rfilename"]: f for f in meta["siblings"]}
+    try:
+        weights = shards(
+            components(files), lambda name: hub_file(repo, meta["sha"], name)
+        )
+    except (RuntimeError, ValueError):
+        # The size is a guide. Count every file if the index can't be read.
+        weights = files
+    names = [n for n in files if n.endswith(".gguf")]
+    drafts = gguf_drafts(names)
+    gguf = gguf_choices(
+        [n for n in names if n not in drafts and not gguf_projector(n)]
+    )
+    configs = {posixpath.dirname(n) for n in files if n.endswith("/config.json")}
+    weighted = {posixpath.dirname(n) for n in files if n.endswith(".safetensors")}
     return {
+        # Folders holding a PEFT adapter, "" for the top of the repository.
+        "adapter_folders": sorted(
+            posixpath.dirname(n)
+            for n in files
+            if posixpath.basename(n) == "adapter_config.json"
+        ),
+        # Folders holding a checkpoint of their own, such as a draft.
+        "model_folders": sorted(configs & weighted),
         "revision": meta["sha"],
         "task": meta.get("pipeline_tag"),
         "gated": bool(meta.get("gated")),
-        "gguf": [f["rfilename"] for f in files if f["rfilename"].endswith(".gguf")],
+        "gguf": list(gguf),
+        "gguf_parts": {name: count for name, count in gguf.items() if count > 1},
+        # Drafts kept as GGUF files for llama.cpp. SGLang 1.0 can't load them.
+        "gguf_drafts": [
+            {"file": name, "algorithm": drafts[name], "parts": count}
+            for name, count in gguf_choices(list(drafts)).items()
+        ],
         "bytes": sum(
-            f.get("size", 0) for f in files if f["rfilename"].endswith(".safetensors")
+            f.get("size", 0) for n, f in weights.items() if n.endswith(".safetensors")
         ),
+        "downloads": meta.get("downloads", 0),
+        "modified": meta.get("lastModified"),
+        **listing(meta),
+    }
+
+
+def builtin_drafts(config, folders, weight_names=None):
+    """Drafts SGLang can load from a model's own repository.
+
+    `config` is the model's config.json, `folders` the repository folders that
+    hold a checkpoint, and `weight_names` the tensor names of its weights when
+    its index says them, to tell whether a quantized copy kept its MTP layers."""
+    if not isinstance(config, dict):
+        return []
+    text = config.get("text_config")
+    configs = [config] + ([text] if isinstance(text, dict) else [])
+    found = []
+    layers = max(
+        (c.get(k) for c in configs for k in MTP_KEYS if type(c.get(k)) is int),
+        default=0,
+    )
+    if layers > 0:
+        depth = next(
+            (c["num_hidden_layers"] for c in reversed(configs)
+             if type(c.get("num_hidden_layers")) is int),
+            None,
+        )
+        names = weight_names or []
+        # DeepSeek-style checkpoints number their MTP layer after the last layer.
+        extra_layer = f".layers.{depth}." if depth is not None else None
+        kept = not names or any(
+            "mtp" in n or "nextn" in n or (extra_layer and extra_layer in n)
+            for n in names
+        )
+        if kept:
+            found.append({"kind": "mtp", "algorithm": "NEXTN", "folder": ""})
+    if any(c.get(k) is not None for c in configs for k in DSPARK_KEYS):
+        found.append({"kind": "dspark", "algorithm": "DSPARK", "folder": ""})
+    for name in folders:
+        algorithm = DRAFT_FOLDERS.get(posixpath.basename(name).lower())
+        if algorithm:
+            found.append({"kind": "folder", "algorithm": algorithm, "folder": name})
+    return found
+
+
+def listing(row):
+    """What the library shows about a Hub repository besides its files."""
+    tags = [t for t in row.get("tags", []) if isinstance(t, str)]
+    return {
+        "likes": row.get("likes", 0),
+        "library": row.get("library_name"),
+        "created": row.get("createdAt"),
+        # Format and adapter tags, and the models a repository derives from.
+        "tags": [
+            t
+            for t in tags
+            if t in ("gguf", "lora", "peft", "safetensors", "diffusers")
+            or t.startswith(("base_model:", "license:"))
+        ][:24],
     }

@@ -27,12 +27,14 @@ def layout(stage, keys):
 
 
 def files_for(repo, items, *, gguf=None, tokenizer=False, extra=False):
+    # A split GGUF needs all of its files.
+    chosen = set(cards.gguf_files(gguf)) if gguf else set()
     for item in items:
         name = item["rfilename"]
         if repo == "openai/gpt-oss-120b" and "/" in name:
             continue
         if name.endswith(".gguf"):
-            if name != gguf:
+            if name not in chosen:
                 continue
         elif name.endswith(".safetensors"):
             if gguf or tokenizer:
@@ -65,6 +67,28 @@ def files_for(repo, items, *, gguf=None, tokenizer=False, extra=False):
             "Invalid model filename",
         )
         yield item
+
+
+def selected(
+    repo, revision, items, *, gguf=None, tokenizer=False, extra=False, folder=""
+):
+    """The files of a checkpoint to download, by name. With `folder`, only the files
+    in that folder of the repository, for an adapter or draft that is one of
+    several there."""
+    files = {
+        f["rfilename"]: f
+        for f in files_for(repo, items, gguf=gguf, tokenizer=tokenizer, extra=extra)
+    }
+    if folder:
+        return {n: f for n, f in files.items() if n.startswith(folder + "/")}
+    if gguf or tokenizer:
+        return files
+    files = cards.components(files)
+    # The index rule is SGLang's for text models. Image, speech and omni
+    # pipelines load their own layouts.
+    if extra:
+        return files
+    return cards.shards(files, lambda name: cards.hub_file(repo, revision, name))
 
 
 def model_config(part, snapshot, filename="config.json"):
@@ -341,44 +365,72 @@ def check_quantization(card, config, files):
     )
 
 
-def check_adapter(card, config):
+def check_adapter(config, max_rank=0):
     cards.check(config.get("peft_type") == "LORA", "Expected a LoRA adapter")
     pattern = config.get("rank_pattern") or {}
     cards.check(isinstance(pattern, dict), "Invalid LoRA rank pattern")
     ranks = [config.get("r"), *pattern.values()]
     cards.check(all(type(r) is int and r > 0 for r in ranks), "Invalid LoRA rank")
     cards.check(
-        not card["max_rank"] or max(ranks) <= card["max_rank"],
+        not max_rank or max(ranks) <= max_rank,
         "Adapter exceeds the maximum LoRA rank",
     )
+
+
+def adapter_config(part, snapshot, max_rank=0):
+    """The PEFT config of an adapter checkpoint, checked for SGLang."""
+    name = cards.within(part.get("folder", ""), "adapter_config.json")
+    where = f" in {part['folder']}/" if part.get("folder") else ""
+    cards.check(
+        name in snapshot["files"],
+        f"{part['repo']} has no adapter_config.json{where}, so SGLang can’t load it "
+        "as a LoRA adapter",
+    )
+    config = model_config(part, snapshot, name)
+    check_adapter(config, max_rank)
+    return config
 
 
 def inspect(card, cache=None, download_only=False, *, spec=None):
     """Checkpoint files per part, read from the `cache` folder of a part if present."""
     metadata = {}
     for key, part in {"target": card, **sources_for(card)}.items():
+        gguf = card.get("gguf") if key == "target" else None
+        extra = key == "target" and card["family"] in cards.SPECIAL
+        sub = part.get("folder", "")
         folder = (cache or {}).get(key)
         if folder is not None:
             result = json.loads((folder / "manifest.json").read_text())
+            if not (gguf or key == "tokenizer" or sub):
+                # Weights cached before duplicates were skipped count once.
+                result["files"] = cards.components(result["files"])
+            if not (gguf or extra or key == "tokenizer" or sub):
+                result["files"] = cards.shards(
+                    result["files"],
+                    lambda name: (folder / "weights" / name).read_bytes(),
+                )
             metadata[key] = {**result, "folder": folder}
             continue
         meta = cards.metadata(part["repo"], part["revision"])
-        files = {
-            f["rfilename"]: f
-            for f in files_for(
-                part["repo"],
-                meta["siblings"],
-                gguf=card.get("gguf") if key == "target" else None,
-                tokenizer=key == "tokenizer",
-                extra=key == "target" and card["family"] in cards.SPECIAL,
+        files = selected(
+            part["repo"],
+            meta["sha"],
+            meta["siblings"],
+            gguf=gguf,
+            tokenizer=key == "tokenizer",
+            extra=extra,
+            folder=sub,
+        )
+        if gguf:
+            cards.check(
+                all(name in files for name in cards.gguf_files(gguf)),
+                "GGUF file not found at this revision",
             )
-        }
-        if key == "target" and card.get("gguf"):
-            cards.check(card["gguf"] in files, "GGUF file not found at this revision")
         if key != "tokenizer":
             cards.check(
                 any(name.endswith(WEIGHTS) for name in files),
-                "No supported checkpoint weights in " + part["repo"],
+                "No supported checkpoint weights in "
+                + cards.within(part["repo"], sub),
             )
         cards.check(
             all(type(f.get("size")) is int and f["size"] >= 0 for f in files.values()),
@@ -389,14 +441,12 @@ def inspect(card, cache=None, download_only=False, *, spec=None):
             "files": files,
             "task": meta.get("pipeline_tag"),
         }
+    if card["family"] == "lora":
+        # An adapter card downloading on its own.
+        adapter_config(card, metadata["target"])
     for key in card.get("adapters", []):
         part = metadata["adapter-" + key]
-        cards.check(
-            "adapter_config.json" in part["files"],
-            "Missing adapter_config.json for adapter-" + key,
-        )
-        adapter = model_config(card["parts"][key], part, "adapter_config.json")
-        check_adapter(card, adapter)
+        adapter = adapter_config(card["parts"][key], part, card["max_rank"])
         if spec is not None and spec.get("runtime", "native") == "native":
             native.check_lora_layout(
                 key, adapter, spec.get("sglang_version", native.VERSION)
@@ -432,8 +482,13 @@ def inspect(card, cache=None, download_only=False, *, spec=None):
         return metadata
     if card.get("gguf"):
         config = model_config(card["tokenizer"], metadata["tokenizer"])
+    draft_card = card["parts"].get(card.get("draft", ""), {})
     draft = (
-        model_config(card["parts"][card["draft"]], metadata["draft"])
+        model_config(
+            draft_card,
+            metadata["draft"],
+            cards.within(draft_card.get("folder", ""), "config.json"),
+        )
         if "draft" in metadata
         else {}
     )
@@ -462,6 +517,15 @@ def remaining_bytes(metadata, roots):
             elif reuse and part.is_file() and part.stat().st_size <= info["size"]:
                 present = part.stat().st_size
             remaining += info["size"] - present
+        # Joining a split GGUF writes it out again before its files are removed.
+        for name in meta["files"]:
+            split = cards.gguf_split(name)
+            if split and split[1] == 1:
+                remaining += sum(
+                    meta["files"][n]["size"]
+                    for n in cards.gguf_files(name)
+                    if n in meta["files"]
+                )
     return remaining
 
 

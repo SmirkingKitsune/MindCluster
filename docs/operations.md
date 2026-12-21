@@ -37,6 +37,43 @@ A newly enrolled peer, or one that was offline past the retention period, can't 
 
 For local administration, set `MINDCLUSTER_HOME` or pass `--data` to the CLI. The first launch creates a persistent EC identity, private enrollment credentials, local administrator key, and initial application key. Protect the entire directory and its backups. A fresh data directory generates a different peer identity. The daemon passes each helper job a `job-…` file in this directory, holding the request, which can include a worker's key, and then the result. The file is removed when the job ends. If the daemon is killed during a job, the helper removes the file. At startup the daemon removes any job files that remain, and the temporary files of writes that never finished, named like `workers.json.` followed by 12 hex digits. Helpers get only the daemon's standard input, output and error, not its sockets, so a helper still stopping after the daemon was killed doesn't keep the daemon's ports bound, and the daemon can start again at once.
 
+### Start at boot
+
+The desktop app starts the daemon when it opens, and the daemon keeps running when the window closes, but nothing starts it again after a restart. To run it as a systemd user service instead, turn on **Settings → Start at boot**. The app writes `~/.config/systemd/user/mindclusterd.service` for the default data folder, or `mindclusterd-` and 8 hex digits for any other, enables it, and hands the running daemon over to it. If your account lingers, the service starts when the computer boots, before anyone logs in. Otherwise it starts when you log in. Run `loginctl enable-linger` to let it start at boot. With the service on, the app starts the daemon through systemd, and **Save and restart** restarts the service. Turning the setting off stops the service and removes the unit, and the app starts the daemon again. Deployed models keep running through either switch. A reboot still stops native workers, and the daemon marks them failed until you start them again.
+
+The service doesn't inherit the desktop session's environment. When you turn the setting on, the app copies its `PATH`, its `HF_`, `NCCL_`, `CUDA_`, `UV_` and `PIP_` variables, `LD_LIBRARY_PATH` and its proxy settings to `service.env` in the data folder, with mode 600. That includes a copy of `HF_TOKEN`. Edit that file to change them, then run `systemctl --user restart mindclusterd`. The file stays when you turn the setting off. The daemon's errors go to `desktop-daemon.log` in the data folder, as they do when the app starts it, and its other output goes to `journalctl --user -u mindclusterd`.
+
+Under the service, each native worker runs in a systemd scope of its own, named `mindcluster-worker-` followed by its folder name. `systemctl --user list-units 'mindcluster-worker-*'` lists them. Stopping or restarting the service leaves them running. The daemon asks for scopes when `MC_SYSTEMD_SCOPE=user` is in its environment. If systemd can't create one, the worker runs in the service's own group, and `KillMode=process` still leaves it running when the service stops.
+
+On a headless server, write the unit yourself as the account that owns the data folder. Name it `mindclusterd.service` for the default data folder, and adjust the paths:
+
+```ini
+[Unit]
+Description=MindCluster daemon
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/mindclusterd --data %h/.local/share/mindcluster --config %h/.config/mindcluster/node.json
+EnvironmentFile=-%h/.local/share/mindcluster/service.env
+Environment=MC_SYSTEMD_SCOPE=user
+KillMode=process
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+```
+
+Then run `systemctl --user daemon-reload`, `systemctl --user enable --now mindclusterd` and `loginctl enable-linger`. If the desktop app runs on that machine too, it starts and uses this service, but leaves the unit alone: its Settings say the service was set up outside the app, and its configuration is yours to change.
+
+### Top bar
+
+Where the desktop shows app icons in its top bar, the desktop app adds one. On Ubuntu that needs the Ubuntu AppIndicators extension, which is on by default. The icon fades to grey when the daemon isn't connected and gets a red dot when a model has failed. Its menu shows the daemon's state and how many models are ready, starting or failed, and opens the window, starts the daemon when it's down, or quits the app. Quitting the app leaves the daemon running. Closing the window hides it, unless you turn off **Settings → Top bar → Keep running in the top bar when you close the window**. Without a place for the icon, as on GNOME without that extension, closing the window quits the app as before.
+
+**Show in the top bar when you log in** writes `~/.config/autostart/mindcluster.desktop`, which starts the app with `--hidden`: the icon appears, the window doesn't. Another data folder gets `mindcluster-` and 8 hex digits, and its entry sets `MINDCLUSTER_HOME`. Together with Start at boot, the daemon runs from boot and the icon appears at login. Without it, the login entry also starts the daemon at login.
+
+Opening the app again, from the applications menu or the login entry, shows the window of the copy that is running, for the same data folder. A development build with another data folder runs separately.
+
 ### Enroll a peer
 
 1. On the first machine choose **Settings → Create invitation**, or run `mindcluster invite`.
@@ -118,7 +155,7 @@ The source path requires Git, Rust, Cargo and the release's build dependencies. 
 mindcluster worker '{"action":"deploy","runtime":"native","install":"source","sglang_version":"1.0.0","id":"qwen3","profile":"qwen3","gpus":[0],"port":30000}'
 ```
 
-Set `revision` to a full Hugging Face commit for reproducible weights. Use `HF_TOKEN` in the daemon environment for gated downloads. The native worker runs with the selected GPUs, offline model loading and loopback HTTP. Every managed worker, native or Docker, requires a key that the daemon generates and keeps in `workers.json` in its private data directory, so other local accounts can't call it directly. The key reaches the server in an environment variable, never a command line, and status output omits it. SGLang's language-model server checks it with its own `--api-key` option. For the Omni and Diffusion servers, which have no such option, `scripts/serve.py` adds the same check to uvicorn. `/health`, `/ready` and `/metrics` stay open for probes. Before a worker enters service, the helper checks that it refuses a request without the key, and stops it otherwise. A worker deployed before keys existed gets one the next time it's started or deployed. The worker's session ID, process start time and Linux boot ID guard against signaling a reused PID. The process can survive a daemon restart. If it exits, MindCluster marks it failed and the operator can start it again. About every three seconds, the daemon checks each native worker's process and samples memory and GPU use. One long-lived `worker.py monitor` process does these checks for the daemon's whole run. It measures GPU topology, CUDA tools and RDMA ports again every five minutes, so changes there take up to five minutes to appear. If that process hangs or dies, the daemon stops it and starts another at the next check, and no worker is marked failed in the meantime. Stop workers before moving data or decommissioning a node. The native worker runs with the daemon account's filesystem permissions. SGLang's warnings and errors go to `server.log` in the model's folder, and a worker that exits during startup reports the last line.
+Set `revision` to a full Hugging Face commit for reproducible weights. For gated downloads, save a Hugging Face token under **Settings → Hugging Face**, or set `HF_TOKEN` in the daemon environment. The native worker runs with the selected GPUs, offline model loading and loopback HTTP. Every managed worker, native or Docker, requires a key that the daemon generates and keeps in `workers.json` in its private data directory, so other local accounts can't call it directly. The key reaches the server in an environment variable, never a command line, and status output omits it. SGLang's language-model server checks it with its own `--api-key` option. For the Omni and Diffusion servers, which have no such option, `scripts/serve.py` adds the same check to uvicorn. `/health`, `/ready` and `/metrics` stay open for probes. Before a worker enters service, the helper checks that it refuses a request without the key, and stops it otherwise. A worker deployed before keys existed gets one the next time it's started or deployed. The worker's session ID, process start time and Linux boot ID guard against signaling a reused PID. The process can survive a daemon restart. If it exits, MindCluster marks it failed and the operator can start it again. About every three seconds, the daemon checks each native worker's process and samples memory and GPU use. One long-lived `worker.py monitor` process does these checks for the daemon's whole run. It measures GPU topology, CUDA tools and RDMA ports again every five minutes, so changes there take up to five minutes to appear. If that process hangs or dies, the daemon stops it and starts another at the next check, and no worker is marked failed in the meantime. Stop workers before moving data or decommissioning a node. The native worker runs with the daemon account's filesystem permissions. SGLang's warnings and errors go to `server.log` in the model's folder, and a worker that exits during startup reports the last line.
 
 ### Optional Docker runtime
 

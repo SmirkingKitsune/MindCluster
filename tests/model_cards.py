@@ -3,6 +3,8 @@
 import asyncio
 import hashlib
 import json
+import os
+import struct
 import sys
 import threading
 import time
@@ -621,9 +623,17 @@ with (
     patch.object(worker, "fetch", fetch),
 ):
     listing = worker.worker("cards", {"action": "download", "id": "llm"}, base)
+    # A model downloads its own checkpoint. Its draft and adapters are cards of
+    # their own, so one that can't be downloaded never stops the model.
+    assert hub.call_count == 1 and len(listing["downloads"]) == 1
+    assert listing["cache"]["llm"]
+    assert not any(listing["cache"][key] for key in card["parts"])
+    for key in card["parts"]:
+        listing = worker.worker("cards", {"action": "download", "id": key}, base)
     assert hub.call_count == 4
 # Weights are cached per checkpoint: the model, its draft and each adapter.
-assert listing["cache"]["llm"] and len(listing["downloads"]) == 4
+assert all(listing["cache"][key] for key in ["llm", *card["parts"]])
+assert len(listing["downloads"]) == 4
 repos = {d["repo"] for d in listing["downloads"]}
 assert repos == {"org/llm", "org/draft", "org/a", "org/b"}
 cached = base / "staging" / "worker"
@@ -657,10 +667,12 @@ twin.pop("draft")
 listing = cards.catalog(base, {"action": "save", "card": twin})
 assert listing["cache"]["twin"] and len(listing["downloads"]) == 4
 
-# Removing one checkpoint keeps deployed weights, and the next download fetches only it.
+# Removing one checkpoint keeps deployed weights, and the next download fetches only
+# it. The models it's attached to still have their own weights.
 key = next(d["key"] for d in listing["downloads"] if d["repo"] == "org/a")
 listing = worker.worker("cards", {"action": "remove-download", "id": key}, base)
-assert not listing["cache"]["llm"] and not listing["cache"]["twin"]
+assert listing["cache"]["llm"] and listing["cache"]["twin"]
+assert not listing["cache"]["a"]
 assert len(listing["downloads"]) == 3
 assert installed == worker.verify(cached)
 fetched = []
@@ -676,9 +688,9 @@ with (
     patch.object(provisioning, "model_config", side_effect=config),
     patch.object(worker, "fetch", counted),
 ):
-    listing = worker.worker("cards", {"action": "download", "id": "llm"}, base)
+    listing = worker.worker("cards", {"action": "download", "id": "a"}, base)
 assert hub.call_count == 1 and fetched and all("/org/a/" in url for url in fetched)
-assert listing["cache"]["llm"] and listing["cache"]["twin"]
+assert listing["cache"]["a"]
 
 # Snapshots from older versions, one folder per card, are split into checkpoints
 # by renaming, so nothing is downloaded again. A paused download keeps its bytes.
@@ -1226,3 +1238,471 @@ with patch.object(
     thread.join(timeout=4)
     assert not thread.is_alive() and progress()["state"] == "cancelled"
     assert offsets == [0, paused_at] and not file.exists()
+
+
+# Repositories that hold the same weights twice download them once, the way SGLang
+# loads them. Mistral ships consolidated.safetensors beside indexed shards.
+shard_map = {
+    "a": "model-00001-of-00002.safetensors",
+    "b": "model-00002-of-00002.safetensors",
+}
+files["org/twice"] = {
+    "config.json": b"{}",
+    "consolidated.safetensors": b"unused",
+    "model-00001-of-00002.safetensors": b"one",
+    "model-00002-of-00002.safetensors": b"two",
+    "model.safetensors.index.json": json.dumps({"weight_map": shard_map}).encode(),
+    "text_encoder/model.safetensors": b"kept",
+}
+files["org/pair"] = {
+    "config.json": b"{}",
+    "consolidated.safetensors": b"unused",
+    "model.safetensors": b"one",
+}
+
+
+def hub_file(repo, at, name):
+    assert at == revision
+    return files[repo][name]
+
+
+hub_patches = (
+    patch.object(cards, "metadata", lambda repo, revision: metadata(repo, revision)),
+    patch.object(cards, "hub_file", hub_file),
+    patch.object(worker, "fetch", lambda url, path, *_, **__: fetch(url, path)),
+)
+with hub_patches[0], hub_patches[1], hub_patches[2]:
+    twice = cards.deployment(make("twice", "llm"))
+    kept = {
+        "config.json",
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+        "model.safetensors.index.json",
+        "text_encoder/model.safetensors",
+    }
+    inspected = provisioning.inspect(twice, download_only=True)
+    assert set(inspected["target"]["files"]) == kept
+    folder = Path(tmp.name) / "twice"
+    assert set(worker.prepare_card(twice, folder)["files"]) == kept
+    pair = cards.deployment(make("pair", "llm"))
+    pair_files = worker.prepare_card(pair, Path(tmp.name) / "pair")["files"]
+    assert list(pair_files) == ["config.json", "model.safetensors"]
+    # The library's Hub details count the weights SGLang loads.
+    assert cards.huggingface({"repo": "org/twice"})["bytes"] == len(b"onetwokept")
+    # Families with their own loaders keep every file.
+    siblings = metadata("org/twice", revision)["siblings"]
+    chosen = provisioning.selected("org/twice", revision, siblings, extra=True)
+    assert "consolidated.safetensors" in chosen
+# Weights cached with both copies are counted once.
+(folder / "weights/consolidated.safetensors").write_bytes(b"unused")
+manifest = json.loads((folder / "manifest.json").read_text())
+manifest["files"]["consolidated.safetensors"] = {"size": 6, "sha256": "0" * 64}
+(folder / "manifest.json").write_text(json.dumps(manifest))
+with offline[0], offline[1]:
+    cached = provisioning.inspect(twice, {"target": folder}, download_only=True)
+assert set(cached["target"]["files"]) == kept
+
+
+# A GGUF that llama.cpp's gguf-split divided is downloaded whole and joined into
+# one file, because SGLang loads a GGUF from a single file.
+def gguf_bytes(keys, tensors, alignment=32):
+    def text(s):
+        return struct.pack("<Q", len(s.encode())) + s.encode()
+
+    out = bytearray(b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(keys)))
+    for key, (kind, value) in keys.items():
+        out += text(key) + struct.pack("<I", kind) + value
+    data = bytearray()
+    for name, blob in tensors.items():
+        shape = struct.pack("<IQ", 1, len(blob) // 4)
+        out += text(name) + shape + struct.pack("<IQ", 0, len(data))
+        data += blob + b"\0" * (-len(blob) % alignment)
+    out += b"\0" * (-len(out) % alignment)
+    return bytes(out + data)
+
+
+arch = {"general.architecture": (8, struct.pack("<Q", 5) + b"llama")}
+weights = {name: bytes(range(i, i + 40)) for i, name in enumerate("abc")}
+
+
+def split_keys(number):
+    return {
+        "split.no": (2, struct.pack("<H", number)),
+        "split.count": (2, struct.pack("<H", 2)),
+        "split.tensors.count": (5, struct.pack("<i", 3)),
+    }
+
+
+first = "Q4/m-00001-of-00002.gguf"
+files["org/split"] = {
+    first: gguf_bytes(arch | split_keys(0), {k: weights[k] for k in "ab"}),
+    "Q4/m-00002-of-00002.gguf": gguf_bytes(split_keys(1), {"c": weights["c"]}),
+    "Q8/m-00001-of-00002.gguf": b"unused",
+    "Q8/m-00002-of-00002.gguf": b"unused",
+    "q8.gguf": b"unused",
+    "model.safetensors": b"unused",
+}
+whole = gguf_bytes(arch, weights)
+try:
+    later = "Q4/m-00002-of-00002.gguf"
+    cards.validate(make("split", "llm", quantization="gguf", gguf=later))
+except ValueError as exc:
+    assert "first file" in str(exc)
+else:
+    raise AssertionError("A later file of a split GGUF was accepted")
+split = cards.deployment(
+    make(
+        "split",
+        "llm",
+        quantization="gguf",
+        gguf=first,
+        tokenizer={"repo": "org/base"},
+    )
+)
+with hub_patches[0], hub_patches[1], hub_patches[2]:
+    # The library offers each GGUF once, by its first file.
+    info = cards.huggingface({"repo": "org/split"})
+    assert info["gguf"] == [first, "Q8/m-00001-of-00002.gguf", "q8.gguf"]
+    assert info["gguf_parts"] == {first: 2, "Q8/m-00001-of-00002.gguf": 2}
+    inspected = provisioning.inspect(split, download_only=True)
+    assert set(inspected["target"]["files"]) == {first, "Q4/m-00002-of-00002.gguf"}
+    # Joining needs the GGUF's size again in free space.
+    size = sum(len(files["org/split"][n]) for n in inspected["target"]["files"])
+    assert provisioning.remaining_bytes(
+        {"target": inspected["target"]}, {"target": Path(tmp.name) / "none"}
+    ) == 2 * size
+
+    # Pausing while the files are joined keeps them for the next attempt.
+    folder = Path(tmp.name) / "split"
+
+    class Paused(Exception):
+        pass
+
+    def pause():
+        if list(folder.rglob("*.joining")):
+            raise Paused()
+
+    try:
+        worker.snapshot("org/split", "main", folder, gguf=first, check=pause)
+    except Paused:
+        pass
+    else:
+        raise AssertionError("The join wasn't interrupted")
+    assert (folder / "weights" / first).is_file()
+    assert not (folder / "joined.json").exists()
+    manifest = worker.snapshot("org/split", "main", folder, gguf=first)
+assert list(manifest["files"]) == ["Q4/m.gguf"]
+assert (folder / "weights/Q4/m.gguf").read_bytes() == whole
+assert not list(folder.rglob("*-of-*.gguf")) and not list(folder.rglob("*.joining"))
+assert worker.verify(folder) == manifest
+# A download stopped after the join resumes without fetching the files again.
+(folder / "manifest.json").unlink()
+refetch = patch.object(worker, "fetch", side_effect=AssertionError("refetched"))
+with hub_patches[0], refetch:
+    assert worker.snapshot("org/split", "main", folder, gguf=first) == manifest
+args = worker.server_args(dict(spec, card=split), "/weights")
+assert "/weights/Q4/m.gguf" in args
+
+
+
+# Diffusers repositories keep each component in its own folder, and SGLang loads
+# those. A top-level copy of the whole model, as FLUX.1 ships, isn't downloaded.
+files["org/flux"] = {
+    "model_index.json": b"{}",
+    "flux1-schnell.safetensors": b"unused",
+    "ae.safetensors": b"unused",
+    "transformer/config.json": b"{}",
+    "transformer/diffusion_pytorch_model.safetensors": b"dit",
+    "vae/diffusion_pytorch_model.safetensors": b"vae",
+}
+flux = cards.deployment(make("flux", "diffusion-media"))
+with hub_patches[0], hub_patches[1], hub_patches[2]:
+    flux_files = worker.prepare_card(flux, Path(tmp.name) / "flux")["files"]
+    assert cards.huggingface({"repo": "org/flux"})["bytes"] == len(b"ditvae")
+assert set(flux_files) == {
+    "model_index.json",
+    "transformer/config.json",
+    "transformer/diffusion_pytorch_model.safetensors",
+    "vae/diffusion_pytorch_model.safetensors",
+}
+
+# Search prefers what SGLang loads, and can filter and sort.
+searched = []
+with patch.object(cards, "hub", lambda path: searched.append(path) or []):
+    cards.huggingface({"query": "qwen3"})
+    cards.huggingface(
+        {"query": "qwen3", "format": "any", "task": "text-to-image", "sort": "likes"}
+    )
+assert searched[0] == "?search=qwen3&limit=30&sort=downloads&filter=safetensors"
+assert searched[1] == "?search=qwen3&limit=30&sort=likes&pipeline_tag=text-to-image"
+for bad in ({"format": "onnx"}, {"sort": "random"}, {"task": "../x"}):
+    try:
+        cards.huggingface({"query": "qwen3", **bad})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"Search accepted {bad}")
+
+# A token saved in Settings is checked, kept for the daemon's account only, and
+# used in place of the daemon's HF_TOKEN. Its status never includes it.
+home = Path(tmp.name) / "token"
+home.mkdir()
+secret = "hf_" + "a" * 34
+with patch.dict(os.environ, {"HF_TOKEN": "hf_environment"}):
+    with patch.object(cards, "ENVIRONMENT_TOKEN", "hf_environment"):
+        assert worker.worker("huggingface", {"action": "token"}, home) == {
+            "source": "environment"
+        }
+        try:
+            worker.worker("huggingface", {"action": "save-token", "token": "a b"}, home)
+        except ValueError as exc:
+            assert "access token" in str(exc)
+        else:
+            raise AssertionError("A malformed token was saved")
+        with patch.object(cards, "whoami", side_effect=ValueError("not accepted")):
+            try:
+                cards.save_token(home, secret)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("A token Hugging Face refused was saved")
+        assert not (home / cards.TOKEN_FILE).exists()
+        with patch.object(cards, "whoami", return_value="kit"):
+            status = worker.worker(
+                "huggingface", {"action": "save-token", "token": secret}, home
+            )
+        assert status == {"source": "settings", "ending": "aaaa", "account": "kit"}
+        assert secret not in json.dumps(status)
+        assert (home / cards.TOKEN_FILE).stat().st_mode & 0o777 == 0o600
+        cards.use_token(home)
+        assert cards.headers() == {"Authorization": "Bearer " + secret}
+        assert cards.token_status(home)["source"] == "settings"
+        cards.remove_token(home)
+        assert cards.headers() == {"Authorization": "Bearer hf_environment"}
+        assert cards.token_status(home) == {"source": "environment"}
+
+
+# An adapter or draft can be one of several in its repository, in a folder.
+for bad in ("../x", "/abs", "a/../b", "a//b", ".hidden", "a/", 5):
+    try:
+        cards.validate(make("bad", "lora", folder=bad))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"Folder {bad!r} accepted")
+assert "folder" not in cards.validate(make("m", "llm", folder="x"))
+same = {"repo": "o/r", "revision": revision, "gguf": None, "tokenizer": False}
+same["extra"] = False
+# Checkpoints cached before folders keep their key.
+assert cards.part_key({**same, "folder": ""}) == cards.part_key(same)
+assert cards.part_key({**same, "folder": "v2"}) != cards.part_key(same)
+
+files["org/plain"] = {"config.json": b"{}", "model.safetensors": b"plain"}
+files["org/multi"] = {
+    "v1/adapter_config.json": (
+        b'{"peft_type":"LORA","r":8,"target_modules":["q_proj","v_proj"]}'
+    ),
+    "v1/adapter_model.safetensors": b"one",
+    "v2/adapter_config.json": (
+        b'{"peft_type":"LORA","r":16,"target_modules":["q_proj","v_proj"]}'
+    ),
+    "v2/adapter_model.safetensors": b"two",
+}
+# Deltas meant to be merged into a model with a repository's own scripts.
+files["org/merge"] = {"adapters/01.safetensors": b"delta"}
+files["org/drafts"] = {
+    "a/config.json": b"{}",
+    "a/model.safetensors": b"draft a",
+    "b/config.json": b"{}",
+    "b/model.safetensors": b"draft b",
+}
+files["org/spark"] = {
+    "config.json": b'{"num_hidden_layers":2}',
+    "model.safetensors": b"spark",
+    "dspark/config.json": b"{}",
+    "dspark/model.safetensors": b"dspark draft",
+}
+home = Path(tmp.name) / "folders"
+home.mkdir()
+pinned = {"revision": revision}
+for item in (
+    make("multi", "lora", folder="v2", **pinned),
+    make("merge", "lora", **pinned),
+    make("drafts", "draft", algorithm="EAGLE3", folder="b", **pinned),
+    make("plain", "llm", adapters=["multi"], draft="drafts", **pinned),
+    make("merged", "llm", repo="org/plain", adapters=["merge"], **pinned),
+):
+    cards.catalog(home, {"action": "save", "card": item})
+model_config = patch.object(provisioning, "model_config", side_effect=config_of)
+with hub_patches[0], hub_patches[1], hub_patches[2], model_config:
+    listing = worker.worker("cards", {"action": "download", "id": "multi"}, home)
+    assert listing["cache"]["multi"] and not listing["cache"]["plain"]
+    (stored,) = listing["downloads"]
+    assert stored["selection"]["folder"] == "v2"
+    weights = home / "hub" / stored["key"] / "weights"
+    assert sorted(p.name for p in weights.rglob("*") if p.is_file()) == [
+        "adapter_config.json",
+        "adapter_model.safetensors",
+    ]
+    assert (weights / "v2/adapter_model.safetensors").read_bytes() == b"two"
+    # SGLang can't load an adapter without adapter_config.json. The model it's
+    # attached to downloads anyway.
+    listing = worker.worker("cards", {"action": "download", "id": "merged"}, home)
+    assert listing["cache"]["merged"]
+    try:
+        worker.worker("cards", {"action": "download", "id": "merge"}, home)
+    except ValueError as exc:
+        assert "no adapter_config.json" in str(exc)
+    else:
+        raise AssertionError("An adapter without adapter_config.json downloaded")
+    try:
+        provisioning.inspect(
+            cards.catalog(home, {"action": "resolve", "id": "merged"}),
+            download_only=True,
+        )
+    except ValueError as exc:
+        assert "org/merge has no adapter_config.json" in str(exc)
+    else:
+        raise AssertionError("Deploying with an unloadable adapter was allowed")
+plain = cards.catalog(home, {"action": "resolve", "id": "plain"})
+args = worker.server_args(dict(spec, card=plain), "/weights")
+assert "multi=/parts/adapter-multi/weights/v2" in args
+assert args[args.index("--speculative-draft-model-path") + 1] == (
+    "/parts/draft/weights/b"
+)
+reads = []
+with hub_patches[0], hub_patches[1]:
+    with patch.object(
+        provisioning,
+        "model_config",
+        side_effect=lambda part, snap, name="config.json": reads.append(
+            (part["repo"], name)
+        )
+        or config_of(part, snap, name),
+    ):
+        drafted = provisioning.inspect(plain, spec={"runtime": "native"})
+assert ("org/drafts", "b/config.json") in reads
+assert ("org/multi", "v2/adapter_config.json") in reads
+assert set(drafted[0]["draft"]["files"]) == {"b/config.json", "b/model.safetensors"}
+
+# Drafts in a model's own repository: MTP layers, a DSpark head in its weights,
+# or a folder beside them.
+mtp = {"text_config": {"num_hidden_layers": 4, "mtp_num_hidden_layers": 1}}
+layers = {"kind": "mtp", "algorithm": "NEXTN", "folder": ""}
+assert cards.builtin_drafts(mtp, []) == [layers]
+assert cards.builtin_drafts(mtp, [], ["mtp.fc.weight"]) == [layers]
+# A quantized copy whose index dropped the MTP layers offers none.
+assert cards.builtin_drafts(mtp, [], ["model.layers.0.mlp.weight"]) == []
+deep = {"num_hidden_layers": 61, "num_nextn_predict_layers": 1}
+assert cards.builtin_drafts(deep, [], ["model.layers.61.eh_proj.weight"]) == [layers]
+assert cards.builtin_drafts({"dspark_block_size": 16}, []) == [
+    {"kind": "dspark", "algorithm": "DSPARK", "folder": ""}
+]
+assert cards.builtin_drafts({}, ["dspark", "vae", "extra/EAGLE3"]) == [
+    {"kind": "folder", "algorithm": "DSPARK", "folder": "dspark"},
+    {"kind": "folder", "algorithm": "EAGLE3", "folder": "extra/EAGLE3"},
+]
+with hub_patches[0], hub_patches[1], model_config:
+    found = worker.worker(
+        "huggingface", {"repo": "org/spark", "architecture": True}, home
+    )
+    assert found["model_folders"] == ["dspark"] and found["adapter_folders"] == []
+    assert found["drafts"] == [
+        {"kind": "folder", "algorithm": "DSPARK", "folder": "dspark"}
+    ]
+    assert worker.worker("huggingface", {"repo": "org/multi"}, home)[
+        "adapter_folders"
+    ] == ["v1", "v2"]
+
+for family in ("llm", "vlm"):
+    built = cards.validate(make("b", family, builtin_draft={"algorithm": "NEXTN"}))
+    assert built["builtin_draft"] == {"algorithm": "NEXTN", "folder": ""}
+assert "builtin_draft" not in cards.validate(
+    make("e", "embedding", builtin_draft={"algorithm": "NEXTN"})
+)
+assert cards.validate(make("v", "vlm", draft="d"))["draft"] == "d"
+for extras, message in (
+    ({"builtin_draft": {"algorithm": "UNO"}}, "Choose how SGLang"),
+    ({"builtin_draft": {"algorithm": "NEXTN", "x": 1}}, "Choose how SGLang"),
+    ({"builtin_draft": {"algorithm": "NEXTN"}, "draft": "d"}, "Choose one draft"),
+    (
+        {
+            "builtin_draft": {"algorithm": "NEXTN"},
+            "quantization": "gguf",
+            "gguf": "q4.gguf",
+            "tokenizer": {"repo": "org/base"},
+        },
+        "GGUF",
+    ),
+):
+    try:
+        cards.validate(make("x", "llm", **extras))
+    except ValueError as exc:
+        assert message in str(exc), exc
+    else:
+        raise AssertionError(f"Accepted {extras}")
+spark = cards.deployment(
+    make(
+        "spark",
+        "llm",
+        builtin_draft={"algorithm": "DSPARK", "folder": "dspark"},
+        **pinned,
+    )
+)
+args = worker.server_args(dict(spec, card=spark), "/weights")
+assert args[args.index("--speculative-algorithm") + 1] == "DSPARK"
+assert args[args.index("--speculative-draft-model-path") + 1] == "/weights/dspark"
+assert "--speculative-draft-model-quantization" not in args
+with hub_patches[0], hub_patches[1], hub_patches[2]:
+    staged = worker.prepare_card(spark, Path(tmp.name) / "spark")
+# The model's download brings the folder its draft is in.
+assert "dspark/model.safetensors" in staged["files"]
+own = cards.deployment(make("own", "llm", builtin_draft={"algorithm": "NEXTN"}))
+args = worker.server_args(dict(spec, card=own), "/weights")
+assert args[args.index("--speculative-algorithm") + 1] == "NEXTN"
+assert args[args.index("--speculative-draft-model-path") + 1] == "/weights"
+
+# GGUF repositories keep drafts and vision projectors beside the model's files.
+# They aren't the model, and SGLang 1.0 can't load them as drafts.
+files["org/quants"] = {
+    "M-Q8_0.gguf": b"unused",
+    "Q4_K_M/M-Q4_K_M-00001-of-00002.gguf": b"unused",
+    "Q4_K_M/M-Q4_K_M-00002-of-00002.gguf": b"unused",
+    "dflash-M-Q4_K_M.gguf": b"unused",
+    "dflash/dflash-M-BF16.gguf": b"unused",
+    "MTP/mtp-M-Q8_0.gguf": b"unused",
+    "MTP/dflash-M-Q8_0.gguf": b"unused",
+    "MTP/README.md": b"unused",
+    "mmproj-M-F16.gguf": b"unused",
+    "engram/M-engram-Q8_0.gguf_file": b"unused",
+}
+# A model named Eagle keeps its files: nothing beside them looks like a model.
+files["org/eagle"] = {"Eagle-7B-Q4_K_M.gguf": b"unused", "Eagle-7B-Q8_0.gguf": b"unused"}
+with hub_patches[0], hub_patches[1], hub_patches[2]:
+    info = cards.huggingface({"repo": "org/quants"})
+    assert sorted(info["gguf"]) == ["M-Q8_0.gguf", "Q4_K_M/M-Q4_K_M-00001-of-00002.gguf"]
+    assert sorted(info["gguf_drafts"], key=lambda d: d["file"]) == [
+        {"file": "MTP/dflash-M-Q8_0.gguf", "algorithm": "DFLASH", "parts": 1},
+        {"file": "MTP/mtp-M-Q8_0.gguf", "algorithm": "NEXTN", "parts": 1},
+        {"file": "dflash-M-Q4_K_M.gguf", "algorithm": "DFLASH", "parts": 1},
+        {"file": "dflash/dflash-M-BF16.gguf", "algorithm": "DFLASH", "parts": 1},
+    ]
+    eagle = cards.huggingface({"repo": "org/eagle"})
+    assert sorted(eagle["gguf"]) == ["Eagle-7B-Q4_K_M.gguf", "Eagle-7B-Q8_0.gguf"]
+    assert eagle["gguf_drafts"] == []
+assert cards.gguf_drafts(["Eagle-7B.gguf"]) == {}
+for name, message in (
+    ("MTP/mtp-M-Q8_0.gguf", "mtp-M-Q8_0.gguf is a speculative draft"),
+    ("dflash/dflash-M-BF16.gguf", "is a speculative draft"),
+    ("mmproj-M-F16.gguf", "mmproj-M-F16.gguf is a vision projector"),
+):
+    try:
+        cards.validate(make("q", "llm", quantization="gguf", gguf=name))
+    except ValueError as exc:
+        assert message in str(exc), exc
+    else:
+        raise AssertionError(f"Accepted {name} as the model")
+model_file = make(
+    "q", "llm", quantization="gguf", gguf="M-Q8_0.gguf", tokenizer={"repo": "org/base"}
+)
+assert cards.validate(model_file)["gguf"] == "M-Q8_0.gguf"

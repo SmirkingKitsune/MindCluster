@@ -1,13 +1,14 @@
 {
   "name": "mindcluster-desktop",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "main": "main.cjs",
+  "desktopName": "mindcluster.desktop",
   "scripts": {
     "build": "tsc --noEmit && esbuild src/index.tsx --bundle --outfile=dist/app.js --minify",
     "start": "electron .",
     "test": "node test.cjs",
-    "test:unit": "node markdown.test.cjs && node setup.test.cjs && node poll.test.cjs",
+    "test:unit": "node markdown.test.cjs && node setup.test.cjs && node poll.test.cjs && node service.test.cjs && node tray.test.cjs",
     "package": "node package.cjs"
   },
   "dependencies": {

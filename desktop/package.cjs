@@ -20,13 +20,23 @@ for (const file of [
   "package.json",
   "preload.cjs",
   "main.cjs",
+  "service.cjs",
+  "tray.cjs",
   "dist/app.js",
   "dist/app.css",
+  "assets/branding/MindCluster-256.png",
+  "assets/branding/MindCluster-32.png",
 ])
   fs.cpSync(path.join(__dirname, file), path.join(app, file), {
     recursive: true,
   });
 fs.renameSync(path.join(dest, "electron"), path.join(dest, "MindCluster"));
+// Run as root after extracting. It checks the installation, the sandbox
+// helper below and, where AppArmor controls user namespaces, installs a
+// profile that lets the app use them.
+const install = path.join(dest, "install.sh");
+fs.copyFileSync(path.join(__dirname, "install.sh"), install);
+fs.chmodSync(install, 0o755);
 execFileSync(
   "cmake",
   [

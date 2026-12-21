@@ -45,10 +45,12 @@ def enqueue(base, request):
             "Start a new download from the card",
         )
     else:
-        card = cards.catalog(
-            base, {"action": "resolve", "id": request["id"], "card": request["card"]}
+        card = cards.own(
+            cards.catalog(
+                base,
+                {"action": "resolve", "id": request["id"], "card": request["card"]},
+            )
         )
-        cards.check(card["family"] not in cards.AUXILIARY, "Download the target card")
         paths = cards.cache_paths(base, card)
         cards.check(paths, "Pin all checkpoint revisions before downloading")
         (base / "hub").mkdir(exist_ok=True)
@@ -191,6 +193,9 @@ def listing(base, active):
                     continue
             partial = hub / (name + ".partial")
             for file in partial.rglob("*"):
+                # A split GGUF being joined is written out again, not received.
+                if file.suffix == ".joining":
+                    continue
                 if "weights" in file.relative_to(partial).parts:
                     with contextlib.suppress(FileNotFoundError):
                         if file.is_file():

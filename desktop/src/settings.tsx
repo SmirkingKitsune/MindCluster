@@ -3,13 +3,14 @@ import {
   call,
   lastSeen,
   list,
+  reason,
   short,
   type App,
   type Data,
   type Peer,
 } from "./data";
 import { toolkitFix } from "./cluster";
-import { Button, Confirm, Copy, Field, Section } from "./ui";
+import { Button, Confirm, Copy, Field, Section, Working } from "./ui";
 
 const LOCAL = /\/\/(127\.|localhost)/;
 
@@ -498,6 +499,257 @@ function Machine({
   );
 }
 
+// Start at boot: the daemon as a systemd user service, so this machine keeps
+// serving with the window closed and comes back after a restart.
+type Token = {
+  source: "settings" | "environment" | null;
+  ending?: string;
+  account?: string | null;
+};
+
+// The token this peer's daemon uses to search, read and download from Hugging
+// Face. It's sent to the daemon once and never shown again.
+function HuggingFace() {
+  const [token, setToken] = useState<Token>();
+  const [typed, type] = useState("");
+  const [busy, wait] = useState(false);
+  const [problem, setProblem] = useState("");
+  const [removing, confirmRemove] = useState(false);
+  useEffect(() => {
+    call("huggingface", { action: "token" })
+      .then(setToken)
+      .catch((e) => setProblem(reason(e)));
+  }, []);
+  async function send(body: Record<string, string>) {
+    wait(true);
+    setProblem("");
+    try {
+      setToken(await call("huggingface", body));
+      type("");
+    } catch (e) {
+      setProblem(reason(e));
+    } finally {
+      wait(false);
+    }
+  }
+  return (
+    <Section
+      title="Hugging Face"
+      note="Gated and private repositories need an access token with read access. Create one at huggingface.co/settings/tokens. This peer’s daemon uses it to search, inspect and download, and other peers need their own."
+    >
+      <div className="stack wide">
+        <p className={token?.source ? undefined : "muted"}>
+          {!token
+            ? problem
+              ? "Couldn’t read which token the daemon uses."
+              : "Checking the daemon’s token…"
+            : token.source === "settings"
+              ? `Using the token saved here, ending in ${token.ending}${
+                  token.account ? `, for ${token.account}` : ""
+                }.`
+              : token.source === "environment"
+                ? "Using HF_TOKEN from the daemon’s environment. A token saved here takes its place."
+                : "No token. Public repositories work without one."}
+        </p>
+        <form
+          className="stack tight"
+          style={{ maxWidth: 520 }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (typed.trim())
+              send({ action: "save-token", token: typed.trim() });
+          }}
+        >
+          <label className="label" htmlFor="hf-token">
+            {token?.source === "settings"
+              ? "Replace the token"
+              : "Access token"}
+          </label>
+          <div className="row">
+            <input
+              id="hf-token"
+              className="in code grow"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="hf_…"
+              value={typed}
+              aria-invalid={!!problem}
+              onChange={(e) => type(e.target.value)}
+            />
+            <Button type="submit" disabled={!typed.trim() || busy}>
+              {busy ? "Checking" : "Save token"}
+            </Button>
+          </div>
+          <span
+            className={problem ? "bad" : "muted"}
+            role={problem ? "alert" : undefined}
+          >
+            {problem || "Saving checks the token with Hugging Face first."}
+          </span>
+        </form>
+        {token?.source === "settings" && (
+          <div className="row">
+            <Button
+              variant="ghost"
+              disabled={busy}
+              onClick={() => confirmRemove(true)}
+            >
+              Remove token
+            </Button>
+          </div>
+        )}
+      </div>
+      {removing && (
+        <Confirm
+          title="Remove the Hugging Face token?"
+          action="Remove token"
+          keep="Keep it"
+          onClose={() => confirmRemove(false)}
+          onConfirm={async () => {
+            confirmRemove(false);
+            await send({ action: "remove-token" });
+          }}
+        >
+          The daemon goes back to its own HF_TOKEN, if it has one. Gated and
+          private repositories stop working otherwise.
+        </Confirm>
+      )}
+    </Section>
+  );
+}
+
+function Startup({ run }: App) {
+  const [unit, know] = useState<Data>();
+  // The state asked for while the daemon switches over.
+  const [wanted, want] = useState<boolean>();
+  useEffect(() => {
+    call("service")
+      .then(know)
+      .catch(() => {});
+  }, []);
+  if (!unit) return null;
+  const outside = unit.installed && !unit.ours;
+  const on = !!unit.enabled;
+  return (
+    <Section
+      title="Start at boot"
+      note={
+        !unit.available
+          ? "Needs systemd’s user service manager, which isn’t running here."
+          : outside
+            ? `The service is set up outside the app, in ${unit.path}. Change it there.`
+            : on
+              ? `The daemon runs as the systemd user service ${unit.unit}. ${
+                  unit.linger
+                    ? "It starts when this computer boots, before anyone logs in,"
+                    : "It starts when you log in"
+                } and keeps running when you close the app.`
+              : "Run the daemon as a systemd user service, so it starts when this computer boots and keeps running when you close the app. Deployed models keep running while it switches over."
+      }
+    >
+      <div className="stack wide">
+        <div className="row" style={{ columnGap: 16 }}>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={wanted ?? on}
+              disabled={!unit.available || outside || wanted !== undefined}
+              onChange={async (e) => {
+                const enable = e.target.checked;
+                want(enable);
+                const next = await run("service", { enable });
+                know(next ?? (await call("service").catch(() => unit)));
+                want(undefined);
+              }}
+            />
+            Start the daemon at boot
+          </label>
+          {wanted !== undefined && (
+            <Working>
+              {wanted ? "Handing over to systemd" : "Handing back to the app"}
+            </Working>
+          )}
+        </div>
+        {on && !outside && !unit.linger && (
+          <div className="stack tight">
+            <span className="muted">
+              To start it at boot, before anyone logs in, let your account keep
+              services running without a login:
+            </span>
+            <div className="copybox">
+              <span className="code wrap">loginctl enable-linger</span>
+              <Copy text="loginctl enable-linger" />
+            </div>
+          </div>
+        )}
+        {on && !outside && (
+          <span className="muted">
+            It reads Hugging Face tokens, proxies and its PATH from{" "}
+            <span className="code">{unit.env}</span>. Restart it after changing
+            that file.
+          </span>
+        )}
+      </div>
+    </Section>
+  );
+}
+
+// The app's icon in the desktop's top bar, and starting the app there at login.
+function TopBar({ run }: App) {
+  const [bar, know] = useState<Data>();
+  useEffect(() => {
+    call("topbar")
+      .then(know)
+      .catch(() => {});
+  }, []);
+  if (!bar) return null;
+  // Show the change at once, and go back if it fails.
+  const set = async (change: Data) => {
+    know({ ...bar, ...change });
+    know((await run("topbar", change)) ?? bar);
+  };
+  return (
+    <Section
+      title="Top bar"
+      note={
+        bar.hosted
+          ? "MindCluster’s icon in the top bar shows whether the daemon is connected and if a model failed. Its menu opens this window and quits the app. The daemon keeps running when the app quits."
+          : "This desktop isn’t showing app icons in its top bar. On Ubuntu, turn on the Ubuntu AppIndicators extension, then open MindCluster again."
+      }
+    >
+      {bar.hosted && (
+        <div className="stack wide">
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={!!bar.close}
+              onChange={(e) => set({ close: e.target.checked })}
+            />
+            Keep running in the top bar when you close the window
+          </label>
+          <div className="stack tight">
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={!!bar.login}
+                disabled={!!bar.outside}
+                onChange={(e) => set({ login: e.target.checked })}
+              />
+              Show in the top bar when you log in
+            </label>
+            <span className="muted">
+              {bar.outside
+                ? `Set up outside the app, in ${bar.path}. Change it there.`
+                : "Starts MindCluster at login with its window closed. Without Start at boot, that also starts the daemon."}
+            </span>
+          </div>
+        </div>
+      )}
+    </Section>
+  );
+}
+
 function Diagnostics({ status, online }: App) {
   return (
     <Section
@@ -565,6 +817,9 @@ export function Settings(
       <Members {...app} />
       <Keys {...app} />
       <Machine {...app} />
+      <HuggingFace />
+      <Startup {...app} />
+      <TopBar {...app} />
       <Diagnostics {...app} />
     </div>
   );

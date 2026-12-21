@@ -39,8 +39,15 @@ void standard_streams_only(posix_spawn_file_actions_t &files) {
                 fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
 #endif
 }
+// The helpers sit beside the daemon's binary. Installing a new version over a running
+// daemon replaces that file, and Linux then names the running one "<path> (deleted)".
+// Its helpers are still at <path>.
 fs::path tools() {
-    auto bin = fs::canonical("/proc/self/exe").parent_path();
+    string exe = fs::read_symlink("/proc/self/exe");
+    const string deleted = " (deleted)";
+    if (exe.ends_with(deleted))
+        exe.resize(exe.size() - deleted.size());
+    auto bin = fs::path(exe).parent_path();
     auto installed = bin.parent_path() / "share/mindcluster";
     return fs::exists(installed / "scripts/worker.py") ? installed : bin / "mindcluster-resources";
 }

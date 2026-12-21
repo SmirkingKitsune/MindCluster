@@ -37,11 +37,35 @@ export function Button({
   );
 }
 
+// The MindCluster mark from assets/branding/MindCluster.svg, cropped to its
+// outline. The eyes are holes, so the surface behind shows through in either
+// theme.
+export function Mark({ size = 16 }: { size?: number }) {
+  return (
+    <svg
+      className="lt-mark"
+      viewBox="118 246 1017 790"
+      width={Math.round((size * 1017) / 790)}
+      height={size}
+      aria-hidden="true"
+    >
+      <path
+        fill="#f2b84b"
+        fillRule="evenodd"
+        d="M247 450C260 332 374 246 506 246C596 246 675 288 712 357C748 327 794 310 843 310C950 310 1035 393 1030 498C1097 530 1135 598 1135 672C1135 816 997 928 821 928C746 928 682 902 634 857C579 905 511 927 429 919C399 974 348 1016 292 1029C265 1036 245 1010 261 985C287 944 299 902 294 875C194 847 118 754 118 648C118 562 167 485 247 450ZM468 610a45.5 79 0 1 0 91 0a45.5 79 0 1 0-91 0ZM695 610a45.5 79 0 1 0 91 0a45.5 79 0 1 0-91 0Z"
+      />
+    </svg>
+  );
+}
+
 export function TitleBar({ slot }: { slot: (el: HTMLElement | null) => void }) {
   const act = (action: string) => () => call("window", { action });
   return (
     <header className="lt-titlebar">
-      <div className="lt-titlebar-title">MindCluster</div>
+      <div className="lt-titlebar-title">
+        <Mark size={14} />
+        MindCluster
+      </div>
       <div className="lt-titlebar-center" ref={slot} />
       <div className="lt-wcs">
         <button

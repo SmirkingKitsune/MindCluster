@@ -46,6 +46,11 @@ export type ModelCard = {
   max_rank?: number;
   default_adapter?: string;
   draft?: string;
+  // A draft in the model's own repository: its MTP layers, a DSpark head in its
+  // weights, or a folder beside them.
+  builtin_draft?: { algorithm: string; folder: string };
+  // For an adapter or draft that is one of several in its repository.
+  folder?: string;
   algorithm?: string;
   specforge?: boolean;
   gguf?: string;
@@ -67,6 +72,8 @@ export type Preset = {
   cardId?: string;
   cardTab?: "Deployment";
   downloads?: boolean;
+  // Library opens Add a model.
+  add?: boolean;
 };
 export type App = {
   run: (method: string, data?: Data) => Promise<any>;

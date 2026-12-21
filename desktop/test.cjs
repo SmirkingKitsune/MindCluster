@@ -144,67 +144,95 @@ async function main() {
 
     await button("Models");
     await p.getByRole("heading", { name: "test-model" }).waitFor();
+    const cards = (body) =>
+      p.evaluate(
+        (b) => window.mind.invoke("cards", b).catch((e) => e.message),
+        body,
+      );
+    const stored = async (id) =>
+      (await cards({ action: "list" })).cards.find((c) => c.id === id);
+    // Cards save as they change. Wait for the daemon to have the change.
+    const until = async (check, what) => {
+      for (let i = 0; i < 80; i++) {
+        if (await check()) return;
+        await p.waitForTimeout(100);
+      }
+      assert.fail(what);
+    };
     await button("Model library");
-    await p.getByRole("heading", { name: "Starter cards" }).waitFor();
-    await button("Downloads");
-    await p.getByText("This peer’s disk").waitFor();
-    await button("Model library");
+    await p
+      .getByRole("heading", { name: "Model library", exact: true })
+      .waitFor();
     await p.screenshot({ path: path.join(__dirname, "../build/library.png") });
-    await button("Hugging Face");
-    await p.getByLabel("Search Hugging Face").waitFor();
-    await button("Model library");
-    const useTemplate = async (name) =>
-      p
-        .getByRole("article")
-        .filter({
-          has: p.getByRole("heading", { name, exact: true }),
-        })
-        .getByRole("button", { name: "Use template" })
-        .click();
-    await useTemplate("Qwen3 8B EAGLE3 draft");
-    await button("Save card");
-    await p.getByText("EAGLE3", { exact: true }).waitFor();
-    await useTemplate("Qwen3 8B");
-    await p
-      .getByRole("combobox", { name: "Speculative draft model", exact: true })
-      .selectOption({ index: 1 });
-    await p.getByLabel("Weight format").selectOption("fp8");
-    await button("Save card");
-    await p
-      .getByRole("article")
-      .filter({
-        has: p.getByRole("heading", { name: "Qwen3 8B", exact: true }),
-      })
-      .getByRole("button", { name: "Open card" })
-      .click();
-    const tab = (name) => p.getByRole("tab", { name, exact: true });
-    await p.getByRole("heading", { name: "Qwen3 8B", exact: true }).waitFor();
-    await tab("Overview").press("ArrowRight");
-    assert.equal(await tab("Weights").getAttribute("aria-selected"), "true");
-    await p.getByLabel("Weight format").selectOption("awq");
-    await button("Save card");
-    await p.getByText("Card saved.").waitFor();
-    await tab("Adapters").click();
-    await p.getByText("Loaded on deployment").waitFor();
-    await tab("Speculation").click();
-    assert.equal(
+    // Add a model opens on tested cards. Picking one reads it on Hugging
+    // Face, which may be out of reach, then shows what the card will be.
+    const addTested = async (name) => {
+      await button("Add a model");
+      await p.getByLabel("Search Hugging Face").waitFor();
+      // Search starts with the weights SGLang loads; GGUF is experimental.
+      assert.equal(await p.getByLabel("Weights").inputValue(), "sglang");
+      assert.equal(await p.getByLabel("Sort by").inputValue(), "downloads");
+      await p.getByRole("heading", { name: "Tested cards" }).waitFor();
+      await p.getByRole("button", { name }).click();
       await p
-        .getByRole("combobox", { name: "Speculative draft model", exact: true })
-        .inputValue(),
-      "Qwen3-8B-speculator.eagle3",
+        .getByRole("button", { name: "Add card", exact: true })
+        .click({ timeout: 30000 });
+      await p.getByRole("navigation", { name: "Card sections" }).waitFor();
+    };
+    const rail = p.getByRole("navigation", { name: "Card sections" });
+    const section = (name) => rail.getByRole("link", { name }).click();
+    await addTested(/^Qwen3 8B EAGLE3 draft /);
+    assert.equal(
+      await p.getByLabel("Card name").inputValue(),
+      "Qwen3 8B EAGLE3 draft",
     );
-    await tab("Performance").click();
-    await p.getByText("Deploy this card to view performance.").waitFor();
-    await tab("Logs").click();
-    await p.getByText("Deploy this card to view its logs.").waitFor();
-    await tab("API").click();
+    assert.equal(
+      await p.getByLabel("Speculative algorithm").inputValue(),
+      "EAGLE3",
+    );
+    const draft = (await cards({ action: "list" })).cards.find(
+      (c) => c.family === "draft",
+    );
+    assert.equal(draft.repo, "RedHatAI/Qwen3-8B-speculator.eagle3");
+    await button("Model library");
+    await addTested(/^Qwen3 8B Qwen\/Qwen3-8B /);
+    const qwen = (await cards({ action: "list" })).cards.find(
+      (c) => c.repo === "Qwen/Qwen3-8B",
+    );
+    await p
+      .getByRole("combobox", { name: "Speculative draft", exact: true })
+      .selectOption("card:" + draft.id);
+    await p.getByLabel("Weight format").selectOption("fp8");
+    await until(async () => {
+      const now = await stored(qwen.id);
+      return now.quantization === "fp8" && now.draft === draft.id;
+    }, "The draft and weight format weren’t saved");
+    await p.getByText("Saved", { exact: true }).waitFor();
+    await section("Weights");
+    await p.getByLabel("Weight format").selectOption("awq");
+    await until(
+      async () => (await stored(qwen.id)).quantization === "awq",
+      "The weight format wasn’t saved",
+    );
+    await section("Adapters");
+    await p.getByText("There are no LoRA cards in the library yet.").waitFor();
+    // Performance and logs appear once the card is deployed.
+    assert.equal(
+      await rail.getByRole("link", { name: "Performance" }).count(),
+      0,
+    );
+    assert.equal(await rail.getByRole("link", { name: "Logs" }).count(), 0);
+    await section("API");
     await p.getByText("MindCluster gateway", { exact: true }).waitFor();
     await p.getByText(/curl .*\/v1\/responses/).waitFor();
     await p.screenshot({
       path: path.join(__dirname, "../build/card-workspace.png"),
     });
-    await tab("Deployment").click();
-    await button("Plan deployment");
+    await section("Deployments");
+    await p
+      .getByRole("region", { name: "Deployments" })
+      .getByRole("button", { name: "Deploy", exact: true })
+      .click();
     await p.getByText(/draft · RedHatAI/).waitFor();
     await p
       .getByRole("combobox", { name: "Deployment preset" })
@@ -215,7 +243,10 @@ async function main() {
       "Qwen3-8B",
     );
     await button("Cancel");
-    assert.equal(await tab("Deployment").getAttribute("aria-selected"), "true");
+    // Back on the card, at its deployments.
+    await rail
+      .locator('[aria-current="true"]', { hasText: "Deployments" })
+      .waitFor();
     await button("Models");
     await button("Try it");
     await p.getByRole("radio", { name: "Conversation-only memory" }).waitFor();
@@ -408,11 +439,6 @@ async function main() {
 
     // The maximum LoRA rank takes a whole number from 0 to 4096. A save that
     // leaves a cached card needing new weights says so.
-    const cards = (body) =>
-      p.evaluate(
-        (b) => window.mind.invoke("cards", b).catch((e) => e.message),
-        body,
-      );
     const probeLlm = {
       id: "probe-llm",
       name: "Probe LLM",
@@ -449,43 +475,40 @@ async function main() {
     assert.equal((await cards({ action: "list" })).cache["probe-llm"], true);
     await button("Models");
     await button("Model library");
+    await p.getByRole("button", { name: "Probe LLM", exact: true }).click();
+    await section("Adapters");
+    await p.getByRole("checkbox", { name: "Probe LoRA probe-lora" }).check();
+    // The model stays downloaded. Its new adapter's weights aren't on this peer.
     await p
-      .getByRole("article")
-      .filter({
-        has: p.getByRole("heading", { name: "Probe LLM", exact: true }),
-      })
-      .getByRole("button", { name: "Open card" })
-      .click();
-    const cardTab = (name) => p.getByRole("tab", { name, exact: true });
-    const save = p.getByRole("button", { name: "Save card", exact: true });
-    await cardTab("Adapters").click();
-    await p.getByLabel("Probe LoRA · probe-lora").check();
-    const rank = p.getByLabel("Maximum LoRA rank (0 for automatic)");
+      .getByText(
+        "Saved. Probe LoRA isn’t on this peer yet, so deploying here downloads it first.",
+      )
+      .waitFor();
+    assert.equal((await cards({ action: "list" })).cache["probe-llm"], true);
+    await p.getByRole("button", { name: "Download", exact: true }).waitFor();
+    const rank = p.getByLabel("Maximum LoRA rank, or 0 for automatic");
     for (const typed of ["8.5", "-1", "4097", ""]) {
       await rank.fill(typed);
       await p.getByText("Enter a whole number from 0 to 4096.").waitFor();
       assert.equal(await rank.getAttribute("aria-invalid"), "true");
-      assert(await save.isDisabled(), typed);
+      await rank.press("Tab");
     }
-    await cardTab("Weights").click();
-    await p
-      .getByText("Fix the maximum LoRA rank on the Adapters tab to save.")
-      .waitFor();
-    assert(await save.isDisabled());
-    await cardTab("Adapters").click();
+    await p.waitForTimeout(500);
+    assert.equal((await stored("probe-llm")).max_rank ?? 0, 0);
     await rank.fill("16");
     assert.equal(await rank.getAttribute("aria-invalid"), "false");
-    await save.click();
-    await p
-      .getByText("Its new settings need weights this peer hasn’t cached", {
-        exact: false,
-      })
-      .waitFor();
+    await rank.press("Enter");
+    await until(
+      async () => (await stored("probe-llm")).max_rank === 16,
+      "The maximum LoRA rank wasn’t saved",
+    );
     const listed = await cards({ action: "list" });
     const edited = listed.cards.find((c) => c.id === "probe-llm");
     assert.equal(edited.max_rank, 16);
     assert.deepEqual(edited.adapters, ["probe-lora"]);
-    assert.equal(listed.cache["probe-llm"], false);
+    // The model's own weights are still here; only the adapter isn't.
+    assert.equal(listed.cache["probe-llm"], true);
+    assert.equal(listed.cache["probe-lora"], false);
     for (const id of ["probe-llm", "probe-lora"]) {
       const { cards: now } = await cards({ action: "list" });
       const previous = now.find((c) => c.id === id);
@@ -494,6 +517,17 @@ async function main() {
     fs.rmSync(cached, { recursive: true });
 
     await button("Settings");
+    // A Hugging Face token is checked before it's saved. A malformed one never
+    // leaves the daemon.
+    const token = p.getByLabel("Access token");
+    await p.getByText(/^(No token|Using HF_TOKEN)/).waitFor();
+    await token.fill("not a token");
+    await button("Save token");
+    await p
+      .getByText("Paste a Hugging Face access token", { exact: false })
+      .waitFor();
+    assert.equal(await token.getAttribute("type"), "password");
+    await token.fill("");
     await button("Create invitation");
     const invitation = p.getByTestId("invitation");
     await invitation.waitFor();

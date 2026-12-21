@@ -624,6 +624,44 @@ def keyed(root, command):
     return [*python, "guard", *command]
 
 
+def scoped(folder, command, env):
+    """The command, run in a systemd scope of its own when the daemon runs as a
+    systemd user service, which sets MC_SYSTEMD_SCOPE=user. Stopping or restarting
+    the service then leaves the worker running, as stopping a daemon the desktop
+    started does. systemd-run executes the command in its own process, so the
+    worker keeps the process ID and session that identity() records. A scope
+    carries no environment, so the worker's key stays out of systemd. Elsewhere,
+    or if systemd can't create a scope, the command runs as it is."""
+    if env.get("MC_SYSTEMD_SCOPE") != "user":
+        return command
+    systemd_run = shutil.which("systemd-run", path=env.get("PATH"))
+    if not systemd_run:
+        return command
+    scope = [systemd_run, "--user", "--scope", "--quiet", "--collect"]
+    try:
+        probe = subprocess.run(
+            [*scope, "--", "true"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return command
+    if probe.returncode:
+        return command
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", folder.name)[:100]
+    return [
+        *scope,
+        f"--unit=mindcluster-worker-{name}-{os.urandom(4).hex()}",
+        f"--description=MindCluster worker {folder.name}",
+        "--",
+        *command,
+    ]
+
+
 def spawn(spec, folder, args):
     stopped()
     if running(folder):
@@ -683,9 +721,10 @@ def spawn(spec, folder, args):
     if spec.get("key"):
         command = keyed(root, command)
         env["MC_WORKER_KEY"] = spec["key"]
+    command = scoped(folder, [*command, *args], env)
     with server_log(folder).open("ab") as log:
         proc = subprocess.Popen(
-            [*command, *args],
+            command,
             env=env,
             cwd=folder,
             start_new_session=True,

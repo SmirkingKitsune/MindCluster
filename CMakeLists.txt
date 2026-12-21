@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MindCluster VERSION 0.2.0 LANGUAGES CXX)
+project(MindCluster VERSION 0.3.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -33,11 +33,13 @@ component(cluster scheduler state)
 target_sources(cluster PRIVATE src/intelligence.cpp)
 component(api cluster)
 target_sources(api PRIVATE src/agents.cpp src/mcp_tools.cpp)
+# MCP servers see this version in the client identity.
+target_compile_definitions(api PRIVATE MC_VERSION="${PROJECT_VERSION}")
 add_executable(mindclusterd src/main.cpp)
 target_link_libraries(mindclusterd PRIVATE api server)
 # Keep build-tree helpers beside the daemon without embedding the checkout path.
 set(runtime_files
-  scripts/cards.py scripts/diagnostics.py scripts/downloads.py scripts/lora_server.py
+  scripts/cards.py scripts/diagnostics.py scripts/downloads.py scripts/gguf_join.py scripts/lora_server.py
   scripts/native.py scripts/provisioning.py scripts/serve.py scripts/worker.py
   scripts/locks/sglang-1.0.0-aarch64-cuda13.txt
   profiles/benchmarks.json profiles/cards.json profiles/models.json)
@@ -61,7 +63,7 @@ if(BUILD_TESTING)
   add_executable(placement_test tests/placement.cpp)
   target_link_libraries(placement_test PRIVATE scheduler)
   add_test(NAME placement COMMAND placement_test ${CMAKE_SOURCE_DIR}/profiles/benchmarks.json)
-  foreach(suite learning api managed extraction cluster intelligence runtime provision model_cards gateway agents sdk upstream groups transfer transfer_stream lifetime jobs worker_keys responses_model key_limits url_decoding metadata_limits user_ids memory_relearn monitor_helper job_files helper_sockets keep_alive local_routing request_threads resilience replication membership chains handoff gpu)
+  foreach(suite learning api managed extraction cluster intelligence runtime provision model_cards gateway agents sdk upstream groups transfer transfer_stream lifetime jobs worker_keys responses_model key_limits url_decoding metadata_limits user_ids memory_relearn monitor_helper job_files helper_sockets keep_alive local_routing request_threads resilience replication membership chains handoff worker_scope gpu)
     add_test(NAME ${suite} COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/${suite}.py $<TARGET_FILE:mindclusterd>)
     set_tests_properties(${suite} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endforeach()

@@ -34,6 +34,7 @@ import { Settings } from "./settings";
 import { Button, TitleBar, Working } from "./ui";
 import "./latent.css";
 import "./style.css";
+import "./library.css";
 
 const NAV: [View, typeof Network][] = [
   ["Home", House],
@@ -198,6 +199,7 @@ function App() {
               {...shared}
               family={preset.family}
               openDownloads={preset.downloads}
+              add={preset.add}
             />
           )}
           {up && view === "Card" && preset.cardId && (

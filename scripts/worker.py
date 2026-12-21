@@ -19,6 +19,7 @@ from pathlib import Path
 import cards
 import diagnostics
 import downloads
+import gguf_join
 import native
 import provisioning
 
@@ -377,6 +378,7 @@ def snapshot(
     extra=False,
     check=None,
     inspected=None,
+    subfolder="",
 ):
     if check:
         check()
@@ -384,9 +386,15 @@ def snapshot(
         meta = cards.metadata(repo, revision)
         rev = meta["sha"]
         items = list(
-            provisioning.files_for(
-                repo, meta["siblings"], gguf=gguf, tokenizer=tokenizer, extra=extra
-            )
+            provisioning.selected(
+                repo,
+                rev,
+                meta["siblings"],
+                gguf=gguf,
+                tokenizer=tokenizer,
+                extra=extra,
+                folder=subfolder,
+            ).values()
         )
     else:
         # Reuse the pinned file list and hashes from admission or disk planning.
@@ -405,10 +413,26 @@ def snapshot(
         folder / "download.json", {"bytes": sum(item["size"] for item in items)}
     )
     weights = folder / "weights"
+    # A split GGUF is joined into one file once its files are verified, and they
+    # are removed. A record of the join lets a resumed download skip them.
+    joined = None
+    if gguf and cards.gguf_split(gguf):
+        joined = weights / safe_name(cards.gguf_joined(gguf))
+        record = folder / "joined.json"
+        done = json.loads(record.read_text()) if record.is_file() else None
+        if not (
+            done
+            and done.get("revision") == rev
+            and joined.is_file()
+            and joined.stat().st_size == done["size"]
+        ):
+            done = None
     for item in items:
         name = item["rfilename"]
         if check:
             check()
+        if joined and done and name in done["files"]:
+            continue
         path = weights / safe_name(name)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".part")
@@ -439,8 +463,27 @@ def snapshot(
             path.unlink()
             raise ValueError("Model checksum mismatch: " + name)
         manifest["files"][name] = {"size": item["size"], "sha256": h}
+    if joined:
+        parts = cards.gguf_files(gguf)
+        cards.check(
+            done or all(n in manifest["files"] for n in parts),
+            "GGUF file not found at this revision",
+        )
+        if not done:
+            done = join_gguf(folder, joined, parts, rev, manifest, check)
+        for name in parts:
+            manifest["files"].pop(name, None)
+            (weights / safe_name(name)).unlink(missing_ok=True)
+        manifest["files"][cards.gguf_joined(gguf)] = {
+            "size": done["size"],
+            "sha256": done["sha256"],
+        }
+        manifest["joined"] = {"from": done["files"]}
     if gguf:
-        cards.check(gguf in manifest["files"], "GGUF file not found at this revision")
+        cards.check(
+            cards.gguf_joined(gguf) in manifest["files"],
+            "GGUF file not found at this revision",
+        )
     elif tokenizer:
         cards.check(
             "config.json" in manifest["files"]
@@ -456,6 +499,22 @@ def snapshot(
         raise ValueError("Expected a safetensors checkpoint")
     (folder / "manifest.json").write_text(json.dumps(manifest))
     return manifest
+
+
+def join_gguf(folder, joined, parts, revision, manifest, check=None):
+    """Join the verified files of a split GGUF and record it before they're removed."""
+    weights = folder / "weights"
+    tmp = joined.with_suffix(".joining")
+    sha256 = gguf_join.join([weights / safe_name(n) for n in parts], tmp, check)
+    tmp.replace(joined)
+    done = {
+        "revision": revision,
+        "size": joined.stat().st_size,
+        "sha256": sha256,
+        "files": {n: manifest["files"][n] for n in parts},
+    }
+    native.write_record(folder / "joined.json", done)
+    return done
 
 
 def backend(spec):
@@ -483,6 +542,12 @@ def validate_layout(spec):
         or (len(gpus) * nodes) % spec.get("pp", 1)
     ):
         raise ValueError("Invalid parallel layout")
+
+
+def part_path(stage, part):
+    """Where SGLang finds an adapter or draft staged in `stage`."""
+    weights = stage / "weights"
+    return weights / part["folder"] if part.get("folder") else weights
 
 
 def server_args(spec, weights, container=False, checkpoint=None):
@@ -571,7 +636,7 @@ def server_args(spec, weights, container=False, checkpoint=None):
             ]
         quant = card["quantization"]
         if quant == "gguf":
-            args[1] = str(Path(weights) / card["gguf"])
+            args[1] = str(Path(weights) / cards.gguf_joined(card["gguf"]))
             args += [
                 "--load-format",
                 "gguf",
@@ -588,7 +653,7 @@ def server_args(spec, weights, container=False, checkpoint=None):
         if card.get("adapters"):
             args += ["--enable-lora", "--lora-paths"]
             args += [
-                f"{key}={parts / ('adapter-' + key) / 'weights'}"
+                f"{key}={part_path(parts / ('adapter-' + key), card['parts'][key])}"
                 for key in card["adapters"]
             ]
             if card["max_rank"]:
@@ -600,11 +665,23 @@ def server_args(spec, weights, container=False, checkpoint=None):
                 "--speculative-algorithm",
                 draft["algorithm"],
                 "--speculative-draft-model-path",
-                str(parts / "draft/weights"),
+                str(part_path(parts / "draft", draft)),
             ]
             if quant != "auto":
                 # A target's explicit quantizer should not be applied to a full-precision draft.
                 args += ["--speculative-draft-model-quantization", "unquant"]
+        elif card.get("builtin_draft"):
+            # The draft is in the model's own checkpoint: its MTP layers, a DSpark
+            # head in its weights, or a folder beside them.
+            args.append("--enable-metrics")
+            builtin = card["builtin_draft"]
+            path = Path(weights) / builtin["folder"] if builtin["folder"] else weights
+            args += [
+                "--speculative-algorithm",
+                builtin["algorithm"],
+                "--speculative-draft-model-path",
+                str(path),
+            ]
     else:
         args += PROFILES[spec["profile"]]["args"]
     if spark_oss:
@@ -811,16 +888,29 @@ def fetch_part(card, key, folder, check=None, inspected=None):
         extra=selection["extra"],
         check=check,
         inspected=inspected,
+        subfolder=selection.get("folder", ""),
     )
     if key == "target" and card["quantization"] == "int4":
         config_path = folder / "weights/config.json"
         cards.check(config_path.is_file(), "INT4 requires a checkpoint config.json")
         provisioning.check_int4(json.loads(config_path.read_text()))
-    if key.startswith("adapter-"):
-        config_path = folder / "weights/adapter_config.json"
-        cards.check(config_path.is_file(), "Missing adapter_config.json for " + key)
-        provisioning.check_adapter(card, json.loads(config_path.read_text()))
+    if key.startswith("adapter-") or (key == "target" and card["family"] == "lora"):
+        part = card if key == "target" else card["parts"][key[len("adapter-") :]]
+        provisioning.adapter_config(
+            part,
+            {"files": manifest["files"], "folder": folder},
+            0 if key == "target" else card["max_rank"],
+        )
     return manifest
+
+
+def weight_names(repo, revision):
+    """The tensor names a checkpoint's index lists, or None without one."""
+    try:
+        index = json.loads(cards.hub_file(repo, revision, cards.SHARD_INDEX))
+        return list(index["weight_map"])
+    except (RuntimeError, ValueError, KeyError, TypeError):
+        return None
 
 
 def link_snapshot(source, folder):
@@ -860,8 +950,7 @@ def prepare_card(card, stage, check=None, metadata=None, cached=None):
 
 
 def download_card(base, request):
-    card = cards.catalog(base, {**request, "action": "resolve"})
-    cards.check(card["family"] not in cards.AUXILIARY, "Download the target card")
+    card = cards.own(cards.catalog(base, {**request, "action": "resolve"}))
     cache_download(base, card)
     return cards.catalog(base, {})
 
@@ -981,6 +1070,13 @@ def worker(action, spec, base):
             return remove_download(base, spec["id"])
         return cards.catalog(base, spec)
     if action == "huggingface":
+        request = spec.get("action")
+        if request == "token":
+            return cards.token_status(base)
+        if request == "save-token":
+            return cards.save_token(base, spec.get("token"))
+        if request == "remove-token":
+            return cards.remove_token(base)
         result = cards.huggingface(spec)
         if spec.get("architecture") and "revision" in result:
             repo = cards.source(spec)["repo"]
@@ -992,6 +1088,12 @@ def worker(action, spec, base):
                 )
                 if isinstance(config, dict) and config:
                     result.update(diagnostics.architecture(config))
+                    if filename == "config.json":
+                        result["drafts"] = cards.builtin_drafts(
+                            config,
+                            result["model_folders"],
+                            weight_names(repo, result["revision"]),
+                        )
                     break
         return result
     if action == "card-plan":
@@ -1224,6 +1326,7 @@ def main(argv):
         sys.exit(0)
     job = Path(argv[2])
     try:
+        cards.use_token(job.parent)
         answer(job, worker(argv[1], json.loads(job.read_text()), job.parent))
     except Exception as exc:  # noqa: BLE001 - return a sanitized error through the private job file
         msg = failure_message(exc, argv[1])
