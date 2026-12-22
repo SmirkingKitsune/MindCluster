@@ -24,10 +24,8 @@ async function main() {
     const button = (name) =>
       p.getByRole("button", { name, exact: true }).click();
     const mainNav = p.getByRole("navigation", { name: "Main", exact: true });
-    const map = p.getByRole("navigation", { name: "SGLang server map" });
-    await p
-      .getByRole("heading", { name: "SGLang server", exact: true })
-      .waitFor();
+    const map = p.getByRole("navigation", { name: "Studios", exact: true });
+    await p.getByRole("heading", { name: "Studios", exact: true }).waitFor();
     assert.equal(
       await mainNav
         .getByRole("button", { name: "Home" })
@@ -35,28 +33,30 @@ async function main() {
       "page",
     );
     await p.screenshot({ path: path.join(__dirname, "../build/home.png") });
+    const expanded = (name) =>
+      map
+        .getByRole("button", { name, exact: true })
+        .getAttribute("aria-expanded");
     const audio = map.getByRole("button", { name: "Audio", exact: true });
     await audio.focus();
     await p.keyboard.press("Enter");
     assert.equal(await audio.getAttribute("aria-expanded"), "true");
-    await map
-      .getByRole("button", { name: "Speech & Audio Models (SGLang Omni)" })
-      .press("Enter");
-    await map.getByText("Text-to-speech (TTS)", { exact: true }).waitFor();
-    await map
-      .getByText("Automatic speech recognition (ASR)", { exact: true })
-      .waitFor();
-    await p.locator('[data-sector="llm"] > path').click();
-    await map.getByText("Agents", { exact: true }).waitFor();
-    assert.equal(
-      await map
-        .getByRole("button", { name: "Large Language Models (LLMs)" })
-        .getAttribute("aria-expanded"),
-      "true",
-    );
+    await map.getByRole("button", { name: "Speak", exact: true }).waitFor();
+    // A planned branch opens its details; built ones open their studio.
+    await map.getByRole("button", { name: "Edit", exact: true }).press("Enter");
+    assert.equal(await expanded("Edit"), "true");
+    await map.getByRole("button", { name: "Model cards" }).waitFor();
+    // The ring shows a studio's branches only once it's selected.
+    assert.equal(await p.locator('[data-sector="chat/type"]').count(), 0);
+    await p.locator('[data-sector="chat"] > path').click();
+    assert.equal(await expanded("Chat"), "true");
+    assert.equal(await expanded("Audio"), "false");
+    await p.locator('[data-sector="chat/attach"] > path').click();
+    assert.equal(await expanded("Attach"), "true");
     await map
       .getByRole("button", { name: "Agents", exact: true })
       .press("Enter");
+    await map.getByRole("button", { name: "Ask", exact: true }).press("Enter");
     await p.getByRole("heading", { name: "Agents", exact: true }).waitFor();
     await button("New agent");
     await p.getByLabel("Agent name").fill("Cluster guide");
@@ -86,10 +86,13 @@ async function main() {
     await button("Tools");
     await p.getByRole("heading", { name: "MCP servers" }).waitFor();
     await button("Home");
-    await map.getByRole("button", { name: "Conversations" }).press("Enter");
+    await map.getByRole("button", { name: "Chat", exact: true }).press("Enter");
+    await map.getByRole("button", { name: "Type", exact: true }).press("Enter");
     await p.getByRole("radio", { name: "Conversation-only memory" }).waitFor();
     await button("Home");
-    await map.getByRole("button", { name: "Nodes & Cluster" }).press("Enter");
+    await map
+      .getByRole("button", { name: "Nodes & cluster", exact: true })
+      .press("Enter");
     await p.getByText("one model is taking requests").waitFor();
     await p.screenshot({ path: path.join(__dirname, "../build/overview.png") });
     await button("Cluster intelligence");

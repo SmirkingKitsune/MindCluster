@@ -1,0 +1,19 @@
+/* One accent per medium, shared by Home and the studios, so studios that work
+   with the same medium read as one group. Themes as in latent.css. */
+:root,
+[data-theme="dark"] {
+  --map-text: #89c7f2;
+  --map-audio: #f0af84;
+  --map-image: #c7acf2;
+  --map-video: #eea6cb;
+  --map-shape: #bdc9d9;
+  --map-scores: #8bd6c3;
+}
+[data-theme="light"] {
+  --map-text: #245e87;
+  --map-audio: #9a542c;
+  --map-image: #705397;
+  --map-video: #8e3f68;
+  --map-shape: #545f70;
+  --map-scores: #276d60;
+}

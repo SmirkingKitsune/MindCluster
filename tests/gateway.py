@@ -122,8 +122,9 @@ def workers(server, families):
             "url": f"http://127.0.0.1:{server.server_port}",
             "chat_capable": family in ("llm", "vlm"),
             "capacity": 1,
+            **(extra[0] if extra else {}),
         }
-        for model, family, kind in families
+        for model, family, kind, *extra in families
     ]
 
 
@@ -136,9 +137,12 @@ WorkerA = Node(
         [
             ("vectors", "embedding", "auto"),
             ("chat", "llm", "auto"),
-            ("vision", "vlm", "auto"),
-            ("speech", "tts", "auto"),
-            ("asr", "asr", "auto"),
+            ("vision", "llm", "auto", {"vision": True}),
+            # Configured before vision-language models became text generation.
+            ("legacy", "vlm", "auto"),
+            ("speech", "tts", "auto", {"speech": {"fields": None, "voices": []}}),
+            # Only a model that speaks lists what its speech requests take.
+            ("asr", "asr", "auto", {"speech": {"fields": None, "voices": None}}),
             ("movies", "diffusion-media", "video"),
         ],
     )
@@ -182,6 +186,7 @@ wait(
         >= {
             "vectors",
             "vision",
+            "legacy",
             "speech",
             "asr",
             "movies",
@@ -242,6 +247,8 @@ assert wire("/v1/embeddings", {"model": "speech", "input": "test"})[0] == 400
 assert wire("/v1/responses", {"model": "speech", "input": "test"})[0] == 404
 assert wire("/admin/aliases", {}, key=appkey)[0] == 401
 assert ingress.call("/v1/models/speech")["endpoints"] == ["/v1/audio/speech"]
+assert ingress.call("/v1/models/speech")["speech"] == {"fields": None, "voices": []}
+assert "speech" not in ingress.call("/v1/models/asr")
 assert ingress.call("/v1/models/thinker")["endpoints"] == ["/v1/chat/completions"]
 assert wire("/v1/audio/speech", {"model": "thinker", "input": "Hello"})[0] == 400
 thinker_chat = {"model": "thinker", "messages": [{"role": "user", "content": "Hello"}]}
@@ -298,6 +305,12 @@ assert wire("/v1/chat/completions", vision)[0] == 400
 assert (
     payload("/v1/chat/completions", dict(vision, model="vision"))["model"] == "vision"
 )
+assert (
+    payload("/v1/chat/completions", dict(vision, model="legacy"))["model"] == "legacy"
+)
+status, _, data = wire("/v1/chat/completions", dict(vision, model="chat"))
+assert status == 400 and b"Choose a vision-capable model" in data, data
+assert "/v1/completions" in ingress.call("/v1/models/legacy")["endpoints"]
 status, h, data = wire(
     "/v1/chat/completions", {**vision, "model": "assistant", "stream": True}
 )
@@ -306,7 +319,7 @@ assert (
 )
 vision["messages"][0]["content"][1]["image_url"]["url"] = "http://localhost/example"
 assert wire("/v1/chat/completions", {**vision, "model": "assistant"})[0] == 400
-completion = {"prompt": "Continue this"}
+completion = {"model": "chat", "prompt": "Continue this"}
 text = payload("/v1/completions", completion)
 assert text["model"] == "chat" and text["cache_salt"]
 assert payload("/v1/completions", completion)["cache_salt"] == text["cache_salt"]
@@ -346,6 +359,11 @@ assert (
 
 status, h, data = wire("/v1/audio/speech", {"model": "speech", "input": "hello"})
 assert status == 200 and h.get_content_type() == "audio/wav" and data == audio
+# A song's seed, to repeat or vary a take.
+song = {"model": "speech", "input": "la la", "instructions": "folk"}
+assert wire("/v1/audio/speech", dict(song, seed=7))[0] == 200
+for seed in (-1, 1.5, "7"):
+    assert wire("/v1/audio/speech", dict(song, seed=seed))[0] == 400, seed
 probe = Probe(ingress.url, appkey)
 probe.transcribe("asr", probe.speech("speech", "Example.", "default"), "Example.")
 assert (

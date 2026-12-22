@@ -34,7 +34,8 @@ class Cluster {
         std::pair<string, string> target;
         ~Dispatch();
     };
-    WireReply forward_to(const string &node, GatewayCall call, const WireSink &stream);
+    WireReply forward_to(const string &node, GatewayCall call, const WireSink &stream,
+                         const J &worker = J::object());
     std::jthread heart, monitor;
     J self();
     void add(const J &);

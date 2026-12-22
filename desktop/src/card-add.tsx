@@ -13,6 +13,7 @@ import {
   defaultGguf,
   gigabytes,
   guessFamily,
+  inputs,
   inspectRepo,
   isPinned,
   relative,
@@ -78,7 +79,6 @@ const SORTS: [string, string, string][] = [
 // The Hub task that matches a library family, so Add a model starts there.
 const FAMILY_TASK: Record<string, string> = {
   llm: "text-generation",
-  vlm: "image-text-to-text",
   "diffusion-media": "text-to-image",
   omni: "any-to-any",
   tts: "text-to-speech",
@@ -555,8 +555,7 @@ function Review({
       ? `${repo} has no adapter_config.json, so SGLang can’t load it as a LoRA adapter. SGLang loads PEFT adapters: an adapter_config.json beside the adapter’s weights. Weights meant to be merged into a model with the repository’s own scripts won’t load.`
       : "";
   const builtin =
-    (card.family === "llm" || card.family === "vlm") &&
-    card.quantization !== "gguf"
+    card.family === "llm" && card.quantization !== "gguf"
       ? info?.drafts?.[0]
       : undefined;
 
@@ -605,6 +604,9 @@ function Review({
             ? info.context.toLocaleString() + " tokens"
             : "Not listed",
         ],
+        ...(card.family === "llm" && info.architectures?.length
+          ? [["Input", inputs(info, card)] as [string, string]]
+          : []),
         [
           "Weights",
           [

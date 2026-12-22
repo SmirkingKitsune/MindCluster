@@ -489,11 +489,91 @@ for family in cards.FAMILIES.keys() - cards.AUXILIARY:
         assert "--dllm-algorithm" in flags
     if family == "embedding":
         assert "--is-embedding" in flags
+# Vision-language models are text generation models. A card or deployment saved
+# with the old "vlm" family is read as one.
+assert "vlm" not in cards.FAMILIES
+assert cards.deployment(make("qa", "vlm"))["family"] == "llm"
+vlm_card = {**card, "family": "vlm"}
+tuned = {"context_length": 4096, "concurrency": 2}
+flags = worker.server_args(dict(spec, card=vlm_card, tuning=tuned), "/weights")
+assert flags[flags.index("--context-length") + 1] == "4096"
+# Whether a model takes images comes from its checkpoint: a vision encoder in
+# config.json, as SGLang reads it.
+assert cards.vision({"vision_config": {"depth": 27}, "text_config": {}})
+for config in (
+    {"vision_config": None},
+    {"text_config": {}},
+    {"vision_config": {}, "language_model_only": True},
+    [],
+):
+    assert not cards.vision(config), config
+weights = Path(tmp.name) / "vision-weights"
+weights.mkdir()
+assert not worker.reads_images(card, weights)
+(weights / "config.json").write_text('{"vision_config": {"depth": 27}}')
+assert worker.reads_images(card, weights)
+# A GGUF's vision tower is in an mmproj file SGLang doesn't load.
+assert not worker.reads_images({**card, "quantization": "gguf"}, weights)
+# SGLang leaves images off for some vision-language models unless asked.
+assert "--enable-multimodal" not in worker.server_args(spec, "/weights")
+assert "--enable-multimodal" in worker.server_args(dict(spec, vision=True), "/weights")
 omni = cards.deployment(make("qa", "omni"))
 assert "--text-only" not in worker.server_args(dict(spec, card=omni), "/weights")
 assert "--text-only" in worker.server_args(
     dict(spec, card=omni, omni_text_only=True), "/weights"
 )
+# Drama 3 loads the codec its checkpoint ships, which SGLang-Omni would otherwise
+# fetch from another repository.
+tts = cards.deployment(make("qa", "tts"))
+assert "--vocoder.factory.codec_path" not in worker.server_args(
+    dict(spec, card=tts), "/weights"
+)
+flags = worker.server_args(dict(spec, card=tts, omni_codec=True), "/weights")
+assert flags[flags.index("--vocoder.factory.codec_path") + 1] == "/weights"
+# A speech model's request fields and voices come from its pipeline, read offline in
+# its runtime, once per runtime.
+voice_folder = Path(tmp.name) / "data/models/voice"
+voice_folder.mkdir(parents=True)
+runtime = {"environment": {"path": "runtimes/a"}}
+told = 'Loading\n{"fields": ["input", "voice"], "voices": [], "extra": 1}'
+with patch.object(worker.native, "run", return_value=told) as probe:
+    expected = {"kind": "speech", "fields": ["input", "voice"], "voices": []}
+    assert worker.speech_options(runtime, voice_folder) == expected
+    assert worker.speech_options(runtime, voice_folder) == expected
+    assert probe.call_count == 1
+    env = probe.call_args.args[1]
+    assert env["HF_HUB_OFFLINE"] == "1" and env["CUDA_VISIBLE_DEVICES"] == ""
+    assert probe.call_args.args[0][-1] == voice_folder / "weights"
+    worker.speech_options({"environment": {"path": "runtimes/b"}}, voice_folder)
+    assert probe.call_count == 2
+    # An answer saved by an earlier edition of the probe is read again.
+    native_record = json.loads((voice_folder / "speech.json").read_text())
+    del native_record["probe"]
+    (voice_folder / "speech.json").write_text(json.dumps(native_record))
+    worker.speech_options({"environment": {"path": "runtimes/b"}}, voice_folder)
+    assert probe.call_count == 3
+# Music models make songs from lyrics and a style.
+(voice_folder / "speech.json").unlink()
+song = '{"fields": null, "voices": null, "architecture": "YuE2ForCausalLM"}'
+with patch.object(worker.native, "run", return_value=song):
+    assert worker.speech_options(runtime, voice_folder) == {
+        "kind": "music",
+        "fields": None,
+        "voices": None,
+    }
+for answer in ('{"fields": "all", "voices": null}', "[]", "not json"):
+    (voice_folder / "speech.json").unlink(missing_ok=True)
+    with patch.object(worker.native, "run", return_value=answer):
+        assert worker.speech_options(runtime, voice_folder) is None, answer
+with patch.object(worker.native, "run", side_effect=RuntimeError("Speech options")):
+    assert worker.speech_options(runtime, voice_folder) is None
+with patch.object(worker.native, "run", side_effect=worker.native.Stopped()):
+    try:
+        worker.speech_options(runtime, voice_folder)
+    except worker.native.Stopped:
+        pass
+    else:
+        raise AssertionError("A stopping daemon must stop the probe")
 
 # Simulate a real multipart snapshot, including per-repository digests.
 revision = "c" * 40
@@ -666,6 +746,23 @@ twin = dict(renamed, id="twin", name="Twin", adapters=["a"], default_adapter="a"
 twin.pop("draft")
 listing = cards.catalog(base, {"action": "save", "card": twin})
 assert listing["cache"]["twin"] and len(listing["downloads"]) == 4
+
+# A card saved as vision-language is listed, resolved and edited as text generation.
+# cards.json keeps "vlm" until that card is saved, so an earlier version can read it.
+older = Path(tmp.name) / "vlm-library"
+older.mkdir()
+saved_vlm = {**cards.validate(make("seer", "llm", revision=revision)), "family": "vlm"}
+(older / "cards.json").write_text(json.dumps({"seer": saved_vlm}))
+listed = cards.catalog(older, {})["cards"]
+assert listed == [{**saved_vlm, "family": "llm"}] and "vlm" not in listed[0].values()
+resolved = cards.catalog(older, {"action": "resolve", "id": "seer", "card": listed[0]})
+assert resolved["family"] == "llm"
+cards.catalog(older, {"action": "save", "card": make("other", "llm")})
+assert json.loads((older / "cards.json").read_text())["seer"]["family"] == "vlm"
+edited = dict(listed[0], name="Seer")
+cards.catalog(older, {"action": "save", "card": edited, "previous": listed[0]})
+assert json.loads((older / "cards.json").read_text())["seer"] == edited
+cards.catalog(older, {"action": "delete", "id": "seer", "previous": edited})
 
 # Removing one checkpoint keeps deployed weights, and the next download fetches only
 # it. The models it's attached to still have their own weights.

@@ -1,0 +1,662 @@
+.audio {
+  --map-accent: var(--map-audio);
+  max-width: 1300px;
+  width: 100%;
+  margin-inline: auto;
+  gap: var(--space-6);
+}
+
+.audio-back {
+  align-self: flex-start;
+  margin-left: calc(-1 * var(--space-3));
+}
+
+/* Branches, named as on Home, with what each takes in and makes. */
+.audio-branches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  border-bottom: 1px solid var(--line);
+}
+
+.audio-branch {
+  display: grid;
+  padding: var(--space-2) var(--space-4) var(--space-3);
+  margin-bottom: -1px;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  cursor: pointer;
+}
+
+.audio-branch:hover {
+  background: var(--bg-200);
+}
+
+.audio-branch[aria-current="page"] {
+  border-bottom-color: var(--map-accent);
+}
+
+.audio-branch-name {
+  font-weight: 600;
+}
+
+.audio-branch-flow {
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.audio-arrow {
+  color: var(--map-accent);
+}
+
+.audio-layout {
+  display: grid;
+  grid-template-columns: minmax(300px, 1fr) minmax(0, 1.3fr);
+  gap: var(--space-8);
+  align-items: start;
+}
+
+.audio-input {
+  padding: var(--space-5);
+  background: var(--bg-100);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+
+.audio-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: var(--space-3);
+}
+
+.audio-note {
+  font-size: 12px;
+}
+
+.audio-seed {
+  max-width: 200px;
+}
+
+.audio-empty p {
+  margin: 0;
+  max-width: 60ch;
+}
+
+.audio-drop {
+  padding: var(--space-4);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-md);
+}
+
+.audio-drop[data-over="true"] {
+  border-color: var(--map-accent);
+  background: color-mix(in srgb, var(--map-accent) 8%, var(--bg-100));
+}
+
+.audio-drop p {
+  margin: 0;
+}
+
+.audio-recording {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.audio-rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
+  background: var(--danger);
+  animation: lt-pulse var(--dur-caret) ease-in-out infinite;
+}
+
+/* What was made, newest first, divided by rules rather than boxed. */
+.audio-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.audio-list > li + li {
+  border-top: 1px solid var(--line);
+}
+
+.audio-item {
+  padding: var(--space-4) 0;
+}
+
+.audio-list > li:first-child .audio-item {
+  padding-top: 0;
+}
+
+.audio-said {
+  margin: 0;
+  max-width: 70ch;
+  font: 500 15px/22px var(--font-sans);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.audio-meta {
+  margin: 0;
+  font-size: 12px;
+}
+
+.audio-lyrics summary {
+  width: fit-content;
+  font-size: 12px;
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.audio-lyrics p {
+  margin: var(--space-2) 0 0;
+  max-width: 70ch;
+  font: 400 14px/22px var(--font-sans);
+  white-space: pre-wrap;
+}
+
+.audio-text {
+  margin: 0;
+  max-width: 70ch;
+  font: 400 15px/24px var(--font-sans);
+  white-space: pre-wrap;
+}
+
+/* A transcript's lines play from their start, and the one being heard is lit. */
+.audio-segments {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 2px;
+  max-width: 70ch;
+}
+
+.audio-segment {
+  display: grid;
+  grid-template-columns: 3.5em 1fr;
+  gap: var(--space-2);
+  width: 100%;
+  margin-left: calc(-1 * var(--space-2));
+  padding: 3px var(--space-2);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+}
+
+.audio-segment:hover {
+  background: var(--bg-200);
+}
+
+.audio-segment[aria-current="true"] {
+  background: color-mix(in srgb, var(--map-accent) 14%, var(--bg-100));
+}
+
+.audio-stamp {
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.audio-segment[aria-current="true"] .audio-stamp {
+  color: var(--map-accent);
+}
+
+.audio a.lt-btn {
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.audio-planned {
+  max-width: 640px;
+  padding: var(--space-6);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-lg);
+}
+
+.audio-planned p {
+  margin: 0;
+}
+
+.audio kbd {
+  padding: 0 5px;
+  font: 500 11px/18px var(--font-sans);
+  color: var(--ink-muted);
+  background: var(--bg-200);
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: var(--radius-xs);
+}
+
+/* Speak's speed, as a fader with its value beside it. */
+.audio-fader {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.audio-fader input,
+.audio-volume {
+  accent-color: var(--map-accent);
+}
+
+.audio-fader input {
+  flex: 1;
+  min-width: 0;
+}
+
+.audio-fader output {
+  min-width: 3.5em;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* Compose's lyric sheet and the section tags that go into it. */
+.audio-sheet {
+  line-height: 1.6;
+}
+
+.audio-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.audio-tag {
+  padding: 1px var(--space-2);
+  color: var(--ink-muted);
+  font: 400 12px/20px var(--font-sans);
+  background: var(--bg-100);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-full);
+  cursor: pointer;
+}
+
+.audio-tag:hover {
+  color: var(--ink);
+  border-color: var(--map-accent);
+}
+
+.audio-seed-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+}
+
+/* The take open in the editor, then every take. */
+.audio-output {
+  display: grid;
+  gap: var(--space-6);
+  min-width: 0;
+}
+
+.audio-take-head {
+  display: grid;
+  gap: 2px;
+}
+
+.audio-takes h2 {
+  margin: 0 0 var(--space-2);
+  font: 600 13px/20px var(--font-sans);
+}
+
+.audio-takes h2 .muted {
+  margin-left: var(--space-1);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.audio-takes ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--line);
+}
+
+.audio-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 120px 3.5em;
+  align-items: center;
+  gap: var(--space-4);
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  box-shadow: inset 2px 0 0 transparent;
+  cursor: pointer;
+}
+
+.audio-row:hover {
+  background: var(--bg-200);
+}
+
+.audio-row[aria-current="true"] {
+  background: color-mix(in srgb, var(--map-accent) 7%, var(--bg-100));
+  box-shadow: inset 2px 0 0 var(--map-accent);
+}
+
+.audio-row:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.audio-row-name {
+  display: grid;
+  min-width: 0;
+}
+
+.audio-row-title {
+  overflow: hidden;
+  font-weight: 500;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.audio-thumb {
+  width: 100%;
+  height: 28px;
+}
+
+.audio-thumb path {
+  fill: color-mix(in srgb, var(--map-accent) 45%, var(--bg-100));
+}
+
+.audio-row[aria-current="true"] .audio-thumb path {
+  fill: var(--map-accent);
+}
+
+.audio-row-length {
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* Before any take: the editor's screen, empty, with what to do. */
+.audio-blank {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.audio-blank-screen {
+  height: 152px;
+  background:
+    linear-gradient(
+        color-mix(in srgb, var(--map-accent) 30%, var(--bg-100)),
+        color-mix(in srgb, var(--map-accent) 30%, var(--bg-100))
+      )
+      center / 100% 1px no-repeat,
+    color-mix(in srgb, var(--map-accent) 4%, var(--bg-100));
+  border: 1px dashed color-mix(in srgb, var(--map-accent) 30%, var(--line));
+  border-radius: var(--radius-md);
+}
+
+.audio-blank p {
+  margin: 0;
+  max-width: 48ch;
+}
+
+/* The editor: a ruler over the clip's shape, peaks lighter than the body as
+   audio editors draw them, and a playhead. */
+.audio-editor {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.audio-screen {
+  --ruler: 22px;
+  position: relative;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--map-accent) 5%, var(--bg-100));
+  border: 1px solid color-mix(in srgb, var(--map-accent) 22%, var(--line));
+  border-radius: var(--radius-md);
+}
+
+.audio-screen:has(.audio-wave:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.audio-ruler {
+  position: relative;
+  height: var(--ruler);
+  border-bottom: 1px solid
+    color-mix(in srgb, var(--map-accent) 16%, var(--line));
+}
+
+/* Each mark's line runs down through the shape, faintly. */
+.audio-mark {
+  position: absolute;
+  top: 0;
+  height: 152px;
+  padding-left: 5px;
+  color: var(--ink-faint);
+  font-size: 11px;
+  line-height: var(--ruler);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  border-left: 1px solid color-mix(in srgb, var(--map-accent) 14%, transparent);
+  pointer-events: none;
+}
+
+.audio-wave {
+  position: relative;
+  height: 130px;
+  cursor: text;
+  touch-action: none;
+  outline: none;
+}
+
+.audio-wave svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.audio-axis {
+  stroke: color-mix(in srgb, var(--map-accent) 30%, transparent);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.audio-peak {
+  fill: color-mix(in srgb, var(--map-accent) 20%, var(--bg-100));
+}
+
+.audio-rms {
+  fill: color-mix(in srgb, var(--map-accent) 40%, var(--bg-100));
+}
+
+.audio-peak.audio-played {
+  fill: color-mix(in srgb, var(--map-accent) 55%, var(--bg-100));
+}
+
+.audio-rms.audio-played {
+  fill: var(--map-accent);
+}
+
+.audio-playhead,
+.audio-hover {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  pointer-events: none;
+}
+
+.audio-playhead {
+  width: 2px;
+  margin-left: -1px;
+  background: var(--ink);
+}
+
+/* The head's cap sits in the ruler, like a DAW's playhead. */
+.audio-playhead::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -4px;
+  border: 5px solid transparent;
+  border-top: 7px solid var(--ink);
+}
+
+.audio-hover {
+  width: 1px;
+  background: color-mix(in srgb, var(--ink) 35%, transparent);
+}
+
+.audio-hover > span {
+  position: absolute;
+  top: calc(var(--ruler) + 6px);
+  left: 6px;
+  padding: 1px 6px;
+  font-size: 11px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  background: var(--bg-100);
+  border-radius: var(--radius-xs);
+  box-shadow: var(--shadow-pop);
+}
+
+.audio-hover[data-flip="true"] > span {
+  right: 6px;
+  left: auto;
+}
+
+/* The transport: keys, then the time, then how it plays. */
+.audio-transport {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3) var(--space-5);
+}
+
+.audio-deck,
+.audio-mix {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.audio-mix {
+  margin-left: auto;
+}
+
+.audio-key {
+  display: grid;
+  place-items: center;
+  width: var(--size-control-md);
+  height: var(--size-control-md);
+  flex: none;
+  color: var(--ink-muted);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-full);
+  cursor: pointer;
+}
+
+.audio-key:hover {
+  color: var(--ink);
+  background: var(--bg-200);
+}
+
+.audio-key[aria-pressed="true"] {
+  color: var(--map-accent);
+  background: color-mix(in srgb, var(--map-accent) 14%, var(--bg-100));
+}
+
+.audio-play {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  flex: none;
+  color: var(--bg-100);
+  background: var(--map-accent);
+  border: 0;
+  border-radius: var(--radius-full);
+  cursor: pointer;
+}
+
+.audio-key:focus-visible,
+.audio-play:focus-visible,
+.audio-tag:focus-visible,
+.audio-segment:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.audio-clock {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.audio-now {
+  font: 500 26px/1 var(--font-sans);
+  letter-spacing: -0.01em;
+}
+
+.audio-total {
+  color: var(--ink-muted);
+  font-size: 14px;
+}
+
+.audio-rate {
+  height: var(--size-control-sm);
+  padding: 0 var(--space-1);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-100);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+
+.audio-volume {
+  width: 88px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .audio-rec-dot {
+    animation: none;
+  }
+}
+
+@media (max-width: 1050px) {
+  .audio-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 560px) {
+  .audio-row {
+    grid-template-columns: minmax(0, 1fr) 3.5em;
+  }
+
+  .audio-thumb {
+    display: none;
+  }
+
+  .audio-mix {
+    margin-left: 0;
+  }
+}

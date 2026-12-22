@@ -59,6 +59,23 @@ const allowed = new Set([
   "edit",
   "forget",
 ]);
+// The Audio studio's fields for the gateway's speech and transcription routes.
+// Anything else in a payload stays behind.
+const SPEECH = [
+  "model",
+  "input",
+  "voice",
+  "language",
+  "instructions",
+  "speed",
+  "seed",
+  "response_format",
+];
+const TRANSCRIBE = ["model", "language", "prompt", "response_format"];
+// Requests that wait for a sleeping replica to load.
+const WAKES = new Set(["chat", "speech", "transcribe"]);
+const given = (payload, fields) =>
+  fields.filter((key) => payload[key] !== undefined && payload[key] !== "");
 const configPath = path.join(home, "desktop.json");
 const exe = app.isPackaged
   ? path.join(process.resourcesPath, "bin", "mindclusterd")
@@ -466,28 +483,57 @@ async function request(sender, method, payload) {
     };
     if (payload.id) data.conversation = payload.id;
   }
+  if (method === "models") {
+    route = "/v1/models";
+    data = null;
+  }
+  if (method === "speech") {
+    route = "/v1/audio/speech";
+    data = Object.fromEntries(
+      given(payload, SPEECH).map((key) => [key, payload[key]]),
+    );
+  }
+  // Transcription takes the recording as a multipart upload.
+  let form = null;
+  if (method === "transcribe") {
+    const { file } = payload;
+    if (!(file?.data instanceof Uint8Array) || typeof file.name !== "string")
+      throw Error("Choose an audio file");
+    route = "/v1/audio/transcriptions";
+    form = new FormData();
+    for (const key of given(payload, TRANSCRIBE))
+      form.append(key, String(payload[key]));
+    form.append(
+      "file",
+      new Blob([file.data], { type: file.type || "application/octet-stream" }),
+      path.basename(file.name).slice(0, 200) || "audio",
+    );
+  }
   if (!route) throw Error("Unknown command");
   const stop = method === "chat" ? new AbortController() : null;
   if (stop) streams.set(payload.stream, stop);
   try {
     const started = Date.now();
     // Node's fetch gives up after five minutes without a reply, which copying
-    // weights from another peer can exceed. Chromium's has no such limit.
+    // weights from another peer, or composing a song, can exceed. Chromium's has
+    // no such limit.
     const request =
       method === "transfer" ||
+      method === "speech" ||
       (method === "cards" && payload.action === "download")
         ? net.fetch
         : fetch;
     const url = read("endpoint") + route;
     const options = {
-      method: data ? "POST" : "GET",
-      body: data ? JSON.stringify(data) : undefined,
+      method: data || form ? "POST" : "GET",
+      body: form ?? (data ? JSON.stringify(data) : undefined),
       signal:
         stop?.signal ??
         (method === "status" ? AbortSignal.timeout(5000) : undefined),
       headers: {
         Authorization: "Bearer " + read(admin ? "admin.key" : "app.key"),
-        "Content-Type": "application/json",
+        // Fetch sets a multipart form's type itself, with its boundary.
+        ...(form ? {} : { "Content-Type": "application/json" }),
         "X-MindCluster-User": user,
       },
     };
@@ -499,16 +545,24 @@ async function request(sender, method, payload) {
       });
       if (!result) return { stopped: true };
       if (result.ok) break;
-      const { error } = await result.json();
+      const { error } = await result.json().catch(() => ({}));
       if (
-        method !== "chat" ||
+        !WAKES.has(method) ||
         error?.code !== "model_loading" ||
         Date.now() - started >= 90000
       )
-        throw Error(error?.message || "Request failed");
+        throw Error(
+          error?.message || `Request failed with HTTP ${result.status}`,
+        );
       // No inference or conversation turn has been committed while a replica loads.
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
+    // Speech comes back as the worker's audio, in its own format.
+    if (method === "speech")
+      return {
+        audio: new Uint8Array(await result.arrayBuffer()),
+        type: result.headers.get("content-type") || "audio/wav",
+      };
     if (method !== "chat") return result.json();
     const decoder = new TextDecoder();
     let buffer = "",
@@ -696,11 +750,35 @@ if (!first) app.exit(0);
 app.on("second-instance", (_event, argv) => {
   if (!argv.includes("--hidden")) open();
 });
+// Electron grants a page every permission unless told otherwise. The app's
+// window may record from the microphone, for Transcribe, and write the
+// clipboard, for Copy. Nothing else asks: no camera, screen, location,
+// notifications or devices. The window can't navigate away, so its main frame
+// is always the app's own page.
+function permitted(contents, permission, details, media) {
+  if (!win || contents !== win.webContents || details.isMainFrame === false)
+    return false;
+  if (!String(details.requestingUrl ?? contents.getURL()).startsWith("file:"))
+    return false;
+  if (permission === "clipboard-sanitized-write") return true;
+  return (
+    permission === "media" &&
+    media.length > 0 &&
+    media.every((kind) => kind === "audio")
+  );
+}
 // Electron downloads spell-check dictionaries from Google as soon as a session
 // starts. The app talks only to its daemon, so spell checking stays off.
 app.on("session-created", (created) => {
   created.setSpellCheckerEnabled(false);
   created.setSpellCheckerLanguages([]);
+  created.setPermissionRequestHandler((contents, permission, done, details) =>
+    done(permitted(contents, permission, details, details.mediaTypes ?? [])),
+  );
+  created.setPermissionCheckHandler((contents, permission, _origin, details) =>
+    permitted(contents, permission, details, [details.mediaType]),
+  );
+  created.setDevicePermissionHandler(() => false);
 });
 if (first)
   app.whenReady().then(async () => {

@@ -3,7 +3,14 @@
 // whether a worker is serving it. LoRA and draft cards are attached to other
 // cards, and each card downloads only its own checkpoints.
 import { useEffect, useRef, useState } from "react";
-import { call, plural, reason, type ModelCard, type Worker } from "./data";
+import {
+  call,
+  familyOf,
+  plural,
+  reason,
+  type ModelCard,
+  type Worker,
+} from "./data";
 
 export type Selection = {
   repo: string;
@@ -76,7 +83,18 @@ export type HubInfo = {
   model_folders?: string[];
   // Drafts SGLang can load from the model's own repository.
   drafts?: BuiltinDraft[];
+  // Its config.json describes a vision encoder, so a text generation card reads images.
+  vision?: boolean;
 };
+/** What a text generation card reads, from its checkpoint's config.json. */
+export function inputs(info: HubInfo, card: ModelCard) {
+  if (!info.vision) return "Text";
+  // SGLang loads a GGUF without the vision tower in its mmproj file.
+  return card.quantization === "gguf"
+    ? "Text. Its vision encoder isn’t loaded from a GGUF"
+    : "Text and images";
+}
+
 export type BuiltinDraft = {
   kind: "mtp" | "dspark" | "folder";
   algorithm: string;
@@ -160,9 +178,8 @@ export const JOB_WORDS: Record<string, string> = {
 };
 // Short names for the family filters and card headers.
 export const FAMILY_SHORT: Record<string, string> = {
-  llm: "Language",
+  llm: "Text generation",
   "diffusion-language": "Diffusion language",
-  vlm: "Vision-language",
   "diffusion-media": "Image and video",
   omni: "Omni",
   tts: "Text-to-speech",
@@ -281,9 +298,9 @@ export function checkpoints(card: ModelCard, catalog: Catalog): Checkpoint[] {
         missing: id,
       });
   };
-  if ((card.family === "llm" || card.family === "vlm") && card.draft)
+  if (familyOf(card.family) === "llm" && card.draft)
     part(card.draft, "Draft", "draft");
-  if (card.family === "llm" || card.family === "vlm")
+  if (familyOf(card.family) === "llm")
     for (const id of card.adapters ?? []) part(id, "LoRA adapter", "lora");
   return list;
 }
@@ -467,8 +484,9 @@ export function guessFamily(hit: {
     };
   const tasks: Record<string, string> = {
     "text-generation": "llm",
-    "image-text-to-text": "vlm",
-    "image-to-text": "vlm",
+    // Vision-language models are text generation models that read images.
+    "image-text-to-text": "llm",
+    "image-to-text": "llm",
     "text-to-image": "diffusion-media",
     "text-to-video": "diffusion-media",
     "image-to-image": "diffusion-media",

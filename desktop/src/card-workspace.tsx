@@ -542,12 +542,14 @@ export function CardWorkspace(
         : [];
   const loras = catalog.cards.filter((c) => c.family === "lora");
   const drafts = catalog.cards.filter((c) => c.family === "draft");
-  const targets = catalog.cards.filter((c) =>
-    ["llm", "vlm"].includes(c.family),
-  );
+  const targets = catalog.cards.filter((c) => c.family === "llm");
+  // Whether the deployed model takes images, from its checkpoint.
+  const vision =
+    saved.family === "llm" && !!info?.vision && saved.quantization !== "gguf";
   const facts = [
     info?.architectures?.join(", ") || info?.model_type,
     info?.context && `${info.context.toLocaleString()}-token context`,
+    vision && "reads images",
     catalog.cached_bytes?.[cardId]
       ? `${gigabytes(catalog.cached_bytes[cardId])} downloaded`
       : info?.bytes
@@ -1060,6 +1062,7 @@ export function CardWorkspace(
                 card={saved}
                 worker={worker}
                 port={status.options.port}
+                vision={vision}
               />
             </CardSection>
           )}
@@ -1147,14 +1150,13 @@ function sectionsOf(card: ModelCard, life: Life): [Key, string, string?][] {
           ? "Output"
           : "Weights",
     ]);
-  if (card.family === "llm" || card.family === "vlm")
+  if (card.family === "llm")
     list.push([
       "adapters",
       "Adapters",
       card.adapters?.length ? String(card.adapters.length) : undefined,
     ]);
-  if (card.family === "llm" || card.family === "vlm")
-    list.push(["speculation", "Speculation"]);
+  if (card.family === "llm") list.push(["speculation", "Speculation"]);
   if (life.aux)
     list.push([
       "used",

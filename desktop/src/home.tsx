@@ -1,141 +1,36 @@
 import { useState, type CSSProperties } from "react";
 import {
   ArrowUpRight,
-  AudioLines,
-  BrainCircuit,
   ChevronDown,
   ChevronRight,
-  Eye,
-  ListFilter,
   Network,
   Server,
 } from "lucide-react";
-import type { App, View } from "./data";
+import type { App } from "./data";
+import {
+  FAN,
+  STUDIOS,
+  branchKey,
+  drives,
+  type Branch,
+  type Studio,
+} from "./studios";
+import "./studio.css";
 import "./home.css";
 
-type Destination = { label: string; view?: View };
-type Family = {
-  id: string;
-  label: string;
-  ring: string[];
-  destinations?: Destination[];
-};
-type Category = {
-  id: string;
-  label: string;
-  ring: string[];
-  color: string;
-  icon: typeof Server;
-  families: Family[];
-  view?: View;
-};
-
-const categories: Category[] = [
-  {
-    id: "text",
-    label: "Text Generation & Reasoning",
-    ring: ["Text &", "reasoning"],
-    color: "var(--map-text)",
-    icon: BrainCircuit,
-    families: [
-      {
-        id: "llm",
-        label: "Large Language Models (LLMs)",
-        ring: ["Large language", "models"],
-        destinations: [
-          { label: "Agents", view: "Agents" },
-          { label: "Conversations", view: "Conversations" },
-        ],
-      },
-      {
-        id: "diffusion-language",
-        label: "Diffusion Language Models",
-        ring: ["Diffusion", "language models"],
-      },
-    ],
-  },
-  {
-    id: "vision",
-    label: "Multimodal & Vision",
-    ring: ["Multimodal", "& vision"],
-    color: "var(--map-vision)",
-    icon: Eye,
-    families: [
-      {
-        id: "vlm",
-        label: "Vision-Language Models (VLMs)",
-        ring: ["Vision-", "language", "models"],
-      },
-      {
-        id: "diffusion-media",
-        label: "Diffusion Media Models (SGLang Diffusion)",
-        ring: ["Diffusion", "media", "models"],
-      },
-    ],
-  },
-  {
-    id: "audio",
-    label: "Audio",
-    ring: ["Audio"],
-    color: "var(--map-audio)",
-    icon: AudioLines,
-    families: [
-      {
-        id: "omni",
-        label: "Speech & Audio Models (SGLang Omni)",
-        ring: ["Speech &", "audio models"],
-        destinations: [
-          { label: "Text-to-speech (TTS)" },
-          { label: "Automatic speech recognition (ASR)" },
-        ],
-      },
-    ],
-  },
-  {
-    id: "retrieval",
-    label: "Retrieval, Ranking & Scoring",
-    ring: ["Retrieval", "& ranking"],
-    color: "var(--map-retrieval)",
-    icon: ListFilter,
-    families: [
-      {
-        id: "embedding",
-        label: "Embedding Models",
-        ring: ["Embedding", "models"],
-      },
-      {
-        id: "rerank",
-        label: "Rerank & Classification Models",
-        ring: ["Rerank &", "classification"],
-      },
-      {
-        id: "reward",
-        label: "Reward & Decision Models",
-        ring: ["Reward &", "decision", "models"],
-      },
-    ],
-  },
-  {
-    id: "cluster",
-    label: "Nodes & Cluster",
-    ring: ["Nodes &", "cluster"],
-    color: "var(--map-cluster)",
-    icon: Network,
-    families: [],
-    view: "Cluster",
-  },
-];
-
-const center = 250;
-const step =
-  360 /
-  categories.reduce((total, c) => total + Math.max(1, c.families.length), 0);
-let angle = -130;
-const sectors = categories.map((category) => {
-  const start = angle;
-  angle += Math.max(1, category.families.length) * step;
-  return { category, start, end: angle };
-});
+const center = 262;
+// Radii of the studio ring and the branch ring. The branch ring is wide enough
+// for a caption at 3 and 9 o'clock, where its width is horizontal.
+const RING = [78, 148];
+const FANRING = [158, 252];
+// Studios share the inner ring equally, with Chat centered at the top.
+const STEP = 360 / STUDIOS.length;
+const START = -90 - STEP / 2;
+const sectors = STUDIOS.map((studio, i) => ({
+  studio,
+  start: START + i * STEP,
+  end: START + (i + 1) * STEP,
+}));
 
 function point(radius: number, degrees: number) {
   const radians = (degrees * Math.PI) / 180;
@@ -169,51 +64,53 @@ function wedge(inner: number, outer: number, start: number, end: number) {
   ].join(" ");
 }
 
-function RingLabel({ lines }: { lines: string[] }) {
+const accent = (studio: Studio): CSSProperties =>
+  ({ "--map-accent": `var(--map-${studio.medium})` }) as CSSProperties;
+const planned = (studio: Studio) => !studio.branches.some((b) => b.view);
+
+function Flow({ branch }: { branch: Branch }) {
   return (
-    <text textAnchor="middle" dominantBaseline="central">
-      {lines.map((line, index) => (
-        <tspan x="0" y={(index - (lines.length - 1) / 2) * 14} key={line}>
-          {line}
-        </tspan>
-      ))}
-    </text>
+    <>
+      {branch.input} <span className="home-arrow">→</span> {branch.output}
+    </>
   );
 }
 
-const colorStyle = (category: Category): CSSProperties =>
-  ({ "--map-accent": category.color }) as CSSProperties;
+export function Home({ go, workers }: Pick<App, "go" | "workers">) {
+  const [studioId, setStudio] = useState("");
+  const [branchId, setBranch] = useState("");
+  const ready = workers.filter((w) => w.state === "ready");
+  const isReady = (branch: Branch) => ready.some((w) => drives(branch, w));
 
-export function Home({ go }: Pick<App, "go">) {
-  const [categoryId, setCategory] = useState(categories[0].id);
-  const [familyId, setFamily] = useState("");
+  function openStudio(studio: Studio) {
+    setStudio(studioId === studio.id ? "" : studio.id);
+    setBranch("");
+  }
 
-  function openCategory(category: Category) {
-    if (category.view) {
-      go(category.view);
+  function openBranch(studio: Studio, branch: Branch) {
+    if (branch.view) {
+      go(branch.view, { branch: branch.id });
       return;
     }
-    if (categoryId !== category.id) setFamily("");
-    setCategory(category.id);
+    const key = branchKey(studio, branch);
+    setStudio(studio.id);
+    setBranch(branchId === key ? "" : key);
   }
 
-  function openFamily(category: Category, family: Family) {
-    setCategory(category.id);
-    setFamily(familyId === family.id ? "" : family.id);
-  }
-
+  const open = sectors.find((s) => s.studio.id === studioId);
   return (
     <div className="page home">
       <header className="home-header">
-        <h1>SGLang server</h1>
+        <h1>Studios</h1>
         <p className="prose muted">
-          Explore model families and manage your inference cluster.
+          Each studio works with the models your cluster serves. Pick one to see
+          what it takes in and what it makes.
         </p>
       </header>
       <div className="home-layout">
         <div className="home-diagram">
-          <svg viewBox="0 0 500 500" aria-hidden="true">
-            {[71, 159, 243].map((r) => (
+          <svg viewBox="0 0 524 524" aria-hidden="true">
+            {[71, 153, 258].map((r) => (
               <circle
                 className="home-guide"
                 cx={center}
@@ -222,181 +119,224 @@ export function Home({ go }: Pick<App, "go">) {
                 key={r}
               />
             ))}
-            <circle className="home-hub" cx={center} cy={center} r="61" />
-            <Server x={237} y={218} width={26} height={26} strokeWidth={1.55} />
-            <text
-              className="home-hub-label"
-              x={center}
-              y={268}
-              textAnchor="middle"
-            >
-              SGLang
-            </text>
-            {sectors.map(({ category, start, end }) => {
-              const Icon = category.icon;
-              const [x, y] = point(115, (start + end) / 2);
+            <g className="home-hub" onClick={() => go("Cluster")}>
+              <circle cx={center} cy={center} r="61" />
+              <Server
+                x={center - 13}
+                y={center - 32}
+                width={26}
+                height={26}
+                strokeWidth={1.55}
+              />
+              <text x={center} y={center + 18} textAnchor="middle">
+                SGLang
+              </text>
+            </g>
+            {sectors.map(({ studio, start, end }) => {
+              const Icon = studio.icon;
+              const [x, y] = point((RING[0] + RING[1]) / 2, (start + end) / 2);
               return (
-                <g key={category.id} style={colorStyle(category)}>
-                  <g
-                    className="home-sector home-sector-category"
-                    data-selected={category.id === categoryId}
-                    data-sector={category.id}
-                    onClick={() => openCategory(category)}
-                  >
-                    <path d={wedge(80, 150, start + 1.25, end - 1.25)} />
-                    <g transform={`translate(${x} ${y})`}>
-                      <Icon
-                        x={-9}
-                        y={-25}
-                        width={18}
-                        height={18}
-                        strokeWidth={1.65}
-                      />
-                      <g transform="translate(0 8)">
-                        <RingLabel lines={category.ring} />
-                      </g>
-                    </g>
+                <g
+                  key={studio.id}
+                  className="home-sector home-sector-studio"
+                  style={accent(studio)}
+                  data-selected={studio.id === studioId}
+                  data-planned={planned(studio)}
+                  data-sector={studio.id}
+                  onClick={() => openStudio(studio)}
+                >
+                  <path d={wedge(RING[0], RING[1], start + 1.25, end - 1.25)} />
+                  <g transform={`translate(${x} ${y})`}>
+                    <Icon
+                      x={-9}
+                      y={-21}
+                      width={18}
+                      height={18}
+                      strokeWidth={1.65}
+                    />
+                    <text y={11} textAnchor="middle">
+                      {studio.label}
+                    </text>
                   </g>
-                  {category.families.map((family, i) => {
-                    const first = start + step * i;
-                    const [x, y] = point(200, first + step / 2);
-                    return (
-                      <g
-                        key={family.id}
-                        className="home-sector home-sector-family"
-                        data-selected={family.id === familyId}
-                        data-sector={family.id}
-                        onClick={() => openFamily(category, family)}
-                      >
-                        <path
-                          d={wedge(167, 235, first + 1.25, first + step - 1.25)}
-                        />
-                        <g transform={`translate(${x} ${y})`}>
-                          <RingLabel lines={family.ring} />
-                        </g>
-                      </g>
-                    );
-                  })}
                 </g>
               );
             })}
+            {open && (
+              <g key={open.studio.id} style={accent(open.studio)}>
+                {open.studio.branches.map((branch, i, all) => {
+                  const first =
+                    (open.start + open.end) / 2 - (all.length * FAN) / 2;
+                  const from = first + i * FAN;
+                  const [x, y] = point(
+                    (FANRING[0] + FANRING[1]) / 2,
+                    from + FAN / 2,
+                  );
+                  const key = branchKey(open.studio, branch);
+                  return (
+                    <g
+                      key={key}
+                      className="home-sector home-sector-branch"
+                      style={{ "--i": i } as CSSProperties}
+                      data-selected={key === branchId}
+                      data-planned={!branch.view}
+                      data-sector={key}
+                      onClick={() => openBranch(open.studio, branch)}
+                    >
+                      <path
+                        d={wedge(
+                          FANRING[0],
+                          FANRING[1],
+                          from + 1.25,
+                          from + FAN - 1.25,
+                        )}
+                      />
+                      <g transform={`translate(${x} ${y})`}>
+                        <text textAnchor="middle">
+                          <tspan x="0" y="-6">
+                            {branch.label}
+                          </tspan>
+                          <tspan className="home-flow" x="0" y="10">
+                            {branch.input} → {branch.output}
+                          </tspan>
+                        </text>
+                      </g>
+                    </g>
+                  );
+                })}
+              </g>
+            )}
           </svg>
         </div>
-        <nav className="home-navigation" aria-label="SGLang server map">
-          {categories.map((category) => {
-            const Icon = category.icon;
-            const expanded = category.id === categoryId;
+        <nav className="home-navigation" aria-label="Studios">
+          {STUDIOS.map((studio) => {
+            const Icon = studio.icon;
+            const expanded = studio.id === studioId;
             return (
               <section
-                className="home-category"
-                key={category.id}
-                style={colorStyle(category)}
+                className="home-studio"
+                key={studio.id}
+                style={accent(studio)}
               >
                 <button
-                  className="home-category-button"
+                  className="home-studio-button"
                   type="button"
-                  aria-expanded={category.view ? undefined : expanded}
-                  aria-controls={
-                    category.view ? undefined : `home-${category.id}`
+                  aria-expanded={expanded}
+                  aria-controls={`home-${studio.id}`}
+                  aria-describedby={
+                    planned(studio) ? `home-${studio.id}-status` : undefined
                   }
-                  onClick={() => openCategory(category)}
+                  onClick={() => openStudio(studio)}
                 >
-                  <span className="home-category-icon">
+                  <span className="home-studio-icon">
                     <Icon size={17} strokeWidth={1.7} />
                   </span>
-                  <span>{category.label}</span>
-                  {category.view ? (
-                    <ArrowUpRight size={15} />
-                  ) : expanded ? (
+                  <span>{studio.label}</span>
+                  {/* Status is the button's description, not part of its name. */}
+                  {planned(studio) && (
+                    <span
+                      className="home-planned"
+                      id={`home-${studio.id}-status`}
+                      aria-hidden="true"
+                    >
+                      Planned
+                    </span>
+                  )}
+                  {expanded ? (
                     <ChevronDown size={15} />
                   ) : (
                     <ChevronRight size={15} />
                   )}
                 </button>
-                {!category.view && (
-                  <ul
-                    className="home-families"
-                    id={`home-${category.id}`}
-                    hidden={!expanded}
-                  >
-                    {category.families.map((family) => (
-                      <li key={family.id}>
-                        <button
-                          type="button"
-                          className="home-family-button"
-                          aria-expanded={
-                            family.destinations
-                              ? family.id === familyId
-                              : undefined
-                          }
-                          aria-controls={
-                            family.destinations
-                              ? `home-${family.id}`
-                              : undefined
-                          }
-                          aria-pressed={
-                            family.destinations
-                              ? undefined
-                              : family.id === familyId
-                          }
-                          onClick={() => openFamily(category, family)}
-                        >
-                          <span>{family.label}</span>
-                          {family.destinations ? (
-                            family.id === familyId ? (
-                              <ChevronDown size={14} />
-                            ) : (
-                              <ChevronRight size={14} />
-                            )
-                          ) : (
-                            <span className="home-planned">Planned</span>
-                          )}
-                        </button>
-                        {family.id === familyId && (
+                <div
+                  className="home-studio-body"
+                  id={`home-${studio.id}`}
+                  hidden={!expanded}
+                >
+                  <p className="home-about">{studio.about}</p>
+                  <ul className="home-branches">
+                    {studio.branches.map((branch) => {
+                      const key = branchKey(studio, branch);
+                      const id = `home-${studio.id}-${branch.id}`;
+                      const selected = key === branchId;
+                      const live = isReady(branch);
+                      return (
+                        <li key={key}>
                           <button
                             type="button"
-                            className="home-destination"
-                            onClick={() => go("Library", { family: family.id })}
+                            className="home-branch-button"
+                            aria-describedby={`${id}-flow`}
+                            aria-expanded={branch.view ? undefined : selected}
+                            aria-controls={branch.view ? undefined : id}
+                            onClick={() => openBranch(studio, branch)}
                           >
-                            Model cards <ArrowUpRight size={15} />
-                          </button>
-                        )}
-                        {family.destinations && (
-                          <ul
-                            className="home-destinations"
-                            id={`home-${family.id}`}
-                            hidden={family.id !== familyId}
-                          >
-                            {family.destinations.map(({ label, view }) => (
-                              <li key={label}>
-                                {view ? (
-                                  <button
-                                    type="button"
-                                    className="home-destination"
-                                    onClick={() => go(view)}
-                                  >
-                                    {label}
-                                    <ArrowUpRight size={15} />
-                                  </button>
-                                ) : (
-                                  <div className="home-destination">
-                                    <span>{label}</span>
-                                    <span className="home-planned">
-                                      Planned
-                                    </span>
-                                  </div>
+                            <span className="home-branch-text">
+                              <span className="home-branch-name">
+                                {branch.label}
+                                {live && (
+                                  <span
+                                    className="lt-dot lt-dot-ready"
+                                    title="A model is ready"
+                                    aria-hidden="true"
+                                  />
                                 )}
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </li>
-                    ))}
+                              </span>
+                              <span
+                                className="home-branch-flow"
+                                id={`${id}-flow`}
+                                aria-hidden="true"
+                              >
+                                <Flow branch={branch} />
+                                <span className="home-hidden">
+                                  {branch.view ? "" : ". Planned"}
+                                  {live ? ". A model is ready" : ""}
+                                </span>
+                              </span>
+                            </span>
+                            {branch.view ? (
+                              <ArrowUpRight size={15} />
+                            ) : (
+                              <span className="home-planned" aria-hidden="true">
+                                Planned
+                              </span>
+                            )}
+                          </button>
+                          {!branch.view && (
+                            <div
+                              className="home-branch-detail"
+                              id={id}
+                              hidden={!selected}
+                            >
+                              <p>{branch.about}</p>
+                              {branch.families.length > 0 && (
+                                <button
+                                  type="button"
+                                  className="home-destination"
+                                  onClick={() => go("Library", { family: key })}
+                                >
+                                  Model cards <ArrowUpRight size={15} />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
                   </ul>
-                )}
+                </div>
               </section>
             );
           })}
+          <button
+            className="home-studio-button home-cluster"
+            type="button"
+            onClick={() => go("Cluster")}
+          >
+            <span className="home-studio-icon">
+              <Network size={17} strokeWidth={1.7} />
+            </span>
+            <span>Nodes & cluster</span>
+            <ArrowUpRight size={15} />
+          </button>
         </nav>
       </div>
     </div>

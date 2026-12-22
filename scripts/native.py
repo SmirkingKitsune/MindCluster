@@ -28,6 +28,26 @@ RESOLVED = {"1.0.0": "2026-12-16T07:31:37Z"}
 # Exact package sets, named variant-version-arch-cudaMAJOR.txt, for the releases and
 # platforms that were validated.
 LOCKS = Path(__file__).resolve().parent / "locks"
+# Optional dependency groups of an engine's package that its install adds, each with
+# the packages it keeps at the versions the plain install chose.
+# SGLang-Omni's fishaudio group holds the DAC codec that Fish Audio's Drama 3 and
+# S2 Pro load. Its descript-audiotools 0.7.2 caps protobuf below 3.20, under SGLang
+# 1.0.0's protobuf>=6.33.5, so the group can't resolve as published. audiotools
+# reaches protobuf only through tensorboard, which accepts current releases.
+EXTRAS = {"omni": {"fishaudio": ["protobuf"]}}
+
+
+def left_out(variant):
+    """Optional packages this variant's install leaves out on this machine, because
+    they have no wheel for it and build only against libraries the host lacks.
+
+    SGLang-Omni needs pynini through nemo-text-processing and dots.tts. pynini
+    publishes x86_64 wheels only and otherwise compiles against OpenFst. Without it,
+    Zonos2 and Ming-Omni skip text normalization, as upstream intends for hosts
+    without the wheel, and dots.tts models can't load."""
+    if variant == "omni" and platform.machine() != "x86_64":
+        return ["pynini"]
+    return None
 
 
 class Stopped(RuntimeError):
@@ -224,6 +244,7 @@ def probe(root, version, env, variant="sglang"):
 import importlib.metadata as md, torch, sys, pathlib, sysconfig
 if sys.argv[3] == "omni":
     import sglang_omni.cli
+    import dac  # Fish Audio's codec, from the fishaudio extra
 elif sys.argv[3] == "diffusion":
     import sglang.multimodal_gen
 else:
@@ -251,7 +272,8 @@ assert torch.cuda.device_count() == int(sys.argv[2]), 'Unexpected number of visi
 
 
 def policy(version, variant, cuda):
-    """The lock and index time that an install of this release on this host uses."""
+    """The lock, index time, left-out packages and extras of an install of this
+    release on this host."""
     name = f"{variant}-{version}-{platform.machine()}-cuda{cuda.split('.')[0]}"
     path = LOCKS / (name + ".txt")
     lock = digest = None
@@ -261,7 +283,13 @@ def policy(version, variant, cuda):
         lock, digest = name, hashlib.sha256(path.read_bytes()).hexdigest()
     # RESOLVED is keyed by SGLang release. Omni versions number sglang-omni instead.
     resolved = None if variant == "omni" else RESOLVED.get(version)
-    return {"lock": lock, "lock_sha256": digest, "resolved_before": resolved}
+    return {
+        "lock": lock,
+        "lock_sha256": digest,
+        "resolved_before": resolved,
+        "left_out": left_out(variant),
+        "extras": sorted(EXTRAS.get(variant, {})) or None,
+    }
 
 
 def pins(text):
@@ -297,9 +325,19 @@ def check_lock(frozen, lock):
 
 
 def install(
-    base, root, version, method, env, variant="sglang", lock=None, resolved=None
+    base,
+    root,
+    version,
+    method,
+    env,
+    variant="sglang",
+    lock=None,
+    resolved=None,
+    excluded=None,
+    extras=None,
 ):
     uv = [find_uv(base, env), "--no-config"]
+    freeze = uv + ["pip", "freeze", "--python", root / "bin/python"]
     run(
         uv + ["venv", "--managed-python", "--python", "3.12", root],
         env,
@@ -312,10 +350,31 @@ def install(
         pip += ["--exclude-newer", resolved]
     if lock:
         pip += ["--constraint", LOCKS / (lock + ".txt")]
+    if excluded:
+        listing = root / "excluded.txt"
+        listing.write_text("".join(name + "\n" for name in excluded))
+        pip += ["--excludes", listing]
     commit = None
     if variant != "sglang":
         package = "sglang-omni" if variant == "omni" else "sglang[diffusion]"
         run(pip + [package + "==" + version], env, package + " installation")
+        if extras:
+            installed = pins(run(freeze, env, "Dependency inventory"))
+            held = root / "held.txt"
+            held.write_text(
+                "".join(
+                    f"{name}=={installed[name]}\n"
+                    for extra in extras
+                    for name in EXTRAS[variant][extra]
+                    if installed.get(name)
+                )
+            )
+            grouped = f"{package}[{','.join(extras)}]"
+            run(
+                pip + ["--overrides", held, grouped + "==" + version],
+                env,
+                grouped + " installation",
+            )
     elif method == "wheel":
         run(
             pip + ["--only-binary", "sglang", "sglang==" + version],
@@ -327,11 +386,7 @@ def install(
         commit = source_tree(checkout, version, env)
         run(pip + [checkout / "python"], env, "SGLang source build", 7200)
     probe(root, version, env, variant)
-    frozen = run(
-        uv + ["pip", "freeze", "--python", root / "bin/python"],
-        env,
-        "Dependency inventory",
-    )
+    frozen = run(freeze, env, "Dependency inventory")
     (root / "requirements.txt").write_text(frozen + "\n")
     if lock:
         check_lock(frozen, (LOCKS / (lock + ".txt")).read_text())
@@ -367,8 +422,9 @@ def prepare(base, spec):
     rules = policy(version, variant, cuda)
     # Do not rename a virtual environment. Its generated entry points use absolute paths.
     # Publish a ready marker only after the probe succeeds. Reuse only an environment
-    # installed with the same lock and index time, so a peer that installed before them,
-    # or under other ones, matches the others after its next deployment.
+    # installed with the same lock, index time, left-out packages and extras, so a peer
+    # that installed before them, or under other ones, matches the others after its
+    # next deployment.
     for method in methods:
         for marker in sorted(family.glob(method + "-*/ready.json"), reverse=True):
             try:
@@ -397,6 +453,8 @@ def prepare(base, spec):
                 variant,
                 rules["lock"],
                 rules["resolved_before"],
+                rules["left_out"],
+                rules["extras"],
             )
             info.update(
                 path=str(root.relative_to(base)),

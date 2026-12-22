@@ -225,6 +225,12 @@ J model_list(Cluster &cluster) {
                                           : w["state"] == "stopped" ? "sleeping"
                                                                     : "loading";
                     add(id, endpoints, availability);
+                    // The request fields and voices a speech model takes, which the
+                    // worker helper reads from its pipeline at launch.
+                    if (w.contains("speech") && catalog.contains(id) &&
+                        std::find(endpoints.begin(), endpoints.end(), "/v1/audio/speech") !=
+                            endpoints.end())
+                        catalog[id]["speech"] = w.at("speech");
                     if (w.contains("card")) {
                         J adapter_paths = J::array();
                         for (const auto &path : endpoints)

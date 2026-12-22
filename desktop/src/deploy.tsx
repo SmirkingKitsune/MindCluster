@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   PROFILES,
+  familyOf,
   gib,
   gpuList,
   holds,
@@ -109,7 +110,8 @@ export function Deploy({
   const clash =
     twin &&
     (card
-      ? twin.card?.repo !== card.repo || twin.card?.family !== card.family
+      ? twin.card?.repo !== card.repo ||
+        familyOf(twin.card?.family ?? "") !== familyOf(card.family)
       : twin.profile && twin.profile !== profile);
   let port = 30000;
   while (here.some((w) => w.id !== alias && w.port === port)) port++;

@@ -1,6 +1,6 @@
 {
   "name": "mindcluster-desktop",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "main": "main.cjs",
   "desktopName": "mindcluster.desktop",
@@ -8,7 +8,8 @@
     "build": "tsc --noEmit && esbuild src/index.tsx --bundle --outfile=dist/app.js --minify",
     "start": "electron .",
     "test": "node test.cjs",
-    "test:unit": "node markdown.test.cjs && node setup.test.cjs && node poll.test.cjs && node service.test.cjs && node tray.test.cjs",
+    "test:unit": "node markdown.test.cjs && node setup.test.cjs && node poll.test.cjs && node service.test.cjs && node tray.test.cjs && node studios.test.cjs && node wave.test.cjs",
+    "test:audio": "node test-audio.cjs",
     "package": "node package.cjs"
   },
   "dependencies": {

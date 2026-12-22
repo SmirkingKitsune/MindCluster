@@ -24,6 +24,7 @@ import { Intelligence } from "./intelligence";
 import { Deploy } from "./deploy";
 import { Disconnected } from "./disconnected";
 import { Home } from "./home";
+import { AudioStudio } from "./audio";
 import { Library } from "./library";
 import { CardWorkspace } from "./card-workspace";
 import { Memory } from "./memory";
@@ -60,6 +61,9 @@ function App() {
     localStorage.getItem("theme") === "dark" ? "dark" : "light",
   );
   const [side, sideSlot] = useState<HTMLElement | null>(null);
+  // A studio keeps what it made until the app closes, so it stays mounted
+  // once opened.
+  const [heard, hear] = useState(false);
   const [bar, barSlot] = useState<HTMLElement | null>(null);
   const missed = useRef(0);
   const known = useRef(false);
@@ -83,6 +87,7 @@ function App() {
   }, [theme]);
 
   const go = (next: View, with_: Preset = {}) => {
+    if (next === "Audio") hear(true);
     show(next);
     fill(with_);
     count((n) => n + 1);
@@ -124,6 +129,7 @@ function App() {
             {NAV.map(([name, Icon]) => {
               const here =
                 view === name ||
+                (view === "Audio" && name === "Home") ||
                 (view === "Intelligence" && name === "Cluster") ||
                 ((view === "Deploy" || view === "Library" || view === "Card") &&
                   name === "Models");
@@ -178,7 +184,7 @@ function App() {
             </div>
           )}
           <div hidden={view !== "Home"}>
-            <Home go={go} />
+            <Home go={go} workers={workers} />
           </div>
           {view !== "Home" && link === "waiting" && (
             <div className="page">
@@ -217,6 +223,16 @@ function App() {
           {up && view === "Agents" && <Agents {...shared} />}
           {up && view === "Settings" && (
             <Settings {...shared} theme={theme} paint={dress} />
+          )}
+          {status && heard && (
+            <div hidden={!up || view !== "Audio"}>
+              <AudioStudio
+                go={go}
+                active={!!up && view === "Audio"}
+                branch={view === "Audio" ? preset.branch : undefined}
+                visit={visit}
+              />
+            </div>
           )}
           {status && (
             <Conversations

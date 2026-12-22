@@ -147,17 +147,24 @@ with patch.object(native.platform, "machine", return_value="aarch64"):
         "lock": "sglang-1.0.0-aarch64-cuda13",
         "lock_sha256": edition,
         "resolved_before": cutoff,
+        "left_out": None,
+        "extras": None,
     }
     assert native.policy("1.0.0", "sglang", "12.8")["lock"] is None
     assert native.policy("1.0.0", "diffusion", "13.0") == {
         "lock": None,
         "lock_sha256": None,
         "resolved_before": cutoff,
+        "left_out": None,
+        "extras": None,
     }
+    # pynini has x86_64 wheels only. Elsewhere it would compile against OpenFst.
     assert native.policy("0.3.0", "omni", "13.0") == {
         "lock": None,
         "lock_sha256": None,
         "resolved_before": None,
+        "left_out": ["pynini"],
+        "extras": ["fishaudio"],
     }
     assert native.policy("1.0.1", "sglang", "13.0")["resolved_before"] is None
 with patch.object(native.platform, "machine", return_value="x86_64"):
@@ -165,7 +172,10 @@ with patch.object(native.platform, "machine", return_value="x86_64"):
         "lock": None,
         "lock_sha256": None,
         "resolved_before": cutoff,
+        "left_out": None,
+        "extras": None,
     }
+    assert native.policy("0.3.0", "omni", "13.0")["left_out"] is None
 # A shipped lock pins every package exactly, once.
 for lock in native.LOCKS.glob("*.txt"):
     variant, version, arch, cuda = lock.stem.split("-")
@@ -223,7 +233,34 @@ with (
     with patch.object(native, "run", side_effect=frozen("sglang==1.0.1")) as run:
         native.install(base, base, "1.0.1", "wheel", {})
     command = next(c.args[0] for c in run.call_args_list if "install" in c.args[0])
-    assert not {"--prerelease", "--exclude-newer", "--constraint"} & set(command)
+    assert not {"--prerelease", "--exclude-newer", "--constraint", "--excludes"} & set(
+        command
+    )
+    # A left-out package stays out of resolution, through a listing in the environment.
+    # An extra is added afterwards, keeping the packages it would conflict on at the
+    # versions the plain install chose.
+    omni = "sglang-omni==0.3.0\nprotobuf==7.37.1"
+    with patch.object(native, "run", side_effect=frozen(omni)) as run:
+        native.install(
+            base,
+            base,
+            "0.3.0",
+            "wheel",
+            {},
+            "omni",
+            None,
+            None,
+            ["pynini"],
+            ["fishaudio"],
+        )
+    plain, grouped = [c.args[0] for c in run.call_args_list if "install" in c.args[0]]
+    assert plain[plain.index("--excludes") + 1].read_text() == "pynini\n"
+    assert "sglang-omni==0.3.0" in plain and "--overrides" not in plain
+    assert grouped[grouped.index("--overrides") + 1].read_text() == "protobuf==7.37.1\n"
+    assert "--excludes" in grouped and grouped[-1] == "sglang-omni[fishaudio]==0.3.0"
+    with patch.object(native, "run", side_effect=frozen(omni)) as run:
+        native.install(base, base, "0.3.0", "wheel", {}, "omni")
+    assert sum("install" in c.args[0] for c in run.call_args_list) == 1
 
 # An environment installed before the lock, under another one or from an earlier
 # edition of it isn't reused.

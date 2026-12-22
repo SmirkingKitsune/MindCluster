@@ -590,7 +590,9 @@ def server_args(spec, weights, container=False, checkpoint=None):
         ]
     if spec["profile"] == "card":
         card = spec["card"]
-        family = card["family"]
+        # A deployment made before vision-language cards were folded into text
+        # generation keeps "vlm" in deployment.json.
+        family = cards.canonical(card["family"])
         if family in cards.SPECIAL:
             flags = [
                 "--model-path",
@@ -603,6 +605,8 @@ def server_args(spec, weights, container=False, checkpoint=None):
             if family in cards.OMNI:
                 if spec.get("omni_text_only"):
                     flags.append("--text-only")
+                if spec.get("omni_codec"):
+                    flags += ["--vocoder.factory.codec_path", str(weights)]
                 return flags + ["--model-name", spec["id"]]
             return flags + [
                 "--num-gpus",
@@ -650,6 +654,10 @@ def server_args(spec, weights, container=False, checkpoint=None):
             args += ["--dllm-algorithm", card["dllm"]]
         if family == "embedding":
             args += ["--is-embedding"]
+        if spec.get("vision"):
+            # SGLang leaves images off for some vision-language checkpoints, such as
+            # Gemma 3 and Llama 4, unless asked.
+            args += ["--enable-multimodal"]
         if card.get("adapters"):
             args += ["--enable-lora", "--lora-paths"]
             args += [
@@ -783,6 +791,15 @@ def read_json(path):
     return value if isinstance(value, dict) else None
 
 
+def reads_images(card, weights):
+    """Whether a text generation checkpoint takes images: it has a vision encoder.
+
+    A GGUF leaves its vision tower in an mmproj file, which SGLang doesn't load."""
+    return card.get("quantization") != "gguf" and cards.vision(
+        read_json(weights / "config.json")
+    )
+
+
 def checkpoint_kernel(spec, weights):
     """What kernel_args needs to choose an AWQ kernel for this launch."""
     card = spec.get("card") or {}
@@ -804,18 +821,124 @@ def checkpoint_kernel(spec, weights):
     }
 
 
+# Families whose workers answer /v1/audio/speech.
+SPEAKING = {"omni", "tts", "audio"}
+# Pipelines that answer /v1/audio/speech with a song: lyrics in `input`, the style in
+# `instructions`. They take no voice, language or speed.
+MUSIC = {"MiniMaxMusic3ForConditionalGeneration", "YuE2ForCausalLM"}
+# Bumped when speech_options() reports more, so a saved answer is read again.
+SPEECH_PROBE = 2
+# Reads a speech model's request options from its SGLang-Omni pipeline config, without
+# loading weights. Prints one line of JSON.
+SPEECH_OPTIONS = """
+import json, sys
+from sglang_omni.config.manager import ConfigManager
+config = ConfigManager.from_model_path(sys.argv[1]).config
+fields = config.supported_speech_fields
+custom = config.resolve_custom_voice_config()
+if custom:
+    voices = list(custom.speakers)
+elif config.supports_uploaded_voice_references():
+    voices = []
+else:
+    voices = None
+print(json.dumps({
+    "fields": None if fields is None else sorted(fields),
+    "voices": voices,
+    "architecture": type(config).architecture,
+}))
+"""
+
+
+def speech_options(spec, folder):
+    """What the Audio studio can send a speech model, or None if unknown.
+
+    `kind` is "music" for a model that makes songs, otherwise "speech".
+    `fields` are the request fields its pipeline takes, None for every field.
+    `voices` are the voices it names. An empty list means it speaks only in its
+    default voice or one uploaded to the server, as voice-cloning models do.
+    None means it names none and may take others. The answer is kept for the
+    runtime it came from, so a restart doesn't import SGLang-Omni again."""
+    environment = spec["environment"]["path"]
+    cache = folder / "speech.json"
+    saved = read_json(cache)
+    if (
+        saved
+        and saved.get("environment") == environment
+        and saved.get("probe") == SPEECH_PROBE
+    ):
+        return saved.get("options")
+    base = folder.parent.parent
+    env = native.environment(base)
+    env.update(HF_HUB_OFFLINE="1", CUDA_VISIBLE_DEVICES="")
+    python = (base / environment).resolve() / "bin/python"
+    try:
+        found = native.run(
+            [python, "-I", "-c", SPEECH_OPTIONS, folder / "weights"],
+            env,
+            "Speech options",
+            180,
+        )
+        options = json.loads(found.splitlines()[-1])
+    except native.Stopped:
+        raise
+    except (RuntimeError, ValueError, IndexError):
+        return None
+    if not isinstance(options, dict):
+        return None
+    names = (options.get(key) for key in ("fields", "voices"))
+    if not all(
+        value is None
+        or (isinstance(value, list) and all(isinstance(v, str) for v in value))
+        for value in names
+    ):
+        return None
+    options = {
+        "kind": "music" if options.get("architecture") in MUSIC else "speech",
+        "fields": options.get("fields"),
+        "voices": options.get("voices"),
+    }
+    native.write_record(
+        cache, {"environment": environment, "probe": SPEECH_PROBE, "options": options}
+    )
+    return options
+
+
 def launch(spec, folder, name):
     proc = None
     try:
-        if spec.get("card", {}).get("family") == "omni":
+        card = spec.get("card") or {}
+        if cards.canonical(card.get("family")) in cards.OMNI:
             config_path = folder / "weights/config.json"
             config = (
                 json.loads(config_path.read_text()) if config_path.is_file() else {}
             )
-            spec["omni_text_only"] = (
-                config.get("model_type") == "qwen3_omni_moe"
-                and config.get("enable_audio_output") is False
+            if card.get("family") == "omni":
+                spec["omni_text_only"] = (
+                    config.get("model_type") == "qwen3_omni_moe"
+                    and config.get("enable_audio_output") is False
+                )
+            # Drama 3 ships the S2-Pro codec its vocoder and preprocessing load.
+            # SGLang-Omni otherwise fetches that same file from fishaudio/s2-pro,
+            # which a worker can't do offline.
+            spec["omni_codec"] = (
+                config.get("model_type") == "fish_omni"
+                and (folder / "weights/codec.pth").is_file()
             )
+            spec.pop("speech", None)
+            if (
+                cards.canonical(card.get("family")) in SPEAKING
+                and not spec.get("omni_text_only")
+                and spec.get("environment")
+            ):
+                options = speech_options(spec, folder)
+                if options:
+                    spec["speech"] = options
+        if (
+            spec.get("profile") == "card"
+            and cards.canonical(card.get("family")) == "llm"
+        ):
+            spec["vision"] = reads_images(card, folder / "weights")
         checkpoint = checkpoint_kernel(spec, folder / "weights")
         # A server must not start without the cleanup below.
         with native.shielded():
@@ -1089,6 +1212,7 @@ def worker(action, spec, base):
                 if isinstance(config, dict) and config:
                     result.update(diagnostics.architecture(config))
                     if filename == "config.json":
+                        result["vision"] = cards.vision(config)
                         result["drafts"] = cards.builtin_drafts(
                             config,
                             result["model_folders"],

@@ -28,7 +28,7 @@ Each listener runs every request on a thread of its own, up to `request_threads`
 Optional timing settings, in milliseconds:
 
 - `peer_timeout_ms`, default 5000: a peer shows as offline when it has not completed a sync for this long. Peers sync independently about four times a second, and each sync can take up to 3 seconds, so keep this above 3500. Requests that fail against a peer mark it offline at once.
-- `inference_timeout_ms`, default 600000: how long a non-streaming inference or gateway request waits for the worker to respond. Image, video and audio requests always get at least 10 minutes.
+- `inference_timeout_ms`, default 600000: how long a non-streaming inference or gateway request waits for the worker to respond. Image, video and audio requests always get at least 10 minutes, and songs from music models at least an hour, since those models reply only once the whole song is made.
 - `stream_idle_timeout_ms`, default 120000: a streamed response ends with an error after this long without data. There is no limit on total stream length.
 - `event_keep_ms`, default 3600000: once every enrolled peer has a replicated event, it is deleted after this long. The newest event from each peer is always kept.
 - `event_retention_ms`, default 604800000 (7 days): events older than this are deleted even if a peer hasn't received them. Set 0 to keep them until every peer has them.
@@ -140,8 +140,10 @@ Which packages an install gets:
 - **SGLang 1.0.0 on ARM64 with CUDA 13:** `scripts/locks/sglang-1.0.0-aarch64-cuda13.txt` holds exact versions, stable releases only, validated with GPT-OSS-120B on DGX Spark. An install that would add a package or change a version fails.
 - **Other platforms and engines of a release with a recorded index time** (16 December 2026 for 1.0.0), such as x86_64 or Diffusion, resolve against the package index as it stood then. Peers that install at different times still get the same versions.
 - **SGLang Omni, and releases without a recorded time,** resolve the newest compatible versions at install time, so peers that install at different times can still differ.
+- **SGLang Omni** adds its `fishaudio` extra, the DAC codec that Fish Audio's Drama 3 and S2 Pro load, after the plain install. The extra's descript-audiotools 0.7.2 caps protobuf below 3.20, which SGLang 1.0.0's protobuf>=6.33.5 rules out, so protobuf stays at the version the plain install chose.
+- **SGLang Omni on ARM64** leaves out pynini, which nemo-text-processing and dots.tts require. pynini publishes x86_64 wheels only and would otherwise compile against OpenFst, which hosts rarely have. Without it, Zonos2 and Ming-Omni skip text normalization, and dots.tts models can't load.
 
-A prerelease is installed only when a requirement names one, or when a package has no other release. `ready.json`, and the worker's `environment` in status, show the `lock`, the lock file's `lock_sha256` and the `resolved_before` that applied. A peer reuses an environment only if it was installed under the same ones. It replaces an older environment, including one installed from an earlier edition of the lock, at its next deployment, which downloads the packages that changed. The helper uses uv from PATH when there is one. Give every peer the same uv version, or none.
+A prerelease is installed only when a requirement names one, or when a package has no other release. `ready.json`, and the worker's `environment` in status, show the `lock`, the lock file's `lock_sha256`, the `resolved_before`, the packages `left_out` and the `extras` that applied. A peer reuses an environment only if it was installed under the same ones. It replaces an older environment, including one installed from an earlier edition of the lock, at its next deployment, which downloads the packages that changed. The helper uses uv from PATH when there is one. Give every peer the same uv version, or none.
 
 | Deploy model → Installation | CLI value | Behavior |
 | --- | --- | --- |

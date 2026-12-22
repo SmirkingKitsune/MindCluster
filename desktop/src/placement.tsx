@@ -53,7 +53,7 @@ export function PlacementReview({
   check: () => void;
   apply: (choice: Candidate) => void;
 }) {
-  const tunable = card.family === "llm" || card.family === "vlm";
+  const tunable = card.family === "llm";
   const best = placement?.recommendation;
   const budget = checked ?? placement?.budget;
   return (

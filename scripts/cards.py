@@ -17,9 +17,10 @@ from pathlib import Path
 import native
 
 FAMILIES = {
-    "llm": "Large language models",
+    # Text and vision-language models. Whether one reads images comes from its
+    # checkpoint: see vision().
+    "llm": "Text generation models",
     "diffusion-language": "Diffusion language models",
-    "vlm": "Vision-language models",
     "diffusion-media": "Diffusion media models",
     "omni": "Omni multimodal models",
     "tts": "Text-to-speech",
@@ -32,6 +33,9 @@ FAMILIES = {
     "draft": "Speculative draft models",
     "lora": "LoRA adapters",
 }
+# Families that were folded into another. Saved cards and deployments keep the old
+# name until they're saved again, and are read as the new one.
+ALIASES = {"vlm": "llm"}
 OMNI = {"omni", "tts", "asr", "audio"}
 AUXILIARY = {"draft", "lora"}
 SPECIAL = OMNI | {"diffusion-media"}
@@ -102,6 +106,30 @@ def check(value, message):
         raise ValueError(message)
 
 
+def canonical(family):
+    """A family's current name: a vision-language card is a text generation card."""
+    return ALIASES.get(family, family)
+
+
+def current(card):
+    """A saved card as this version reads it, without rewriting the saved copy."""
+    if not isinstance(card, dict) or card.get("family") not in ALIASES:
+        return card
+    return {**card, "family": canonical(card["family"])}
+
+
+def vision(config):
+    """Whether a checkpoint reads images, from its config.json.
+
+    Like SGLang, this keys on the vision tower: several configs keep a null
+    vision_config, and a checkpoint can declare itself text only."""
+    return (
+        isinstance(config, dict)
+        and isinstance(config.get("vision_config"), dict)
+        and not config.get("language_model_only")
+    )
+
+
 def source(data):
     repo, revision = data.get("repo", ""), data.get("revision", "main")
     check(
@@ -142,7 +170,7 @@ def validate(data):
         card[key] = data[key].strip()
     check(re.fullmatch(IDENTIFIER, card["id"]), "Invalid card ID")
     check(0 < len(card["name"]) <= 128, "Enter a card name up to 128 characters")
-    family = card["family"]
+    family = card["family"] = canonical(card["family"])
     check(family in FAMILIES, "Unknown model family")
     quant = data.get("quantization", "auto")
     impl = data.get("implementation", "auto")
@@ -189,7 +217,7 @@ def validate(data):
     if family in AUXILIARY and folder(data.get("folder", "")):
         # An adapter or draft that is one of several in its repository.
         card["folder"] = data["folder"]
-    if family in ("llm", "vlm"):
+    if family == "llm":
         adapters = data.get("adapters", [])
         check(
             isinstance(adapters, list)
@@ -210,11 +238,11 @@ def validate(data):
         default = data.get("default_adapter", "")
         check(default == "" or default in adapters, "Default adapter must be selected")
         card["default_adapter"] = default
-    if family in ("llm", "vlm") and data.get("draft"):
+    if family == "llm" and data.get("draft"):
         check(isinstance(data["draft"], str), "Invalid draft ID")
         card["draft"] = data["draft"]
     builtin = data.get("builtin_draft")
-    if family in ("llm", "vlm") and builtin:
+    if family == "llm" and builtin:
         check(
             isinstance(builtin, dict)
             and builtin.get("algorithm") in BUILTIN_ALGORITHMS
@@ -485,15 +513,17 @@ def catalog(base, request):
         if action == "save":
             card = validate(request["card"])
             key = card["id"]
+            # The app sees saved cards as current() reads them.
             check(
-                library.get(key) == request.get("previous"),
+                current(library.get(key)) == current(request.get("previous")),
                 "Card already exists or has changed. Reload the library.",
             )
             library[key] = card
         elif action == "delete":
             key = request["id"]
             check(
-                key in library and library[key] == request.get("previous"),
+                key in library
+                and current(library[key]) == current(request.get("previous")),
                 "Card changed. Reload the library.",
             )
             del library[key]
@@ -501,10 +531,10 @@ def catalog(base, request):
             check(request["id"] in library, "Card no longer exists")
             if "card" in request:
                 check(
-                    library[request["id"]] == request["card"],
+                    current(library[request["id"]]) == current(request["card"]),
                     "Card changed. Reopen the library before continuing.",
                 )
-            return resolve(library[request["id"]], library)
+            return resolve(current(library[request["id"]]), library)
         else:
             check(action == "list", "Unknown library operation")
         if action != "list":
@@ -534,7 +564,9 @@ def catalog(base, request):
             "cache": cache,
             "cached_bytes": cached_bytes,
             "downloads": downloads,
-            "cards": list(library.values()),
+            # A card saved as vision-language stays so in cards.json until it's
+            # saved again, so an earlier version can still read the library.
+            "cards": [current(card) for card in library.values()],
             "families": FAMILIES,
             "examples": json.loads(examples.read_text()),
             "authenticated": bool(os.getenv("HF_TOKEN")),

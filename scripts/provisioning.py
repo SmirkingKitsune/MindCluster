@@ -13,7 +13,7 @@ import native
 
 MIB = 1024**2
 PRESETS = {"throughput": (8192, 16), "latency": (8192, 4), "memory": (4096, 2)}
-TUNABLE = {"llm", "vlm"}
+TUNABLE = {"llm"}
 WEIGHTS = (".safetensors", ".gguf", ".bin", ".pt", ".pth", ".onnx")
 
 

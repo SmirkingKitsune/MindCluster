@@ -879,11 +879,14 @@ J Cluster::generate(J r, const Sink &emit, bool extraction) {
         }
     }
 }
-WireReply Cluster::forward_to(const string &node, GatewayCall call, const WireSink &stream) {
+WireReply Cluster::forward_to(const string &node, GatewayCall call, const WireSink &stream,
+                              const J &worker) {
     if (node == c.id)
         return scheduler.forward(std::move(call), stream);
     auto peer = client(node);
-    peer.timeout = std::max(c.response_timeout, 600000L) + 10000;
+    // The peer applies the same deadline to its worker. The margin lets its error
+    // arrive before this side gives up.
+    peer.timeout = gateway_deadline(call.path, worker, c.response_timeout) + 10000;
     peer.idle = c.idle_timeout + 10000;
     peer.headers = {{"X-MC-Method", call.method},
                     {"X-MC-Path", call.path},
@@ -974,6 +977,8 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
         intelligence.load_on_demand(nodes, alias, compatible);
     }
     bool named = false;
+    // Why the named model can't take this call, when it serves the endpoint.
+    string refusal;
     for (auto &peer : nodes) {
         if (!peer.value("online", false) || !peer.value("gateway", false) ||
             !peer.contains("workers")) {
@@ -985,6 +990,8 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
             bool matching_name = alias.empty() || it.key() == alias;
             named |= matching_name;
             if (!matching_name || !compatible(it.value())) {
+                if (matching_name && !alias.empty() && refusal.empty())
+                    refusal = gateway_refusal(it.value(), call);
                 it = workers.erase(it);
                 continue;
             }
@@ -1002,7 +1009,8 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
     } else if (named && std::none_of(nodes.begin(), nodes.end(), [&](const J &peer) {
                    return peer.value("online", false) && peer.at("workers").contains(alias);
                })) {
-        throw Error(400, "unsupported_model", "Model does not support this endpoint or adapter");
+        throw Error(400, "unsupported_model",
+                    refusal.empty() ? "Model does not support this endpoint or adapter" : refusal);
     }
 
     bool video = call.path == "/v1/videos";
@@ -1045,7 +1053,8 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
             stream(status, headers, bytes);
         };
         try {
-            auto response = forward_to(node, call, !video && stream ? relay : WireSink{});
+            auto response = forward_to(node, call, !video && stream ? relay : WireSink{},
+                                       nodes.at(node).at("workers").at(alias));
             if (video && good(response.status)) {
                 auto data = J::parse(response.bytes, nullptr, false);
                 require(data.is_object() && data.contains("id") && data.at("id").is_string(),

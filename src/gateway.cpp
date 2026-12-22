@@ -16,7 +16,7 @@ struct Endpoint {
 };
 const Endpoint endpoints[] = {
     {"/v1/chat/completions",
-     {"llm", "vlm", "omni", "audio"},
+     {"llm", "omni", "audio"},
      {"model",
       "messages",
       "stream",
@@ -48,7 +48,7 @@ const Endpoint endpoints[] = {
       "n", "echo", "best_of", "presence_penalty", "frequency_penalty", "seed", "logprobs",
       "logit_bias", "user"}},
     {"/generate",
-     {"llm", "vlm", "diffusion-language"},
+     {"llm", "diffusion-language"},
      {"model", "text", "input_ids", "sampling_params", "stream", "return_logprob"},
      {},
      false,
@@ -74,7 +74,8 @@ const Endpoint endpoints[] = {
      {"input_reference", "video_reference"}},
     {"/v1/audio/speech",
      {"tts", "omni", "audio"},
-     {"model", "input", "voice", "language", "instructions", "speed", "response_format", "stream"}},
+     {"model", "input", "voice", "language", "instructions", "speed", "response_format", "stream",
+      "seed"}},
     {"/v1/audio/transcriptions",
      {"asr", "omni", "audio"},
      {"model", "language", "prompt", "temperature", "response_format", "stream",
@@ -96,9 +97,28 @@ const Endpoint *endpoint(const string &path) {
             return &record;
     return nullptr;
 }
-string family(const J &worker) {
+// The family a worker was deployed with. Vision-language models had a family of their
+// own, "vlm", before vision was read from the checkpoint, and records made then keep it.
+string declared_family(const J &worker) {
     return worker.value("card", J::object())
         .value("family", worker.value("family", worker.value("chat_capable", true) ? "llm" : ""));
+}
+string family(const J &worker) {
+    auto name = declared_family(worker);
+    return name == "vlm" ? "llm" : name;
+}
+// A text generation worker reads images when its checkpoint has a vision encoder, which
+// the worker helper records as `vision` at launch.
+bool reads_images(const J &worker) {
+    auto name = declared_family(worker);
+    if (name == "omni")
+        return true;
+    auto vision = worker.find("vision");
+    return vision != worker.end() && vision->is_boolean() ? vision->get<bool>() : name == "vlm";
+}
+bool reads_audio(const J &worker) {
+    auto name = family(worker);
+    return name == "omni" || name == "audio";
 }
 string trim(std::string_view value) {
     auto start = value.find_first_not_of(" \t");
@@ -196,7 +216,8 @@ bool data_image(std::string_view url) {
             return base64_data(url.substr(std::string_view(prefix).size()));
     return false;
 }
-void validate_messages(const J &q, const string &family_name = "") {
+// Without a worker, checks only the request's own form.
+void validate_messages(const J &q, const J *worker = nullptr) {
     if (!q.contains("messages"))
         return;
     require(q.at("messages").is_array(), "Expected messages array");
@@ -217,16 +238,16 @@ void validate_messages(const J &q, const string &family_name = "") {
                         (image.size() == 1 || (image.size() == 2 && image.contains("detail"))) &&
                         data_image(image.at("url").get<string>()),
                     "Use an inline base64 image for vision requests");
-                require(family_name.empty() || family_name == "vlm" || family_name == "omni",
-                        "Choose a vision-capable model", "unsupported_model");
+                require(!worker || reads_images(*worker), "Choose a vision-capable model",
+                        "unsupported_model");
             } else if (type == "input_audio") {
                 const auto &audio = part.at("input_audio");
                 require(part.size() == 2 && audio.is_object() && audio.size() == 2 &&
                             base64_data(audio.at("data").get_ref<const string &>()) &&
                             (audio.at("format") == "wav" || audio.at("format") == "mp3"),
                         "Use inline input_audio data");
-                require(family_name.empty() || family_name == "omni" || family_name == "audio",
-                        "Choose an audio-capable model", "unsupported_model");
+                require(!worker || reads_audio(*worker), "Choose an audio-capable model",
+                        "unsupported_model");
             } else
                 require(type == "text" && part.size() == 2 && part.at("text").is_string(),
                         "Unsupported chat content type");
@@ -246,12 +267,12 @@ void validate_voice(const J &options) {
                     voice->get_ref<const string &>().find_first_of("/\\:\r\n") == string::npos,
                 "Provide a voice name");
 }
-J validate_json(const Endpoint &route, J q, const string &family_name = "") {
+J validate_json(const Endpoint &route, J q, const J *worker = nullptr) {
     require(q.is_object() && !route.multipart_only, "This endpoint requires multipart form data");
     for (const auto &[key, value] : q.items())
         require(route.fields.contains(key), "Unsupported field: " + key);
     if (route.path == "/v1/chat/completions") {
-        validate_messages(q, family_name);
+        validate_messages(q, worker);
         require(!q.contains("store") || q["store"].is_null() || q["store"] == false,
                 "Use Responses for managed storage");
         // The gateway does not persist chat completions. Some worker versions don't accept store.
@@ -265,8 +286,12 @@ J validate_json(const Endpoint &route, J q, const string &family_name = "") {
             validate_voice(*it);
         }
     }
-    if (route.path == "/v1/audio/speech")
+    if (route.path == "/v1/audio/speech") {
         validate_voice(q);
+        // Music models take a seed to repeat or vary a take.
+        if (auto seed = q.find("seed"); seed != q.end() && !seed->is_null())
+            require(seed->is_number_unsigned(), "seed must be a whole number of 0 or more");
+    }
     for (auto key : {"input", "text", "query", "documents", "items", "prompt"})
         if (q.contains(key))
             require(media_text(q.at(key)), "Expected text or tokens in " + string(key));
@@ -291,6 +316,19 @@ bool valid_method(const Endpoint &route, const string &path, const string &metho
 bool model_alias(const string &name) {
     static const std::regex pattern("[A-Za-z0-9][A-Za-z0-9_.-]{0,95}");
     return std::regex_match(name, pattern);
+}
+long gateway_deadline(const string &path, const J &worker, long configured) {
+    long deadline = configured;
+    if (path.starts_with("/v1/images/") || path.starts_with("/v1/videos") ||
+        path.starts_with("/v1/audio/"))
+        deadline = std::max(deadline, 600000L);
+    // A music model answers only once the whole song is made, which can take much
+    // longer than the song: a 6 minute MiniMax Music 3 song takes about 40 on a GB10.
+    auto speech = worker.find("speech");
+    if (path == "/v1/audio/speech" && speech != worker.end() && speech->is_object() &&
+        speech->value("kind", "") == "music")
+        deadline = std::max(deadline, 3600000L);
+    return deadline;
 }
 bool video_id(const string &id) {
     return model_alias(id) && id != "." && id != "..";
@@ -317,10 +355,17 @@ bool supports_gateway(const J &worker, const string &path) {
            !(route->path.starts_with("/v1/images/") && kind == "video");
 }
 bool supports_gateway(const J &worker, const GatewayCall &call) {
-    auto type = family(worker);
-    return supports_gateway(worker, call.path) &&
-           (!call.vision || type == "vlm" || type == "omni") &&
-           (!call.audio || type == "audio" || type == "omni");
+    return supports_gateway(worker, call.path) && (!call.vision || reads_images(worker)) &&
+           (!call.audio || reads_audio(worker));
+}
+string gateway_refusal(const J &worker, const GatewayCall &call) {
+    if (!supports_gateway(worker, call.path))
+        return "";
+    if (call.vision && !reads_images(worker))
+        return "Choose a vision-capable model";
+    if (call.audio && !reads_audio(worker))
+        return "Choose an audio-capable model";
+    return "";
 }
 J gateway_endpoints(const J &worker) {
     J out = J::array();
@@ -401,7 +446,7 @@ void gateway_payload(GatewayCall &call, const J &worker) {
         }
     } else {
         auto type = family(worker);
-        auto q = validate_json(*route, J::parse(call.bytes), type);
+        auto q = validate_json(*route, J::parse(call.bytes), &worker);
         if (worker.value("omni_text_only", false) && q.contains("modalities")) {
             const auto &modalities = q.at("modalities");
             require(modalities.is_null() ||
@@ -414,7 +459,7 @@ void gateway_payload(GatewayCall &call, const J &worker) {
             q["model"] = model;
         else
             q.erase("model");
-        if (type == "llm" || type == "vlm" || type == "diffusion-language")
+        if (type == "llm" || type == "diffusion-language")
             q["cache_salt"] = call.cache_salt;
         call.bytes = q.dump();
     }

@@ -1,19 +1,6 @@
 .home {
-  --map-text: #245e87;
-  --map-vision: #705397;
-  --map-audio: #9a542c;
-  --map-retrieval: #276d60;
-  --map-cluster: #545f70;
   max-width: 1300px;
   margin-inline: auto;
-}
-
-[data-theme="dark"] .home {
-  --map-text: #89c7f2;
-  --map-vision: #c7acf2;
-  --map-audio: #f0af84;
-  --map-retrieval: #8bd6c3;
-  --map-cluster: #bdc9d9;
 }
 
 .home-header h1 {
@@ -48,7 +35,7 @@
 .home-diagram svg {
   display: block;
   width: 100%;
-  max-width: 575px;
+  max-width: 600px;
   color: var(--ink);
 }
 
@@ -61,11 +48,20 @@
 }
 
 .home-hub {
-  fill: var(--bg-000);
-  stroke: var(--line);
+  cursor: pointer;
 }
 
-.home-hub-label {
+.home-hub circle {
+  fill: var(--bg-000);
+  stroke: var(--line);
+  transition: stroke var(--dur-fast);
+}
+
+.home-hub:hover circle {
+  stroke: var(--line-strong);
+}
+
+.home-hub text {
   fill: var(--ink);
   font-size: 18px;
   font-weight: 650;
@@ -85,8 +81,13 @@
     stroke var(--dur-fast);
 }
 
-.home-sector-category > path {
+.home-sector-studio > path {
   fill: color-mix(in srgb, var(--map-accent) 14%, var(--bg-100));
+}
+
+/* Planned studios and branches keep their color, with a broken outline. */
+.home-sector[data-planned="true"] > path {
+  stroke-dasharray: 4 3;
 }
 
 .home-sector:hover > path,
@@ -105,6 +106,28 @@
   font-weight: 650;
 }
 
+.home-sector .home-flow {
+  fill: var(--ink-muted);
+  font-size: 10.5px;
+  font-weight: 450;
+}
+
+/* The selected studio's branches swing out from it, in answer to the click. */
+.home-sector-branch {
+  transform-box: view-box;
+  /* The ring's center, as in home.tsx. */
+  transform-origin: 262px 262px;
+  animation: home-fan 180ms ease-out both;
+  animation-delay: calc(var(--i) * 30ms);
+}
+
+@keyframes home-fan {
+  from {
+    opacity: 0;
+    transform: rotate(-6deg);
+  }
+}
+
 .home-navigation {
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
@@ -112,12 +135,12 @@
   padding: var(--space-2);
 }
 
-.home-category + .home-category {
+.home-studio + .home-studio {
   border-top: 1px solid var(--line);
 }
 
-.home-category-button,
-.home-family-button,
+.home-studio-button,
+.home-branch-button,
 .home-destination {
   display: flex;
   align-items: center;
@@ -136,18 +159,18 @@
   cursor: pointer;
 }
 
-.home-category-button {
-  min-height: 51px;
+.home-studio-button {
+  min-height: 48px;
   padding: var(--space-2);
   font-weight: 650;
 }
 
-.home-category-button > span:nth-child(2),
-.home-family-button > span:first-child {
+.home-studio-button > span:nth-child(2),
+.home-branch-text {
   flex: 1;
 }
 
-.home-category-icon {
+.home-studio-icon {
   display: grid;
   place-items: center;
   width: 29px;
@@ -159,30 +182,71 @@
 }
 
 .home-navigation button:hover,
-.home-family-button[aria-pressed="true"],
-.home-family-button[aria-expanded="true"] {
+.home-branch-button[aria-expanded="true"] {
   background: var(--bg-200);
 }
 
-.home-families,
-.home-destinations {
-  list-style: none;
+.home-studio-body {
   margin: 0 0 var(--space-2) 22px;
   border-left: 1px solid var(--line);
-  padding: 0 0 0 var(--space-2);
+  padding-left: var(--space-2);
 }
 
-.home-family-button,
+.home-about {
+  margin: 0;
+  padding: var(--space-1) var(--space-2) var(--space-2);
+  color: var(--ink-muted);
+}
+
+.home-branches {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.home-branch-button {
+  padding: var(--space-1) var(--space-2);
+  min-height: 44px;
+}
+
+.home-branch-text {
+  display: grid;
+}
+
+.home-branch-name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.home-branch-flow {
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.home-arrow {
+  color: var(--map-accent);
+}
+
+.home-branch-detail {
+  margin: 0 0 var(--space-2) var(--space-2);
+  padding-left: var(--space-2);
+  border-left: 2px solid var(--map-accent);
+}
+
+.home-branch-detail p {
+  margin: var(--space-1) 0;
+  max-width: 60ch;
+}
+
 .home-destination {
   min-height: 36px;
-  padding: var(--space-1) var(--space-2);
-}
-
-.home-destinations {
-  margin: var(--space-1) 0 var(--space-2) var(--space-2);
+  padding: var(--space-1) 0;
 }
 
 button.home-destination {
+  width: auto;
+  justify-content: flex-start;
   font-weight: 650;
   color: var(--map-accent);
 }
@@ -191,6 +255,35 @@ button.home-destination {
   flex: none;
   color: var(--ink-muted);
   font-size: 11px;
+  font-weight: 450;
+}
+
+/* Set apart from the studios: it opens the cluster, not a studio. */
+.home-navigation .home-cluster {
+  --map-accent: var(--map-shape);
+  margin-top: var(--space-2);
+  border-top: 1px solid var(--line-strong);
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+}
+
+.home-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-sector-branch {
+    animation: none;
+  }
+
+  .home-sector > path,
+  .home-hub circle {
+    transition: none;
+  }
 }
 
 @media (max-width: 1050px) {

@@ -3,6 +3,7 @@ import { ArrowLeft, Plus, Search } from "lucide-react";
 import { call, plural, reason, type App, type ModelCard } from "./data";
 import { Button, Confirm, Working } from "./ui";
 import { AddModel } from "./card-add";
+import { studioFilter } from "./studios";
 import {
   ACTIVE,
   FAMILY_SHORT,
@@ -20,13 +21,12 @@ import {
   useJobs,
 } from "./lifecycle";
 
-// The Home map opens a family that groups several of the library's.
-const GROUPS: Record<string, string[]> = {
-  omni: ["omni", "audio", "asr", "tts"],
-  reward: ["reward", "decision"],
-};
+// Home opens the library on a studio branch, such as "audio/speak", to show
+// the families that can drive it.
 const inFamily = (filter: string, family: string) =>
-  !filter || family === filter || (GROUPS[filter] ?? []).includes(family);
+  !filter ||
+  family === filter ||
+  !!studioFilter(filter)?.families.includes(family);
 
 export function Library(
   app: App & { family?: string; openDownloads?: boolean; add?: boolean },
@@ -91,7 +91,7 @@ export function Library(
     return (
       <AddModel
         catalog={catalog}
-        family={selected}
+        family={studioFilter(selected)?.families[0] ?? selected}
         starter={adding.starter}
         back={() => {
           setAdding(false);
@@ -201,7 +201,11 @@ export function Library(
                   className="library-filter"
                   onClick={() => select(f)}
                 >
-                  {f ? (FAMILY_SHORT[f] ?? catalog.families[f]) : "All"}
+                  {f
+                    ? (FAMILY_SHORT[f] ??
+                      studioFilter(f)?.label ??
+                      catalog.families[f])
+                    : "All"}
                   <span>{n}</span>
                 </button>
               );
@@ -247,7 +251,9 @@ export function Library(
           <p>
             {text
               ? `No cards match “${query.trim()}”.`
-              : `No ${(FAMILY_SHORT[selected] ?? "").toLowerCase()} cards yet.`}
+              : studioFilter(selected)
+                ? `No cards for ${studioFilter(selected)!.label} yet.`
+                : `No ${(FAMILY_SHORT[selected] ?? "").toLowerCase()} cards yet.`}
           </p>
           <div className="row">
             <Button onClick={() => setAdding({})}>

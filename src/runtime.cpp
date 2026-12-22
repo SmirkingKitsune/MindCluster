@@ -262,6 +262,8 @@ Runtime::Runtime(const Config &cfg)
         valid(id);
         workers[id] = w;
         auto family = w.value("family", w.value("card", J::object()).value("family", ""));
+        // "vlm" is how vision-language workers were configured before they became
+        // text generation workers with `vision`.
         if (!family.empty() && !w.contains("chat_capable"))
             workers[id]["chat_capable"] = family == "llm" || family == "vlm";
         workers[id].update({{"external", true},
@@ -723,11 +725,14 @@ J Runtime::change(J spec) {
                 "Unsupported profile");
         spec.erase("engine");
         spec.erase("chat_capable");
+        // The worker helper reads it from the checkpoint at launch.
+        spec.erase("vision");
         if (profile == "card") {
             string family = card.at("family");
             spec["revision"] = card.at("revision");
             spec["card"] = card;
-            spec["chat_capable"] = family == "llm" || family == "vlm";
+            // The card is validated, so a vision-language card is "llm" by now.
+            spec["chat_capable"] = family == "llm";
             if (family == "diffusion-media")
                 spec["engine"] = "diffusion";
             if (family == "omni" || family == "tts" || family == "asr" || family == "audio")

@@ -410,11 +410,8 @@ WireReply Scheduler::forward(GatewayCall call, const WireSink &stream) {
     if (!call.range.empty())
         http.headers["Range"] = call.range;
     // A response may be streamed, so only its start is bounded by the deadline.
-    http.timeout = config.response_timeout;
+    http.timeout = gateway_deadline(call.path, worker, config.response_timeout);
     http.idle = config.idle_timeout;
-    if (call.path.starts_with("/v1/images/") || call.path.starts_with("/v1/videos") ||
-        call.path.starts_with("/v1/audio/"))
-        http.timeout = std::max(http.timeout, 600000L);
     auto start = std::chrono::steady_clock::now();
     auto observe = [&](int status) {
         if (admission) {

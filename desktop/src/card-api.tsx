@@ -1,5 +1,12 @@
 import { useEffect, useState } from "react";
-import { call, reason, type ModelCard, type Worker } from "./data";
+import {
+  call,
+  familyOf,
+  reason,
+  readsImages,
+  type ModelCard,
+  type Worker,
+} from "./data";
 import { Button, Copy, Field } from "./ui";
 
 type Example = {
@@ -15,6 +22,7 @@ function endpoints(
   card: ModelCard,
   model: string,
   mediaKind?: string,
+  vision?: boolean,
 ): Example[] {
   const speech: Example = {
     title: "Generate speech",
@@ -31,9 +39,8 @@ function endpoints(
     path: "/v1/audio/transcriptions",
     options: `-F 'model=${model}' -F 'file=@sample.wav' -F 'response_format=json'`,
   };
-  switch (card.family) {
+  switch (familyOf(card.family)) {
     case "llm":
-    case "vlm":
       return [
         {
           title: "Generate text",
@@ -45,33 +52,30 @@ function endpoints(
           },
         },
         {
-          title:
-            card.family === "vlm" ? "Describe an image" : "Chat completions",
+          title: vision ? "Describe an image" : "Chat completions",
           path: "/v1/chat/completions",
           payload: {
             model,
             messages: [
               {
                 role: "user",
-                content:
-                  card.family === "vlm"
-                    ? [
-                        { type: "text", text: "Describe this image." },
-                        {
-                          type: "image_url",
-                          image_url: {
-                            url: "data:image/jpeg;base64,BASE64_IMAGE",
-                          },
+                content: vision
+                  ? [
+                      { type: "text", text: "Describe this image." },
+                      {
+                        type: "image_url",
+                        image_url: {
+                          url: "data:image/jpeg;base64,BASE64_IMAGE",
                         },
-                      ]
-                    : "Explain tensor parallelism in one sentence.",
+                      },
+                    ]
+                  : "Explain tensor parallelism in one sentence.",
               },
             ],
           },
-          description:
-            card.family === "vlm"
-              ? "Replace BASE64_IMAGE with the base64 contents of a JPEG."
-              : undefined,
+          description: vision
+            ? "Replace BASE64_IMAGE with the base64 contents of a JPEG."
+            : undefined,
         },
         { title: "Find serving aliases", path: "/v1/models" },
       ];
@@ -218,6 +222,8 @@ export function CardAPI(props: {
   card: ModelCard;
   worker?: Worker;
   port: number;
+  // Whether the card's checkpoint reads images, before it's deployed.
+  vision?: boolean;
 }) {
   return <CardAPIWorker key={props.worker?.id} {...props} />;
 }
@@ -226,10 +232,12 @@ function CardAPIWorker({
   card,
   worker,
   port,
+  vision,
 }: {
   card: ModelCard;
   worker?: Worker;
   port: number;
+  vision?: boolean;
 }) {
   const base = `http://127.0.0.1:${port}`;
   const [selectedAlias, selectAlias] = useState("");
@@ -238,6 +246,7 @@ function CardAPIWorker({
     card,
     model,
     worker?.media_kind ?? worker?.card?.media_kind,
+    worker ? readsImages(worker) : vision,
   ).filter(
     ({ path }) => !worker?.omni_text_only || !path.startsWith("/v1/audio/"),
   );

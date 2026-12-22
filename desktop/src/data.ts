@@ -33,7 +33,8 @@ export type View =
   | "Agents"
   | "Memory"
   | "Settings"
-  | "Deploy";
+  | "Deploy"
+  | "Audio";
 export type ModelCard = {
   id: string;
   name: string;
@@ -59,6 +60,7 @@ export type ModelCard = {
   media_kind?: "auto" | "image" | "video";
   parts?: Record<string, ModelCard>;
 };
+export { familyOf, readsImages } from "./families";
 export const omniFamily = (family: string) =>
   ["omni", "audio", "tts", "asr"].includes(family);
 export const specialFamily = (family: string) =>
@@ -74,6 +76,8 @@ export type Preset = {
   downloads?: boolean;
   // Library opens Add a model.
   add?: boolean;
+  // A studio opens on this branch.
+  branch?: string;
 };
 export type App = {
   run: (method: string, data?: Data) => Promise<any>;
