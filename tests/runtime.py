@@ -195,7 +195,8 @@ assert native.keyed(root, [root / "bin/python", "-I", lora]) == [
 diffusion = [root / "bin/sglang", "serve", "--model-type", "diffusion"]
 assert native.keyed(root, diffusion) == [*python, "guard", *diffusion]
 
-# serve.py refuses requests without the key, except health, readiness and metrics.
+# serve.py refuses requests without the key, except health, readiness, liveness and
+# metrics. SGLang Diffusion checks its own /liveness without a key before warming up.
 import asyncio
 import serve
 
@@ -225,6 +226,7 @@ def answer(path, key=None, kind="http", target=None):
 assert answer("/v1/models") == 401 and answer("/v1/models", "wrong") == 401
 assert answer("/v1/models", "secret") == 200
 assert answer("/health") == answer("/health_generate") == answer("/metrics") == 200
+assert answer("/liveness") == answer("/ready") == 200
 assert answer("/v1/realtime", kind="websocket") == "websocket.close"
 assert answer("/v1/realtime", "secret", kind="websocket") == 200
 

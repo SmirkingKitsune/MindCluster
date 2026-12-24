@@ -8,9 +8,6 @@ import {
   type ReactNode,
 } from "react";
 import {
-  ArrowLeft,
-  ArrowUpRight,
-  Dices,
   FileAudio,
   Mic,
   Pause,
@@ -23,7 +20,17 @@ import {
 } from "lucide-react";
 import { call, poll, reason, type App } from "./data";
 import { Button, Copy, Field, Working } from "./ui";
-import { STUDIOS, branchKey, soundOf, type Branch } from "./studios";
+import { STUDIOS, soundOf } from "./studios";
+import {
+  ModelPicker,
+  Planned,
+  SeedField,
+  StudioHead,
+  brief,
+  seedFrom,
+  useChosen,
+  type Model,
+} from "./studio-kit";
 import {
   area,
   clock,
@@ -35,7 +42,6 @@ import {
   timecode,
   type Envelope,
 } from "./wave";
-import "./studio.css";
 import "./audio.css";
 
 const studio = STUDIOS.find((s) => s.id === "audio")!;
@@ -72,21 +78,6 @@ const LANGUAGES = [
 const SECTIONS = ["intro", "verse", "pre-chorus", "chorus", "bridge", "outro"];
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
-// What a speech model takes, read from its pipeline at launch. kind: "music" for
-// a model that makes songs. fields: the request fields it accepts, null for all.
-// voices: the voices it names; empty when it speaks only in its default voice or
-// an uploaded one; null when it names none.
-type Speech = {
-  kind?: string;
-  fields: string[] | null;
-  voices: string[] | null;
-};
-type Model = {
-  id: string;
-  endpoints: string[];
-  availability: string;
-  speech?: Speech;
-};
 // A clip the studio holds: its bytes for upload, a URL to play, and its shape.
 type Sound = {
   url: string;
@@ -145,10 +136,6 @@ async function sound(
   }
 }
 
-// A list item's name: the start of what was said.
-const brief = (text: string) =>
-  text.length > 80 ? text.slice(0, 79).trimEnd() + "…" : text;
-
 // A file name from the start of what was said.
 const fileName = (text: string, otherwise = "speech") =>
   (text
@@ -157,10 +144,6 @@ const fileName = (text: string, otherwise = "speech") =>
     .replace(/^-|-$/g, "")
     .slice(0, 40)
     .replace(/-$/, "") || otherwise) + ".wav";
-
-// Music models make the same song for the same seed, so Compose picks a new one
-// unless asked to repeat a take. Kept within what JSON numbers carry exactly.
-const randomSeed = () => Math.floor(Math.random() * 2 ** 31);
 
 export function AudioStudio({
   go,
@@ -214,46 +197,8 @@ export function AudioStudio({
   const shown = (id: string) => active && branch === id;
 
   return (
-    <div className="page audio">
-      <header className="audio-head stack tight">
-        <Button
-          variant="ghost"
-          className="audio-back"
-          onClick={() => go("Home")}
-        >
-          <ArrowLeft size={15} />
-          Studios
-        </Button>
-        <h1 className="display">Audio</h1>
-        <p className="muted">{studio.about}</p>
-      </header>
-      <nav className="audio-branches" aria-label="Audio branches">
-        {studio.branches.map((b) => (
-          <button
-            key={b.id}
-            type="button"
-            className="audio-branch"
-            aria-current={b.id === branch ? "page" : undefined}
-            aria-describedby={`audio-${b.id}-flow`}
-            onClick={() => setBranch(b.id)}
-          >
-            <span className="audio-branch-name">{b.label}</span>
-            <span
-              className="audio-branch-flow"
-              id={`audio-${b.id}-flow`}
-              aria-hidden="true"
-            >
-              {b.view ? (
-                <>
-                  {b.input} <span className="audio-arrow">→</span> {b.output}
-                </>
-              ) : (
-                <>Planned</>
-              )}
-            </span>
-          </button>
-        ))}
-      </nav>
+    <div className="page studio audio">
+      <StudioHead studio={studio} branch={branch} choose={setBranch} go={go} />
       <datalist id="audio-languages">
         {LANGUAGES.map((l) => (
           <option key={l} value={l} />
@@ -306,47 +251,16 @@ export function AudioStudio({
           }}
         />
       </div>
-      {!open.view && <Planned branch={open} go={go} />}
+      {!open.view && <Planned studio={studio} branch={open} go={go} />}
     </div>
   );
 }
 
-function Planned({ branch, go }: { branch: Branch; go: App["go"] }) {
-  return (
-    <section className="audio-planned stack">
-      <h2 className="title">{branch.label} is planned</h2>
-      <p>{branch.about}</p>
-      <div>
-        <Button
-          onClick={() => go("Library", { family: branchKey(studio, branch) })}
-        >
-          Model cards
-          <ArrowUpRight size={15} />
-        </Button>
-      </div>
-    </section>
-  );
-}
-
-// The models the gateway serves for a branch, ready ones first. Speak and Compose
-// share an endpoint, and each takes the models that make its kind of sound.
-function useModels(models: Model[] | undefined, branch: string) {
-  const sound = studio.branches.find((b) => b.id === branch)?.sound;
-  const fit = (models ?? []).filter(
-    (m) =>
-      m.endpoints.includes(ENDPOINT[branch]) &&
-      (!sound || soundOf(m) === sound),
-  );
-  const rank = (m: Model) => (m.availability === "ready" ? 0 : 1);
-  return fit.sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id));
-}
-
-function ModelPicker({
-  models,
+// The models the gateway routes a branch to. Speak and Compose share an endpoint,
+// and each takes the models that make its kind of sound.
+function Picker({
   branch,
-  value,
-  set,
-  go,
+  ...rest
 }: {
   models: Model[] | undefined;
   branch: string;
@@ -354,51 +268,16 @@ function ModelPicker({
   set: (id: string) => void;
   go: App["go"];
 }) {
-  const fit = useModels(models, branch);
-  const chosen = fit.some((m) => m.id === value) ? value : (fit[0]?.id ?? "");
-  useEffect(() => {
-    if (chosen !== value) set(chosen);
-  }, [chosen, value]);
-  if (!models) return <Working>Finding models</Working>;
-  if (!fit.length)
-    return (
-      <div className="audio-empty stack">
-        <p>{EMPTY[branch]}</p>
-        <div>
-          <Button onClick={() => go("Library", { family: `audio/${branch}` })}>
-            Model cards
-            <ArrowUpRight size={15} />
-          </Button>
-        </div>
-      </div>
-    );
+  const sound = studio.branches.find((b) => b.id === branch)?.sound;
   return (
-    <Field label="Model">
-      <select
-        className="in"
-        value={chosen}
-        onChange={(e) => set(e.target.value)}
-      >
-        {fit.map((m) => (
-          <option key={m.id} value={m.id}>
-            {m.id}
-            {m.availability === "sleeping"
-              ? " (asleep, wakes when used)"
-              : m.availability === "loading"
-                ? " (loading)"
-                : ""}
-          </option>
-        ))}
-      </select>
-    </Field>
+    <ModelPicker
+      {...rest}
+      endpoint={ENDPOINT[branch]}
+      fits={(m) => !sound || soundOf(m) === sound}
+      empty={EMPTY[branch]}
+      library={`audio/${branch}`}
+    />
   );
-}
-
-// The take an output panel shows: the chosen one, else the newest.
-function useChosen<T extends { id: string }>(takes: T[]) {
-  const [chosen, choose] = useState("");
-  const current = takes.find((t) => t.id === chosen) ?? takes[0];
-  return [current, choose] as const;
 }
 
 function Speak({
@@ -470,7 +349,7 @@ function Speak({
   return (
     <div className="audio-layout">
       <form className="audio-input stack wide" onSubmit={speak}>
-        <ModelPicker
+        <Picker
           models={models}
           branch="speak"
           value={model}
@@ -531,7 +410,7 @@ function Speak({
           </div>
         )}
         {takes("voice") && named?.length === 0 && (
-          <p className="audio-note muted">
+          <p className="studio-note muted">
             This model speaks in its default voice. It can also copy a voice
             from a recording, which Speak doesn’t offer yet.
           </p>
@@ -562,7 +441,7 @@ function Speak({
                 onChange={(e) => setInstructions(e.target.value)}
               />
             </Field>
-            <span className="audio-note muted" id="audio-instructions-note">
+            <span className="studio-note muted" id="audio-instructions-note">
               Only some models follow this.
             </span>
           </div>
@@ -583,7 +462,7 @@ function Speak({
           {busy ? (
             <Working>Waiting for the model</Working>
           ) : (
-            <span className="audio-note muted">
+            <span className="studio-note muted">
               <kbd>Ctrl</kbd> <kbd>Enter</kbd>
             </span>
           )}
@@ -705,13 +584,7 @@ function Compose({
     try {
       const sung = lyrics.trim();
       const styled = style.trim();
-      const take = !seeded
-        ? undefined
-        : seed.trim()
-          ? Number(seed)
-          : randomSeed();
-      if (take !== undefined && !(Number.isSafeInteger(take) && take >= 0))
-        throw Error("The seed must be a whole number of 0 or more.");
+      const take = seeded ? seedFrom(seed) : undefined;
       // The speech route carries songs: lyrics as the input, the style as the
       // instructions.
       const reply = await call("speech", {
@@ -740,7 +613,7 @@ function Compose({
   return (
     <div className="audio-layout">
       <form className="audio-input stack wide" onSubmit={compose}>
-        <ModelPicker
+        <Picker
           models={models}
           branch="compose"
           value={model}
@@ -787,37 +660,16 @@ function Compose({
               </button>
             ))}
           </div>
-          <span className="audio-note muted" id="audio-lyrics-note">
+          <span className="studio-note muted" id="audio-lyrics-note">
             Each section tag goes on its own line, above the lines it names.
           </span>
         </div>
         {seeded && (
-          <div className="stack tight">
-            <div className="audio-seed-row">
-              <Field label="Seed">
-                <input
-                  className="in audio-seed"
-                  type="number"
-                  min="0"
-                  step="1"
-                  value={seed}
-                  placeholder="New each time"
-                  aria-describedby="audio-seed-note"
-                  onChange={(e) => setSeed(e.target.value)}
-                />
-              </Field>
-              <Button
-                aria-label="Pick a seed"
-                title="Pick a seed"
-                onClick={() => setSeed(String(randomSeed()))}
-              >
-                <Dices size={15} />
-              </Button>
-            </div>
-            <span className="audio-note muted" id="audio-seed-note">
-              The same seed, style and lyrics make the same song.
-            </span>
-          </div>
+          <SeedField
+            value={seed}
+            set={setSeed}
+            note="The same seed, style and lyrics make the same song."
+          />
         )}
         {error && (
           <p className="bad" role="alert">
@@ -1041,7 +893,7 @@ function Transcribe({
   return (
     <div className="audio-layout">
       <form className="audio-input stack wide" onSubmit={transcribe}>
-        <ModelPicker
+        <Picker
           models={models}
           branch="transcribe"
           value={model}

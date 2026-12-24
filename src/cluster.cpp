@@ -917,6 +917,24 @@ WireReply video_response(WireReply reply, const string &id) {
     reply.bytes = video.dump();
     return reply;
 }
+// SGLang Diffusion names the file each image was saved to on the worker's host, and a
+// worker URL for it. Gateway clients get the image itself.
+WireReply image_response(WireReply reply) {
+    if (!good(reply.status))
+        return reply;
+    auto images = J::parse(reply.bytes, nullptr, false);
+    require(images.is_object(), "Worker returned an invalid image response", "upstream_error", 502);
+    if (auto data = images.find("data"); data != images.end() && data->is_array())
+        for (auto &image : *data)
+            if (image.is_object())
+                for (auto key : {"url", "file_path", "file_paths"})
+                    image.erase(key);
+    for (auto key : {"url", "urls", "file_path", "file_paths"})
+        images.erase(key);
+    reply.headers = {{"content-type", "application/json"}};
+    reply.bytes = images.dump();
+    return reply;
+}
 } // namespace
 
 WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink &stream) {
@@ -1014,6 +1032,8 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
     }
 
     bool video = call.path == "/v1/videos";
+    // Image responses are read whole, to take the worker's file paths out.
+    bool image = call.path.starts_with("/v1/images/");
     std::optional<WireReply> last_reply;
     std::exception_ptr last_failure;
     for (;;) {
@@ -1053,8 +1073,10 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
             stream(status, headers, bytes);
         };
         try {
-            auto response = forward_to(node, call, !video && stream ? relay : WireSink{},
+            auto response = forward_to(node, call, !video && !image && stream ? relay : WireSink{},
                                        nodes.at(node).at("workers").at(alias));
+            if (image && good(response.status))
+                return image_response(std::move(response));
             if (video && good(response.status)) {
                 auto data = J::parse(response.bytes, nullptr, false);
                 require(data.is_object() && data.contains("id") && data.at("id").is_string(),

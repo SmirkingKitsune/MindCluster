@@ -1,5 +1,6 @@
 #include "mc/gateway.hpp"
 #include <algorithm>
+#include <map>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -13,6 +14,9 @@ struct Endpoint {
     std::set<string> files = {};
     bool multipart_only = false;
     bool native_model = true;
+    // Multipart fields that may appear more than once, and how many files a form may carry.
+    std::set<string> repeated = {};
+    size_t max_files = 1;
 };
 const Endpoint endpoints[] = {
     {"/v1/chat/completions",
@@ -66,7 +70,19 @@ const Endpoint endpoints[] = {
     {"/v1/images/generations",
      {"diffusion-media"},
      {"model", "prompt", "negative_prompt", "n", "size", "width", "height", "seed", "quality",
-      "guidance_scale", "num_inference_steps", "output_format", "response_format"}},
+      "guidance_scale", "true_cfg_scale", "num_inference_steps", "output_format",
+      "response_format"}},
+    // SGLang Diffusion also takes `url` fields, which make the worker fetch them, and a
+    // `mask`, which it refuses. The gateway takes images only as files.
+    {"/v1/images/edits",
+     {"diffusion-media"},
+     {"model", "prompt", "negative_prompt", "n", "size", "seed", "guidance_scale", "true_cfg_scale",
+      "num_inference_steps", "output_format", "response_format"},
+     {"image", "image[]"},
+     true,
+     true,
+     {"image", "image[]"},
+     10},
     {"/v1/videos",
      {"diffusion-media"},
      {"model", "prompt", "negative_prompt", "n", "seconds", "size", "width", "height", "fps",
@@ -81,7 +97,9 @@ const Endpoint endpoints[] = {
      {"model", "language", "prompt", "temperature", "response_format", "stream",
       "timestamp_granularities[]"},
      {"file"},
-     true},
+     true,
+     true,
+     {"timestamp_granularities[]"}},
 };
 string canonical(const string &path) {
     if (path == "/v1/classify")
@@ -116,6 +134,23 @@ bool reads_images(const J &worker) {
     auto vision = worker.find("vision");
     return vision != worker.end() && vision->is_boolean() ? vision->get<bool>() : name == "vlm";
 }
+// The tasks a diffusion worker's pipeline runs (T2I, I2I, TI2I), which the worker helper
+// reads at launch. A worker that hasn't said may take either image route.
+bool runs_image_task(const J &worker, const string &path) {
+    // Not `image`, which names a Docker worker's image.
+    auto options = worker.value("image_options", J::object());
+    auto tasks = options.is_object() ? options.value("tasks", J()) : J();
+    if (!tasks.is_array())
+        return true;
+    auto runs = [&](const char *task) {
+        return std::find(tasks.begin(), tasks.end(), task) != tasks.end();
+    };
+    if (path == "/v1/images/generations")
+        return runs("T2I") || runs("TI2I");
+    if (path == "/v1/images/edits")
+        return runs("I2I") || runs("TI2I");
+    return true;
+}
 bool reads_audio(const J &worker) {
     auto name = family(worker);
     return name == "omni" || name == "audio";
@@ -135,6 +170,9 @@ struct Form {
     string boundary, model;
     size_t start = 0, end = 0;
     bool has_model = false;
+    size_t files = 0;
+    // Each text field's value. A repeated field keeps its last.
+    std::map<string, string> values;
 };
 
 Form parse_form(const Endpoint &route, std::string_view bytes, const string &content_type) {
@@ -175,16 +213,24 @@ Form parse_form(const Endpoint &route, std::string_view bytes, const string &con
             } else
                 require(header == "content-type", "Unsupported multipart header");
         }
+        if (route.path == "/v1/images/edits") {
+            require(name != "mask", "Image edits can't take a mask");
+            require(name != "url" && name != "url[]", "Send images as files, not URLs");
+        }
         require(file ? route.files.contains(name) : route.fields.contains(name),
                 "Unsupported multipart field: " + name);
-        require(name == "timestamp_granularities[]" || seen.insert(name).second,
+        require(route.repeated.contains(name) || seen.insert(name).second,
                 "Duplicate multipart field: " + name);
+        if (file)
+            require(++form.files <= route.max_files, "Too many files in one request");
         size_t start = separator + 4;
         size_t end = bytes.find(delimiter, start);
         while (end != bytes.npos && !bytes.substr(end + delimiter.size()).starts_with("\r\n") &&
                !bytes.substr(end + delimiter.size()).starts_with("--"))
             end = bytes.find(delimiter, end + delimiter.size());
         require(end != bytes.npos, "Invalid multipart ending");
+        if (!file)
+            form.values[name] = string(bytes.substr(start, end - start));
         if (name == "model") {
             require(end - start <= 193, "Invalid model name");
             form.model = string(bytes.substr(start, end - start));
@@ -319,9 +365,13 @@ bool model_alias(const string &name) {
 }
 long gateway_deadline(const string &path, const J &worker, long configured) {
     long deadline = configured;
-    if (path.starts_with("/v1/images/") || path.starts_with("/v1/videos") ||
-        path.starts_with("/v1/audio/"))
+    if (path.starts_with("/v1/videos") || path.starts_with("/v1/audio/"))
         deadline = std::max(deadline, 600000L);
+    // Images come back only once all of them are made, one after another. On a GB10,
+    // Qwen Image Edit 2511 takes about 4 minutes an image, and about 10 with three
+    // references, so four of those take most of an hour.
+    if (path.starts_with("/v1/images/"))
+        deadline = std::max(deadline, 3600000L);
     // A music model answers only once the whole song is made, which can take much
     // longer than the song: a 6 minute MiniMax Music 3 song takes about 40 on a GB10.
     auto speech = worker.find("speech");
@@ -352,7 +402,8 @@ bool supports_gateway(const J &worker, const string &path) {
     auto card = worker.value("card", J::object());
     auto kind = worker.value("media_kind", card.value("media_kind", "auto"));
     return !(route->path == "/v1/videos" && kind == "image") &&
-           !(route->path.starts_with("/v1/images/") && kind == "video");
+           !(route->path.starts_with("/v1/images/") && kind == "video") &&
+           runs_image_task(worker, route->path);
 }
 bool supports_gateway(const J &worker, const GatewayCall &call) {
     return supports_gateway(worker, call.path) && (!call.vision || reads_images(worker)) &&
@@ -397,7 +448,19 @@ GatewayCall gateway_request(Request &request) {
         require(!route->files.empty(), "This endpoint requires JSON", "unsupported_media_type",
                 415);
         call.bytes = std::move(request.bytes);
-        call.model = parse_form(*route, call.bytes, call.content_type).model;
+        auto form = parse_form(*route, call.bytes, call.content_type);
+        call.model = form.model;
+        if (route->path == "/v1/images/edits") {
+            if (!form.files)
+                throw Error(400, "missing_required_parameter", "Missing required parameter: image",
+                            "image");
+            if (!form.values.contains("prompt"))
+                throw Error(400, "missing_required_parameter", "Missing required parameter: prompt",
+                            "prompt");
+            auto format = form.values.find("response_format");
+            require(format == form.values.end() || format->second == "b64_json",
+                    "Use b64_json for gateway images");
+        }
     } else {
         require(lower(call.content_type).starts_with("application/json"),
                 "Expected application/json", "unsupported_media_type", 415);

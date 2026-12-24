@@ -28,7 +28,7 @@ Each listener runs every request on a thread of its own, up to `request_threads`
 Optional timing settings, in milliseconds:
 
 - `peer_timeout_ms`, default 5000: a peer shows as offline when it has not completed a sync for this long. Peers sync independently about four times a second, and each sync can take up to 3 seconds, so keep this above 3500. Requests that fail against a peer mark it offline at once.
-- `inference_timeout_ms`, default 600000: how long a non-streaming inference or gateway request waits for the worker to respond. Image, video and audio requests always get at least 10 minutes, and songs from music models at least an hour, since those models reply only once the whole song is made.
+- `inference_timeout_ms`, default 600000: how long a non-streaming inference or gateway request waits for the worker to respond. Video and audio requests always get at least 10 minutes. Image requests and songs from music models get at least an hour, since those models reply only once every image, or the whole song, is made.
 - `stream_idle_timeout_ms`, default 120000: a streamed response ends with an error after this long without data. There is no limit on total stream length.
 - `event_keep_ms`, default 3600000: once every enrolled peer has a replicated event, it is deleted after this long. The newest event from each peer is always kept.
 - `event_retention_ms`, default 604800000 (7 days): events older than this are deleted even if a peer hasn't received them. Set 0 to keep them until every peer has them.
@@ -73,6 +73,40 @@ Where the desktop shows app icons in its top bar, the desktop app adds one. On U
 **Show in the top bar when you log in** writes `~/.config/autostart/mindcluster.desktop`, which starts the app with `--hidden`: the icon appears, the window doesn't. Another data folder gets `mindcluster-` and 8 hex digits, and its entry sets `MINDCLUSTER_HOME`. Together with Start at boot, the daemon runs from boot and the icon appears at login. Without it, the login entry also starts the daemon at login.
 
 Opening the app again, from the applications menu or the login entry, shows the window of the copy that is running, for the same data folder. A development build with another data folder runs separately.
+
+### Updates
+
+**Settings → Updates → Check for updates** in the desktop app, or `mindcluster update` on any installation, asks GitHub for MindCluster's releases and finds the newest signed one, prereleases included, with a build for this kind of installation and processor: `MindCluster-linux-ARCH.tar.gz` for the desktop app and `MindCluster-VERSION-linux-ARCH.tar.gz` for a headless installation, where ARCH is `arm64` or `x64`. A release needs those names, a `SHA256SUMS` that lists them, and its signature in `SHA256SUMS.sig` (see [Sign a release](#sign-a-release)). A newer release without a signature is reported, never installed. Nothing checks for updates on its own. `mindcluster update --check` only reports, and `--yes` installs without asking.
+
+The build downloads as your account to `~/.cache/mindcluster/updates`, with the release's `SHA256SUMS` and `SHA256SUMS.sig`, which stay there until it's installed. The signature must be an Ed25519 signature of `SHA256SUMS` by one of the release keys listed in the installed `update.py`, never a key the release supplies, and the build must have the SHA-256 that `SHA256SUMS` and GitHub both give it. A release changed on GitHub by anyone without the signing key is refused, as is a damaged download. A genuine build of another release fails the version check below, and one older than the installed version is refused. When root owns the installation, the install step runs as root: the app asks through the desktop's password dialog (pkexec), and `mindcluster update` through `sudo`. That step makes no network requests. It reads `SHA256SUMS` and its signature again, copies the build where only root can change it, and checks all three itself, so it relies on nothing the download step says. Where the desktop can't show a password dialog, as over SSH, Settings shows the command to run in a terminal instead.
+
+The new version is unpacked beside the old one, and its daemon must run and report the release's version before anything is replaced. A desktop installation's two folders then swap and the new `install.sh` runs. If it fails, the old folder goes back. The old folder stays as `MindCluster-linux-arm64.previous` until the next update, because the running app and daemon still use it, and the next update refuses to remove it while a program from it still runs. To go back a version, quit the app, stop the daemon, swap the two folders and run `install.sh` again. A headless installation is a prefix such as `/usr/local`, where `bin/mindclusterd`, `bin/mindcluster` and `share/mindcluster` are replaced together and nothing else changes. A development build only checks: update the checkout and build it again.
+
+The app and the daemon keep running the old version until they restart. Settings → Updates says so and offers **Restart MindCluster**, which stops the daemon if the app started it, or restarts its systemd service, and opens the app again. Deployed models keep running, but a deployment or download in progress stops with the daemon. Restart a daemon you run yourself where it runs. For an active `mindclusterd` user service, `mindcluster update` prints the command. `mindclusterd --version` shows the installed version, and `version` in `mindcluster status` the running daemon's.
+
+### Sign a release
+
+Updates install only releases signed with MindCluster's release key, an Ed25519 key whose public half is in `TRUSTED` in `scripts/update.py`. 0.5.0 is the first release that checks. Make the key once with OpenSSL, keep the private half out of the repository, and back it up:
+
+```sh
+mkdir -p ~/.config/mindcluster
+openssl genpkey -algorithm ed25519 -out ~/.config/mindcluster/release-signing.pem
+chmod 600 ~/.config/mindcluster/release-signing.pem
+openssl pkey -in ~/.config/mindcluster/release-signing.pem -pubout -outform DER | tail -c 32 | base64
+```
+
+The last command prints the public key to add to `TRUSTED`. For each release, list its archives in `SHA256SUMS`, sign that file, and check the signature against the keys in the release's own `update.py` before uploading `SHA256SUMS.sig` with the other files:
+
+```sh
+cd build/release-X
+sha256sum MindCluster-X-linux-arm64.tar.gz MindCluster-X-source.tar.gz MindCluster-linux-arm64.tar.gz > SHA256SUMS
+openssl pkeyutl -sign -rawin -inkey ~/.config/mindcluster/release-signing.pem -in SHA256SUMS -out SHA256SUMS.sig
+python3 ../../scripts/update.py verify SHA256SUMS
+```
+
+`verify` also checks each archive that `SHA256SUMS` lists and that sits beside it. Anyone can check a downloaded release the same way with `mindcluster update verify SHA256SUMS`.
+
+An installation trusts only the keys in its own `update.py`, so a new key reaches it through a release signed with a key it already trusts. Add the new key to `TRUSTED`, sign that release with the old key, and sign later releases with the new one. If the private key is lost, installations can't update on their own again: publish a release that trusts a new key and have everyone install it by hand, as in the [Quick start](../README.md#quick-start). If it may have been copied, do the same and remove the old key from `TRUSTED`, because until they install that release by hand, installations would accept a release signed with the copy.
 
 ### Enroll a peer
 
@@ -157,7 +191,7 @@ The source path requires Git, Rust, Cargo and the release's build dependencies. 
 mindcluster worker '{"action":"deploy","runtime":"native","install":"source","sglang_version":"1.0.0","id":"qwen3","profile":"qwen3","gpus":[0],"port":30000}'
 ```
 
-Set `revision` to a full Hugging Face commit for reproducible weights. For gated downloads, save a Hugging Face token under **Settings → Hugging Face**, or set `HF_TOKEN` in the daemon environment. The native worker runs with the selected GPUs, offline model loading and loopback HTTP. Every managed worker, native or Docker, requires a key that the daemon generates and keeps in `workers.json` in its private data directory, so other local accounts can't call it directly. The key reaches the server in an environment variable, never a command line, and status output omits it. SGLang's language-model server checks it with its own `--api-key` option. For the Omni and Diffusion servers, which have no such option, `scripts/serve.py` adds the same check to uvicorn. `/health`, `/ready` and `/metrics` stay open for probes. Before a worker enters service, the helper checks that it refuses a request without the key, and stops it otherwise. A worker deployed before keys existed gets one the next time it's started or deployed. The worker's session ID, process start time and Linux boot ID guard against signaling a reused PID. The process can survive a daemon restart. If it exits, MindCluster marks it failed and the operator can start it again. About every three seconds, the daemon checks each native worker's process and samples memory and GPU use. One long-lived `worker.py monitor` process does these checks for the daemon's whole run. It measures GPU topology, CUDA tools and RDMA ports again every five minutes, so changes there take up to five minutes to appear. If that process hangs or dies, the daemon stops it and starts another at the next check, and no worker is marked failed in the meantime. Stop workers before moving data or decommissioning a node. The native worker runs with the daemon account's filesystem permissions. SGLang's warnings and errors go to `server.log` in the model's folder, and a worker that exits during startup reports the last line.
+Set `revision` to a full Hugging Face commit for reproducible weights. For gated downloads, save a Hugging Face token under **Settings → Hugging Face**, or set `HF_TOKEN` in the daemon environment. The native worker runs with the selected GPUs, offline model loading and loopback HTTP. Every managed worker, native or Docker, requires a key that the daemon generates and keeps in `workers.json` in its private data directory, so other local accounts can't call it directly. The key reaches the server in an environment variable, never a command line, and status output omits it. SGLang's language-model server checks it with its own `--api-key` option. For the Omni and Diffusion servers, which have no such option, `scripts/serve.py` adds the same check to uvicorn. `/health`, `/ready`, `/liveness` and `/metrics` stay open for probes, including the liveness check SGLang Diffusion makes on itself before it warms up. Before a worker enters service, the helper checks that it refuses a request without the key, and stops it otherwise. A worker deployed before keys existed gets one the next time it's started or deployed. The worker's session ID, process start time and Linux boot ID guard against signaling a reused PID. The process can survive a daemon restart. If it exits, MindCluster marks it failed and the operator can start it again. About every three seconds, the daemon checks each native worker's process and samples memory and GPU use. One long-lived `worker.py monitor` process does these checks for the daemon's whole run. It measures GPU topology, CUDA tools and RDMA ports again every five minutes, so changes there take up to five minutes to appear. If that process hangs or dies, the daemon stops it and starts another at the next check, and no worker is marked failed in the meantime. Stop workers before moving data or decommissioning a node. The native worker runs with the daemon account's filesystem permissions. SGLang's warnings and errors go to `server.log` in the model's folder, and a worker that exits during startup reports the last line.
 
 ### Optional Docker runtime
 
@@ -172,7 +206,7 @@ Submission queues a job. Watch `peers[peer_id].workers[alias].state` and the wor
 - Use `stop` to end the native process group or remove the container while retaining the model and runtime. Use `start` to launch it again. Docker manages restarts of active containers. Check `staging`, `previous` and the worker error after an interrupted install. Preserve these directories until recovery is confirmed.
 - A peer runs one deployment, start or rollback at a time. Another one returns HTTP 409 until it finishes. While it runs, you can still drain or stop the peer's other workers, and a group can release its reservation. A worker stopped while a launch on the same GPUs is in progress frees memory there, so that launch doesn't learn its memory needs from that run.
 - Stopping or restarting the daemon ends a deployment in progress, including its downloads, installs and builds, and the worker reports why. Deploy again to continue. Downloaded weights are kept, and a partial file resumes. A download that drops mid-file resumes automatically while each attempt makes progress.
-- To upgrade the daemon, stop it, snapshot the entire data directory, replace the binaries and helper files together, and restart. Restore the snapshot only with the corresponding daemon build. Do not run duplicate instances of an identity.
+- To upgrade the daemon, stop it, snapshot the entire data directory, replace the binaries and helper files together, and restart. `mindcluster update` replaces them together (see [Updates](#updates)). Restore the snapshot only with the corresponding daemon build. Do not run duplicate instances of an identity.
 
 ### Experimental distributed model
 

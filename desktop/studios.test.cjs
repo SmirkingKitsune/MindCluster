@@ -75,15 +75,20 @@ for (const studio of STUDIOS) {
 }
 assert.equal(studioFilter("audio"), undefined);
 assert.equal(studioFilter("llm"), undefined);
-// Chat, Agents and Audio are built so far.
+// Chat, Agents, Audio and Image are built so far.
 assert.deepEqual(
   STUDIOS.filter((s) => s.branches.some((b) => b.view)).map((s) => s.id),
-  ["chat", "agents", "audio"],
+  ["chat", "agents", "audio", "image"],
 );
 assert.deepEqual(
   STUDIOS.find((s) => s.id === "audio").branches.map((b) => !!b.view),
   [true, true, false, true],
   "Speak, Transcribe and Compose are built, Edit planned",
+);
+assert.deepEqual(
+  STUDIOS.find((s) => s.id === "image").branches.map((b) => b.view ?? null),
+  ["Image", "Image", null, null],
+  "Create and Edit are built, Upscale and Describe planned",
 );
 
 // A worker's family, as the gateway routes it. Vision-language workers deployed
@@ -133,6 +138,29 @@ assert.equal(
   drives(branch("audio", "compose"), { ...song, card: { family: "asr" } }),
   false,
 );
+// Create and Edit share the image models. The worker says which tasks its
+// pipeline does, and a worker that hasn't said does both. Video models do
+// neither.
+const media = (more) => ({ card: { family: "diffusion-media" }, ...more });
+for (const [worker, create, edit] of [
+  [media({ image_options: { tasks: ["T2I"] } }), true, false],
+  [media({ image_options: { tasks: ["I2I"] } }), false, true],
+  [media({ image_options: { tasks: ["TI2I"] } }), true, true],
+  [media({ image_options: { tasks: [] } }), false, false],
+  [media({}), true, true],
+  [media({ image_options: null }), true, true],
+  [media({ media_kind: "image" }), true, true],
+  [media({ media_kind: "video" }), false, false],
+  [
+    media({ media_kind: "video", image_options: { tasks: ["T2I"] } }),
+    false,
+    false,
+  ],
+]) {
+  assert.equal(drives(branch("image", "create"), worker), create);
+  assert.equal(drives(branch("image", "edit"), worker), edit);
+}
+assert.equal(drives(branch("image", "edit"), sees), false);
 assert.equal(
   STUDIOS.flatMap((s) => s.branches).filter((b) => b.images).length,
   3,
@@ -163,5 +191,8 @@ const dots = (worker) =>
   home([{ state: "ready", ...worker }]).match(/lt-dot-ready/g).length;
 assert.equal(dots(sees), dots(text) + 3, "vision adds the image branches");
 assert.equal(dots(old), dots(sees));
+const editor = dots(media({ image_options: { tasks: ["I2I"] } }));
+assert.equal(dots(media({ image_options: { tasks: ["TI2I"] } })), editor + 1);
+assert.equal(dots(media({ image_options: { tasks: ["T2I"] } })), editor);
 
 console.log("studios ok");

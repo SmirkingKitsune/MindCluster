@@ -30,6 +30,10 @@ export type Branch = {
   // It calls /v1/audio/speech, so it takes only models that make this kind of
   // sound, as the worker reports at launch. A worker that hasn't reported speaks.
   sound?: "speech" | "music";
+  // It calls /v1/images/generations or /v1/images/edits, so it takes only image
+  // models whose pipeline does that task, as the worker reports at launch. A
+  // worker that hasn't reported does both.
+  imageTask?: "create" | "edit";
   // Built branches open a view. The rest are planned.
   view?: View;
 };
@@ -192,6 +196,8 @@ export const STUDIOS: Studio[] = [
         output: "image",
         about: "Generate images from a prompt.",
         families: MEDIA,
+        imageTask: "create",
+        view: "Image",
       },
       {
         id: "edit",
@@ -200,6 +206,8 @@ export const STUDIOS: Studio[] = [
         output: "image",
         about: "Change an image by describing the edit.",
         families: MEDIA,
+        imageTask: "edit",
+        view: "Image",
       },
       {
         id: "upscale",
@@ -414,16 +422,33 @@ export function studioFilter(key: string) {
 }
 
 // Whether a worker can drive a branch: one of its families, for a branch that
-// takes images, a text generation model only if it reads them, and for a sound
-// branch, a model that makes that sound.
+// takes images, a text generation model only if it reads them, for a sound
+// branch, a model that makes that sound, and for an image branch, a model that
+// does that task.
 export const drives = (branch: Branch, worker: Worker) => {
   const family = workerFamily(worker);
   return (
     branch.families.includes(family) &&
     (!branch.images || family !== "llm" || readsImages(worker)) &&
-    (!branch.sound || soundOf(worker) === branch.sound)
+    (!branch.sound || soundOf(worker) === branch.sound) &&
+    (!branch.imageTask || doesImageTask(worker, branch.imageTask))
   );
 };
+
+// The pipeline tasks that make an image from a prompt, and that change one.
+// Mirrors runs_image_task() in src/gateway.cpp.
+const IMAGE_TASKS = { create: ["T2I", "TI2I"], edit: ["I2I", "TI2I"] };
+export const doesImageTask = (
+  worker:
+    | { media_kind?: string; image_options?: { tasks?: string[] } | null }
+    | Worker,
+  task: "create" | "edit",
+) =>
+  worker.media_kind !== "video" &&
+  (!Array.isArray(worker.image_options?.tasks) ||
+    worker.image_options.tasks.some((t: string) =>
+      IMAGE_TASKS[task].includes(t),
+    ));
 
 // What a model that answers /v1/audio/speech makes. Mirrors speech_options() in
 // scripts/worker.py.

@@ -32,7 +32,10 @@ int main(int argc, char **argv) try {
             options["desktop_managed"] = true;
         else if (a == "--help") {
             std::cout << "mindclusterd [--data dir] [--config file.json] [--port N] [--peer-port "
-                         "N] [--fake]\n";
+                         "N] [--fake]\nmindclusterd --version\n";
+            return 0;
+        } else if (a == "--version") {
+            std::cout << "mindclusterd " MC_VERSION "\n";
             return 0;
         } else
             throw std::runtime_error("Unknown option " + a);

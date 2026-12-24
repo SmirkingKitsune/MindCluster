@@ -10,6 +10,7 @@ import {
   type Peer,
 } from "./data";
 import { toolkitFix } from "./cluster";
+import { Markdown } from "./markdown";
 import { Button, Confirm, Copy, Field, Section, Working } from "./ui";
 
 const LOCAL = /\/\/(127\.|localhost)/;
@@ -750,6 +751,225 @@ function TopBar({ run }: App) {
   );
 }
 
+// What the main process is doing about an update while the window follows it.
+const UPDATING = ["checking", "downloading", "authorizing", "installing"];
+const megabytes = (n: number) =>
+  n >= 10e6 ? `${Math.round(n / 1e6)} MB` : `${(n / 1e6).toFixed(1)} MB`;
+function day(iso?: string) {
+  const date = new Date(iso ?? "");
+  return isNaN(+date)
+    ? ""
+    : date.toLocaleDateString(undefined, {
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+      });
+}
+
+// Updates: GitHub is asked for a newer build only when you check. The main
+// process downloads it, and the desktop's password dialog lets it install.
+function Updates({ status }: App) {
+  const [u, know] = useState<Data>();
+  const [problem, setProblem] = useState("");
+  const [restarting, setRestarting] = useState(false);
+  const busy = !!u && UPDATING.includes(u.phase);
+  // While it's busy, follow along twice a second.
+  useEffect(() => {
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const read = () =>
+      call("update")
+        .then((next) => {
+          if (!live) return;
+          know(next);
+          if (UPDATING.includes(next.phase)) timer = setTimeout(read, 500);
+        })
+        .catch(() => {});
+    read();
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [busy]);
+  if (!u) return null;
+  async function act(action: string) {
+    setProblem("");
+    try {
+      know(await call("update", { action }));
+    } catch (e) {
+      setProblem(reason(e));
+    }
+  }
+  async function restart() {
+    setProblem("");
+    setRestarting(true);
+    try {
+      await call("update", { action: "restart" });
+    } catch (e) {
+      setProblem(reason(e));
+      setRestarting(false);
+    }
+  }
+  const found: Data | undefined = u.found;
+  const latest: Data | undefined = found?.latest;
+  // The app or the daemon still runs an earlier version than the one on disk.
+  // Daemons before 0.5.0 don't report theirs.
+  const appStale = u.installed !== u.running;
+  const daemonStale = !!status.id && status.version !== u.installed;
+  const fixable = appStale || (daemonStale && u.managed);
+  const error = problem || u.error;
+  return (
+    <Section
+      title="Updates"
+      note="MindCluster asks GitHub for a newer build only when you check, and installs only a build signed with MindCluster’s release key."
+    >
+      <div className="stack wide">
+        <p>
+          MindCluster {u.running} for {u.platform}
+          {u.packaged ? (
+            <>
+              , installed in <span className="code">{u.folder}</span>
+            </>
+          ) : (
+            ", a development build"
+          )}
+          .
+        </p>
+        {(appStale || daemonStale) && (
+          <div className="stack tight">
+            <span className="warn">
+              {appStale
+                ? `MindCluster ${u.installed} is installed. Restart to use it.`
+                : `The daemon is still running ${
+                    status.version || "an earlier version"
+                  }. Restart it to run ${u.installed}.`}
+            </span>
+            <span className="muted">
+              {!u.managed
+                ? "The daemon runs outside the app, so restart it where it runs."
+                : "Restarting stops the daemon for a moment and opens MindCluster again. Deployed models keep running, but a deployment or download in progress stops."}
+            </span>
+            {fixable && (
+              <div className="row">
+                <Button
+                  variant="primary"
+                  disabled={restarting || busy}
+                  onClick={restart}
+                >
+                  {restarting ? "Restarting" : "Restart MindCluster"}
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+        {u.phase === "downloading" && (
+          <div className="stack tight" style={{ maxWidth: 420 }}>
+            <div
+              className="meter"
+              role="progressbar"
+              aria-label="Update download"
+              aria-valuemin={0}
+              aria-valuemax={u.total || 1}
+              aria-valuenow={u.downloaded}
+            >
+              <i
+                style={{
+                  width: u.total ? (100 * u.downloaded) / u.total + "%" : "0%",
+                }}
+              />
+            </div>
+            <span className="numeric muted">
+              Downloading MindCluster {latest?.version}
+              {u.total > 0 &&
+                `, ${megabytes(u.downloaded)} of ${megabytes(u.total)}`}
+            </span>
+          </div>
+        )}
+        {u.phase === "authorizing" && (
+          <Working>Waiting for an administrator’s password</Working>
+        )}
+        {u.phase === "installing" && (
+          <Working>{u.step || "Installing"}</Working>
+        )}
+        {u.phase === "manual" && (
+          <div className="stack tight">
+            <span className="warn">
+              This desktop can’t ask for an administrator’s password, so install
+              the update from a terminal:
+            </span>
+            <div className="copybox">
+              <span className="code wrap">{u.command}</span>
+              <Copy text={u.command} />
+            </div>
+          </div>
+        )}
+        {!busy && u.phase !== "manual" && found && (
+          <div className="stack tight">
+            {found.unsigned && (
+              <span className="warn">
+                MindCluster {found.unsigned} is newer, but it isn’t signed, so
+                it can’t be installed.
+              </span>
+            )}
+            {!latest ? (
+              <span className="muted">
+                No signed release has a build for {found.platform} yet.
+              </span>
+            ) : !found.newer ? (
+              <span className="muted">
+                {latest.version === found.installed
+                  ? `This is the newest build for ${found.platform}.`
+                  : `No release is newer. The newest build for ${found.platform} is ${latest.version}.`}
+              </span>
+            ) : (
+              <>
+                <span>
+                  MindCluster {latest.version} is available, a{" "}
+                  {megabytes(latest.size || 0)} download
+                  {day(latest.published) &&
+                    `, published ${day(latest.published)}`}
+                  .
+                </span>
+                {latest.notes && (
+                  <details>
+                    <summary>What’s new</summary>
+                    <Markdown text={latest.notes} />
+                  </details>
+                )}
+              </>
+            )}
+          </div>
+        )}
+        {error && (
+          <span className="bad wrap" role="alert">
+            {error}
+          </span>
+        )}
+        <div className="row">
+          {u.phase === "checking" ? (
+            <Working>Checking GitHub</Working>
+          ) : (
+            <Button disabled={busy} onClick={() => act("check")}>
+              Check for updates
+            </Button>
+          )}
+          {found?.newer && !busy && u.packaged && (
+            <Button variant="primary" onClick={() => act("install")}>
+              Download and install
+            </Button>
+          )}
+        </div>
+        {found?.newer && !u.packaged && (
+          <span className="muted">
+            A development build doesn’t install updates. Update the checkout and
+            build it again.
+          </span>
+        )}
+      </div>
+    </Section>
+  );
+}
+
 function Diagnostics({ status, online }: App) {
   return (
     <Section
@@ -820,6 +1040,7 @@ export function Settings(
       <HuggingFace />
       <Startup {...app} />
       <TopBar {...app} />
+      <Updates {...app} />
       <Diagnostics {...app} />
     </div>
   );

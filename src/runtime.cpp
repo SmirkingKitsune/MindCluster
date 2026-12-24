@@ -725,8 +725,9 @@ J Runtime::change(J spec) {
                 "Unsupported profile");
         spec.erase("engine");
         spec.erase("chat_capable");
-        // The worker helper reads it from the checkpoint at launch.
+        // The worker helper reads these from the checkpoint at launch.
         spec.erase("vision");
+        spec.erase("image_options");
         if (profile == "card") {
             string family = card.at("family");
             spec["revision"] = card.at("revision");

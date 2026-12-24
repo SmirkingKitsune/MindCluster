@@ -2,7 +2,45 @@ const { _electron: electron } = require("playwright");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const http = require("node:http");
 const path = require("node:path");
+// A stand-in for GitHub's release list, so checking for updates stays local.
+function github() {
+  const server = http.createServer((request, reply) => {
+    if (request.url.startsWith("/repos/SmirkingKitsune/MindCluster/releases")) {
+      const origin = `http://127.0.0.1:${server.address().port}`;
+      const asset = (name, size) => ({
+        name,
+        size,
+        state: "uploaded",
+        browser_download_url: `${origin}/${name}`,
+      });
+      reply.setHeader("Content-Type", "application/json");
+      reply.end(
+        JSON.stringify([
+          {
+            tag_name: "v99.0.0",
+            name: "MindCluster 99.0.0",
+            prerelease: true,
+            published_at: "2026-12-30T10:00:00Z",
+            body: "**Faster** everything.",
+            assets: [
+              asset(`MindCluster-linux-${process.arch}.tar.gz`, 125000000),
+              asset("SHA256SUMS", 300),
+              asset("SHA256SUMS.sig", 64),
+            ],
+          },
+        ]),
+      );
+    } else {
+      reply.statusCode = 404;
+      reply.end();
+    }
+  });
+  return new Promise((resolve) =>
+    server.listen(0, "127.0.0.1", () => resolve(server)),
+  );
+}
 async function main() {
   assert(
     process.env.MINDCLUSTER_HOME,
@@ -10,11 +48,16 @@ async function main() {
   );
   // MC_HEADLESS runs the app without a display.
   const flags = process.env.MC_HEADLESS ? ["--ozone-platform=headless"] : [];
+  const releases = await github();
   const app = await electron.launch({
     ...(process.env.MC_EXECUTABLE
       ? { executablePath: process.env.MC_EXECUTABLE, args: flags }
       : { args: [__dirname, ...flags] }),
-    env: { ...process.env, MINDCLUSTER_HOME: process.env.MINDCLUSTER_HOME },
+    env: {
+      ...process.env,
+      MINDCLUSTER_HOME: process.env.MINDCLUSTER_HOME,
+      MC_UPDATE_API: `http://127.0.0.1:${releases.address().port}`,
+    },
   });
   try {
     const p = await app.firstWindow();
@@ -553,11 +596,42 @@ async function main() {
       .getByRole("button", { name: "Revoke acceptance" })
       .waitFor({ state: "detached" });
 
+    // Updates are checked only when asked. The daemon runs the app's version,
+    // so nothing needs a restart.
+    await p.getByText(/^MindCluster [\d.]+ for linux-/).waitFor();
+    assert.equal(
+      await p.getByRole("button", { name: "Restart MindCluster" }).count(),
+      0,
+    );
+    await button("Check for updates");
+    await p
+      .getByText(
+        /^MindCluster 99\.0\.0 is available, a 125 MB download, published /,
+      )
+      .waitFor();
+    await p.getByText("What’s new", { exact: true }).click();
+    await p.locator(".md strong", { hasText: "Faster" }).waitFor();
+    if (process.env.MC_EXECUTABLE)
+      await p.getByRole("button", { name: "Download and install" }).waitFor();
+    else {
+      // A development build doesn't install what it finds.
+      await p
+        .getByText("A development build doesn’t install updates.", {
+          exact: false,
+        })
+        .waitFor();
+      assert.equal(
+        await p.getByRole("button", { name: "Download and install" }).count(),
+        0,
+      );
+    }
+
     assert.equal(await p.evaluate(() => typeof window.require), "undefined");
     assert.deepEqual(errors, []);
     console.log("Electron acceptance passed");
   } finally {
     await app.close();
+    releases.close();
   }
 }
 main().catch((e) => {

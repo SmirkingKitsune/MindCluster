@@ -15,6 +15,7 @@ const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
 const service = require("./service.cjs");
 const tray = require("./tray.cjs");
+const updates = require("./update.cjs");
 const home =
   process.env.MINDCLUSTER_HOME ||
   path.join(os.homedir(), ".local/share/mindcluster");
@@ -72,8 +73,42 @@ const SPEECH = [
   "response_format",
 ];
 const TRANSCRIBE = ["model", "language", "prompt", "response_format"];
+// The Image studio's fields for the gateway's image routes. Images always come
+// back as base64, which the gateway requires.
+const IMAGE = [
+  "model",
+  "prompt",
+  "negative_prompt",
+  "n",
+  "width",
+  "height",
+  "seed",
+  "guidance_scale",
+  "true_cfg_scale",
+  "num_inference_steps",
+];
+const IMAGE_EDIT = [
+  "model",
+  "prompt",
+  "negative_prompt",
+  "n",
+  "size",
+  "seed",
+  "guidance_scale",
+  "true_cfg_scale",
+  "num_inference_steps",
+];
 // Requests that wait for a sleeping replica to load.
-const WAKES = new Set(["chat", "speech", "transcribe"]);
+const WAKES = new Set(["chat", "speech", "transcribe", "image", "image-edit"]);
+// Requests that can take longer than Node's fetch waits for a reply.
+const SLOW = new Set(["transfer", "speech", "image", "image-edit"]);
+// What an image's first bytes say it is.
+const imageType = (bytes) =>
+  bytes[0] === 0xff && bytes[1] === 0xd8
+    ? "image/jpeg"
+    : bytes.subarray(8, 12).toString() === "WEBP"
+      ? "image/webp"
+      : "image/png";
 const given = (payload, fields) =>
   fields.filter((key) => payload[key] !== undefined && payload[key] !== "");
 const configPath = path.join(home, "desktop.json");
@@ -87,6 +122,28 @@ const daemonArgs = () => [
   "--desktop-managed",
 ];
 const daemonLog = path.join(home, "desktop-daemon.log");
+// Settings → Updates. A development build checks against its checkout's build.
+const updater = updates.updater({
+  script: app.isPackaged
+    ? path.join(process.resourcesPath, "share/mindcluster/scripts/update.py")
+    : path.join(__dirname, "../build/mindcluster-resources/scripts/update.py"),
+  packaged: app.isPackaged,
+  running: app.getVersion(),
+  folder: app.isPackaged
+    ? path.dirname(process.resourcesPath)
+    : path.resolve(__dirname, ".."),
+  // The version on disk, which an update changes under the running app.
+  installed: () => {
+    try {
+      const file = app.isPackaged
+        ? path.join(process.resourcesPath, "app/package.json")
+        : path.join(__dirname, "package.json");
+      return JSON.parse(fs.readFileSync(file, "utf8")).version;
+    } catch {
+      return app.getVersion();
+    }
+  },
+});
 let child,
   win,
   failure = "",
@@ -373,9 +430,38 @@ async function stopAtBoot() {
   await boot();
   return service.status(home);
 }
+// Restarts the daemon, where the app may, and then the app, so both run the
+// version installed now. Deployed models keep running.
+async function restart() {
+  const info = await desktopProcess().catch(() => null);
+  if (info?.managed) {
+    await desktopProcess(true);
+    await exited(info.pid);
+    child = null;
+  } else if (info && service.supervises(home, info.pid)) {
+    await service.restart(home);
+  }
+  quitting = true;
+  app.relaunch({
+    args: process.argv.slice(1).filter((arg) => arg !== "--hidden"),
+  });
+  app.quit();
+  return {};
+}
 async function invoke({ sender }, method, payload = {}) {
   if (sender !== win?.webContents) throw Error("Unknown sender");
   if (method === "daemon") return daemon();
+  if (method === "update") {
+    if (payload.action === "check") return updater.check();
+    if (payload.action === "install") return updater.install();
+    if (payload.action === "restart") return restart();
+    // Whether restart() can restart the daemon: the app started it, or a
+    // systemd service runs it.
+    const info = await desktopProcess().catch(() => null);
+    const managed =
+      !!info?.managed || (!!info && service.supervises(home, info.pid));
+    return { ...updater.status(), managed };
+  }
   if (method === "start") return boot();
   if (method === "progress") return progress();
   if (method === "service") {
@@ -493,8 +579,38 @@ async function request(sender, method, payload) {
       given(payload, SPEECH).map((key) => [key, payload[key]]),
     );
   }
-  // Transcription takes the recording as a multipart upload.
+  if (method === "image") {
+    route = "/v1/images/generations";
+    data = Object.fromEntries(
+      given(payload, IMAGE).map((key) => [key, payload[key]]),
+    );
+    data.response_format = "b64_json";
+  }
+  // Transcription takes the recording as a multipart upload, and an edit its
+  // images.
   let form = null;
+  if (method === "image-edit") {
+    const files = Array.isArray(payload.files) ? payload.files : [];
+    if (
+      !files.length ||
+      files.length > 10 ||
+      !files.every(
+        (f) => f?.data instanceof Uint8Array && typeof f.name === "string",
+      )
+    )
+      throw Error("Choose an image to edit");
+    route = "/v1/images/edits";
+    form = new FormData();
+    for (const key of given(payload, IMAGE_EDIT))
+      form.append(key, String(payload[key]));
+    form.append("response_format", "b64_json");
+    for (const file of files)
+      form.append(
+        "image",
+        new Blob([file.data], { type: file.type || "image/png" }),
+        path.basename(file.name).slice(0, 200) || "image.png",
+      );
+  }
   if (method === "transcribe") {
     const { file } = payload;
     if (!(file?.data instanceof Uint8Array) || typeof file.name !== "string")
@@ -518,9 +634,7 @@ async function request(sender, method, payload) {
     // weights from another peer, or composing a song, can exceed. Chromium's has
     // no such limit.
     const request =
-      method === "transfer" ||
-      method === "speech" ||
-      (method === "cards" && payload.action === "download")
+      SLOW.has(method) || (method === "cards" && payload.action === "download")
         ? net.fetch
         : fetch;
     const url = read("endpoint") + route;
@@ -545,14 +659,18 @@ async function request(sender, method, payload) {
       });
       if (!result) return { stopped: true };
       if (result.ok) break;
-      const { error } = await result.json().catch(() => ({}));
+      const reply = await result.json().catch(() => ({}));
+      const { error } = reply;
       if (
         !WAKES.has(method) ||
         error?.code !== "model_loading" ||
         Date.now() - started >= 90000
       )
         throw Error(
-          error?.message || `Request failed with HTTP ${result.status}`,
+          error?.message ||
+            // A worker's own refusal, such as SGLang Diffusion's, passed through.
+            (typeof reply.detail === "string" && reply.detail) ||
+            `Request failed with HTTP ${result.status}`,
         );
       // No inference or conversation turn has been committed while a replica loads.
       await new Promise((resolve) => setTimeout(resolve, 500));
@@ -563,6 +681,16 @@ async function request(sender, method, payload) {
         audio: new Uint8Array(await result.arrayBuffer()),
         type: result.headers.get("content-type") || "audio/wav",
       };
+    // Images come back as base64. The window gets their bytes.
+    if (method === "image" || method === "image-edit") {
+      const reply = await result.json();
+      return {
+        images: (reply.data ?? []).map((image) => {
+          const bytes = Buffer.from(String(image.b64_json ?? ""), "base64");
+          return { data: new Uint8Array(bytes), type: imageType(bytes) };
+        }),
+      };
+    }
     if (method !== "chat") return result.json();
     const decoder = new TextDecoder();
     let buffer = "",

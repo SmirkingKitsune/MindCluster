@@ -4,7 +4,7 @@ Home in the desktop app is organized around studios rather than model families. 
 
 Model families still exist. The library, card checks, the gateway and worker launch use them. Each branch names the families that can drive it, and Home's **Model cards** button opens the library filtered to them. Studios cross family lines: an omni model can drive Chat, Audio Speak and Audio Transcribe. Language and vision-language models share one family, text generation (`llm`), and whether a model reads images comes from its checkpoint. A branch that takes images counts only the text generation models that read them, as the gateway does.
 
-Chat, Agents and three Audio branches, Speak, Transcribe and Compose, are built. Everything else on this page is planned. `desktop/src/studios.ts` holds the same catalog that Home draws, and `desktop/studios.test.cjs` checks it against the families in `scripts/cards.py`.
+Chat, Agents, three Audio branches (Speak, Transcribe and Compose) and two Image branches (Create and Edit) are built. Everything else on this page is planned. `desktop/src/studios.ts` holds the same catalog that Home draws, and `desktop/studios.test.cjs` checks it against the families in `scripts/cards.py`.
 
 In the tables, **Gateway** says whether MindCluster's gateway (`src/gateway.cpp`) already routes what the branch needs.
 
@@ -72,12 +72,19 @@ Create and edit images, or ask a model about one. Generation runs on SGLang Diff
 
 | Branch | Input → output | Families | Endpoint | Gateway |
 | --- | --- | --- | --- | --- |
-| Create | text → image | diffusion-media | `/v1/images/generations` | Yes |
-| Edit | image and an instruction → image | diffusion-media | `/v1/images/edits` | No |
-| Upscale | image → larger image | diffusion-media | Deploy option `--enable-upscaling` | Deploy option |
+| Create (built) | text → image | diffusion-media | `/v1/images/generations` | Yes |
+| Edit (built) | image and an instruction → image | diffusion-media | `/v1/images/edits` | Yes, with images as files |
+| Upscale | image → larger image | diffusion-media | `enable_upscaling`, `upscaling_model_path` and `upscaling_scale` on an image request | No |
 | Describe | image → text | llm that reads images, omni | `/v1/chat/completions` | Yes |
 
-SGLang Diffusion's edit endpoint refuses a mask, so Edit has no inpainting. Upscale is a setting on the deployment rather than a request, so this branch needs a deploy option first. Describe is where vision-language models meet images outside a chat: captions, reading the text in an image, and questions about it.
+The built branches open the Image view in the desktop app: a settings rail, the canvas, and the takes. Create lists the models whose pipeline makes an image from text (SGLang Diffusion's `T2I` and `TI2I` tasks), and Edit those whose pipeline changes one (`I2I` and `TI2I`), so FLUX.2 Klein appears in both and Qwen Image Edit only in Edit. When the worker starts, it reads its pipeline's tasks and defaults, and `/v1/models` lists them as `image_options`: `tasks`, and the default `steps`, `guidance`, `true_cfg`, `width` and `height`. The gateway routes by the same tasks. A worker that hasn't reported them, such as an external worker, takes both.
+
+- **Create** sends a prompt, a size and 1 to 4 images. The size comes from aspect buttons at the model's own area, or a width and height in steps of 16 from 256 to 2048. Under More settings are steps, guidance, True CFG for models that have it, Avoid (a negative prompt, which only models that use guidance read) and a seed. Empty settings use the model's defaults, shown as placeholders.
+- Before a run, the canvas shows a frame of the exact size that will come back. During a run, the frame shows how long the model has been working, since SGLang Diffusion reports no progress for images.
+- **Edit** changes the image on the canvas: one sent from Create, chosen from a file, dropped or pasted. Up to 3 reference images go with it, as more `image` parts. Some models read only the first. The size keeps the image's shape unless another is chosen. Given several images, SGLang Diffusion follows the last one's shape, so with references Edit asks for the image's own size. **Compare** drags a divider between an edit and the image it changed.
+- In both, the canvas zooms to fit, to actual size, with the wheel or with keys, and drags to pan. Each take keeps how it was made (model, seed, size and time), and **Reuse settings** puts that back in the form. A take can be saved, copied as an image, sent to Edit or removed. Takes stay until the app closes.
+
+SGLang Diffusion's edit endpoint refuses a mask, so Edit has no inpainting. The gateway takes edit images only as files: it refuses SGLang's `url` fields, which would make the worker fetch them. In SGLang Diffusion 1.0.0, upscaling is a request field that names an upscaler as a folder or Hugging Face repository on the worker. The gateway would have to choose that model itself, so Upscale waits until a deployment can provision one. Describe is where vision-language models meet images outside a chat: captions, reading the text in an image, and questions about it.
 
 ## Video
 
@@ -88,7 +95,7 @@ Generate, animate and restyle video clips. Generation runs on SGLang Diffusion a
 | Create | text → video | diffusion-media | `/v1/videos` and its job routes | Yes |
 | Animate | image, or first and last frames → video | diffusion-media | `/v1/videos` with `input_reference` | Yes |
 | Restyle | video, optionally with a reference image → video | diffusion-media | `/v1/videos` with `video_reference` | Yes |
-| Enhance | video → sharper or smoother video | diffusion-media | Deploy options for upscaling and frame interpolation, or a super-resolution pipeline | Deploy option |
+| Enhance | video → sharper or smoother video | diffusion-media | Upscaling and frame interpolation fields on a video request, which name a model on the worker, or a super-resolution pipeline | No |
 | Describe | video → text | llm that reads images, omni | `/v1/chat/completions` with `video_url` | No |
 
 Clips render as jobs, so this studio needs a job list that survives leaving the page.
@@ -128,19 +135,19 @@ Score also compares two replies to the same prompt.
 
 ## Shared building blocks
 
-Studios reuse these, so each new branch costs less than the last. The Audio studio has the first of them, in `desktop/src/audio.tsx` and `desktop/src/wave.ts`: they move to a shared module when a second studio needs them.
+Studios reuse these, so each new branch costs less than the last. What the Audio and Image studios share lives in `desktop/src/studio-kit.tsx`: the header with its branches, the model picker, the Planned panel and the seed field.
 
-- A model picker filtered to the branch's families, showing which models are ready.
-- Media input: drop, upload and record, for images, audio and video.
-- Media output: a player, a gallery and downloads.
+- A model picker filtered to the endpoint the branch calls, showing which models are ready. Built.
+- Media input: drop, choose and record for audio, and drop, choose and paste for images. Video still to come.
+- Media output: the audio editor, the image canvas, and downloads. Built for audio and images.
 - A job runner for requests that finish later, such as video.
-- A per-studio history of what was made.
+- A per-studio history of what was made. Built as takes, kept until the app closes.
 
 ## Build order
 
 A suggested order, by what the gateway already routes and which tested cards exist in `profiles/cards.json`:
 
-1. Audio Speak, Transcribe and Compose (Qwen3-TTS, Qwen3-ASR, MiniMax Music 3), now built, and Image Create (FLUX.1-schnell).
+1. Audio Speak, Transcribe and Compose (Qwen3-TTS, Qwen3-ASR, MiniMax Music 3), and Image Create and Edit (FLUX.2 Klein 4B, Qwen Image Edit 2511), now built.
 2. Chat Attach for images and audio (Qwen3-VL, Qwen3-Omni).
 3. Search and Evaluate (Qwen3-Embedding, bge-reranker, Skywork-Reward, Nemotron Decision).
 4. Video Create, Animate and Restyle.
@@ -151,7 +158,7 @@ A suggested order, by what the gateway already routes and which tested cards exi
 
 The gateway doesn't route these yet:
 
-- `/v1/images/edits` (Image Edit)
+- Upscaling and frame interpolation fields on image and video requests (Image Upscale, Video Enhance)
 - `video_url` parts in chat messages (Chat Attach for video, Video Describe)
 - `ref_audio`, `ref_text` and `task_type` in speech requests (Speak's cloned and designed voices). The gateway passes only `model`, `input`, `voice`, `language`, `instructions`, `speed`, `seed`, `response_format` and `stream`.
 - `/v1/audio/voices` and the `/v1/audio/speech/stream` WebSocket (the model's voice list and live streaming)

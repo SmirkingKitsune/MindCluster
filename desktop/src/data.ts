@@ -34,7 +34,8 @@ export type View =
   | "Memory"
   | "Settings"
   | "Deploy"
-  | "Audio";
+  | "Audio"
+  | "Image";
 export type ModelCard = {
   id: string;
   name: string;

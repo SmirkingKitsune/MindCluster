@@ -25,6 +25,7 @@ import { Deploy } from "./deploy";
 import { Disconnected } from "./disconnected";
 import { Home } from "./home";
 import { AudioStudio } from "./audio";
+import { ImageStudio } from "./image";
 import { Library } from "./library";
 import { CardWorkspace } from "./card-workspace";
 import { Memory } from "./memory";
@@ -48,6 +49,8 @@ const NAV: [View, typeof Network][] = [
 ];
 // The daemon usually answers within a couple of seconds of the app opening.
 const GRACE = 4;
+// Views that open a studio, which stays mounted once opened.
+const STUDIO_VIEWS: View[] = ["Audio", "Image"];
 
 function App() {
   const [view, show] = useState<View>("Home");
@@ -63,7 +66,7 @@ function App() {
   const [side, sideSlot] = useState<HTMLElement | null>(null);
   // A studio keeps what it made until the app closes, so it stays mounted
   // once opened.
-  const [heard, hear] = useState(false);
+  const [opened, open] = useState<ReadonlySet<View>>(new Set());
   const [bar, barSlot] = useState<HTMLElement | null>(null);
   const missed = useRef(0);
   const known = useRef(false);
@@ -87,7 +90,8 @@ function App() {
   }, [theme]);
 
   const go = (next: View, with_: Preset = {}) => {
-    if (next === "Audio") hear(true);
+    if (STUDIO_VIEWS.includes(next) && !opened.has(next))
+      open((was) => new Set(was).add(next));
     show(next);
     fill(with_);
     count((n) => n + 1);
@@ -129,7 +133,7 @@ function App() {
             {NAV.map(([name, Icon]) => {
               const here =
                 view === name ||
-                (view === "Audio" && name === "Home") ||
+                (STUDIO_VIEWS.includes(view) && name === "Home") ||
                 (view === "Intelligence" && name === "Cluster") ||
                 ((view === "Deploy" || view === "Library" || view === "Card") &&
                   name === "Models");
@@ -224,12 +228,22 @@ function App() {
           {up && view === "Settings" && (
             <Settings {...shared} theme={theme} paint={dress} />
           )}
-          {status && heard && (
+          {status && opened.has("Audio") && (
             <div hidden={!up || view !== "Audio"}>
               <AudioStudio
                 go={go}
                 active={!!up && view === "Audio"}
                 branch={view === "Audio" ? preset.branch : undefined}
+                visit={visit}
+              />
+            </div>
+          )}
+          {status && opened.has("Image") && (
+            <div className="studio-mount" hidden={!up || view !== "Image"}>
+              <ImageStudio
+                go={go}
+                active={!!up && view === "Image"}
+                branch={view === "Image" ? preset.branch : undefined}
                 visit={visit}
               />
             </div>

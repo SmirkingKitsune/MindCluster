@@ -485,6 +485,8 @@ for family in cards.FAMILIES.keys() - cards.AUXILIARY:
         assert "--model-name" in flags and "--tp-size" not in flags
     if family == "diffusion-media":
         assert "--num-gpus" in flags
+        # SGLang Diffusion finds a model's own settings by its repository's name.
+        assert flags[flags.index("--model-id") + 1] == model["repo"].split("/")[-1]
     if family == "diffusion-language":
         assert "--dllm-algorithm" in flags
     if family == "embedding":
@@ -574,6 +576,45 @@ with patch.object(worker.native, "run", side_effect=worker.native.Stopped()):
         pass
     else:
         raise AssertionError("A stopping daemon must stop the probe")
+# An image model's tasks and default settings come from its SGLang Diffusion
+# pipeline, read with its GPUs visible because some pipelines import only then.
+picture_folder = Path(tmp.name) / "data/models/picture"
+picture_folder.mkdir(parents=True)
+painter = {
+    "environment": {"path": "runtimes/a"},
+    "gpus": [1, 2],
+    "card": {"repo": "Qwen/Qwen-Image-Edit-2511"},
+}
+told = (
+    'Loading\n{"tasks": ["I2I", "T2V"], "steps": 40, "guidance": 4.0,'
+    ' "true_cfg": null, "width": true, "height": "1024"}'
+)
+with patch.object(worker.native, "run", return_value=told) as probe:
+    expected = {
+        "tasks": ["I2I"],
+        "steps": 40,
+        "guidance": 4.0,
+        "true_cfg": None,
+        "width": None,
+        "height": None,
+    }
+    assert worker.image_options(painter, picture_folder) == expected
+    assert worker.image_options(painter, picture_folder) == expected
+    assert probe.call_count == 1
+    args, env = probe.call_args.args[:2]
+    assert env["HF_HUB_OFFLINE"] == "1" and env["CUDA_VISIBLE_DEVICES"] == "1,2"
+    assert args[-2:] == [picture_folder / "weights", "Qwen-Image-Edit-2511"]
+    # Another checkpoint in the same folder is read again.
+    worker.image_options(
+        dict(painter, card={"repo": "Qwen/Qwen-Image"}), picture_folder
+    )
+    assert probe.call_count == 2
+for answer in ('{"tasks": ["T2V"]}', '{"tasks": "T2I"}', "[]", "not json"):
+    (picture_folder / "image.json").unlink(missing_ok=True)
+    with patch.object(worker.native, "run", return_value=answer):
+        assert worker.image_options(painter, picture_folder) is None, answer
+with patch.object(worker.native, "run", side_effect=RuntimeError("Image options")):
+    assert worker.image_options(painter, picture_folder) is None
 
 # Simulate a real multipart snapshot, including per-repository digests.
 revision = "c" * 40

@@ -22,6 +22,7 @@ for (const file of [
   "main.cjs",
   "service.cjs",
   "tray.cjs",
+  "update.cjs",
   "dist/app.js",
   "dist/app.css",
   "assets/branding/MindCluster-256.png",

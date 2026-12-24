@@ -231,6 +231,12 @@ J model_list(Cluster &cluster) {
                         std::find(endpoints.begin(), endpoints.end(), "/v1/audio/speech") !=
                             endpoints.end())
                         catalog[id]["speech"] = w.at("speech");
+                    // The tasks and default settings of an image model, read the same way.
+                    if (w.contains("image_options") && catalog.contains(id) &&
+                        std::any_of(endpoints.begin(), endpoints.end(), [](const J &path) {
+                            return path.get<string>().starts_with("/v1/images/");
+                        }))
+                        catalog[id]["image_options"] = w.at("image_options");
                     if (w.contains("card")) {
                         J adapter_paths = J::array();
                         for (const auto &path : endpoints)
@@ -789,6 +795,7 @@ J Api::admin(const string &path, const J &q) {
                 }
         }
         return {{"id", c.id},
+                {"version", MC_VERSION},
                 {"coordinator", cluster.leader()},
                 {"peers", nodes},
                 {"versions", db.versions()},

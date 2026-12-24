@@ -1,6 +1,30 @@
 #include "mc/core.hpp"
+#include <cerrno>
+#include <cstring>
 #include <iostream>
+#include <unistd.h>
 using namespace mc;
+namespace {
+// `mindcluster update` runs update.py, which is installed with the daemon's other helpers.
+[[noreturn]] void update(const std::vector<string> &args) {
+    auto bin = fs::read_symlink("/proc/self/exe").parent_path();
+    fs::path script;
+    for (const auto &dir : {bin.parent_path() / "share/mindcluster", bin / "mindcluster-resources"})
+        if (fs::exists(dir / "scripts/update.py")) {
+            script = dir / "scripts/update.py";
+            break;
+        }
+    require(!script.empty(), "update.py isn't installed beside mindcluster");
+    std::vector<string> words{"python3", script.string()};
+    words.insert(words.end(), args.begin() + 1, args.end());
+    std::vector<char *> line;
+    for (auto &word : words)
+        line.push_back(word.data());
+    line.push_back(nullptr);
+    execvp("python3", line.data());
+    throw std::runtime_error(string("Cannot run python3: ") + std::strerror(errno));
+}
+} // namespace
 int main(int argc, char **argv) try {
     fs::path dir = home();
     string user = "desktop", key, url, method = "POST";
@@ -32,12 +56,19 @@ int main(int argc, char **argv) try {
         else
             args.push_back(a);
     }
+    if (!args.empty() && args[0] == "--version") {
+        std::cout << "mindcluster " MC_VERSION "\n";
+        return 0;
+    }
+    if (!args.empty() && args[0] == "update")
+        update(args);
     if (args.empty() || args[0] == "--help") {
         std::cout
             << R"(mindcluster [--data dir] [--user id] [--timeout ms] [--stream] command [JSON or -]
 status | profiles | cards | huggingface | aliases | agents | intelligence | plan | invite | pair | unpair | issue | applications | limits | revoke
 worker | group | transfer
 history | branch | memory | edit | forget | respond | request METHOD /v1/...
+mindcluster update [--check] [--yes] installs the newest release built for this machine.
 --timeout limits the wait for a reply to start and each silence in a stream, not its
 length. The default is 120000. 0 waits without a limit.
 For a remote API use --url and --key-file together. Exit 2: input, 3: HTTP 4xx, 4: service.

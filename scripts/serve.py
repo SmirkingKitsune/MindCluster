@@ -6,8 +6,9 @@ The key comes from the MC_WORKER_KEY environment variable, which other local
 accounts can't read, unlike a command line. With api-key, the server is SGLang's
 language-model server and gets the key as its own --api-key option. With guard,
 the server has no such option, so the same check is added to every app uvicorn
-serves in this process. Either way, paths under /health, /ready and /metrics stay
-open, so the daemon's probes need no key.
+serves in this process. Either way, paths under /health, /ready, /liveness and
+/metrics stay open, so the daemon's probes need no key, and neither does the
+liveness check SGLang Diffusion makes on itself before its warmup.
 """
 
 import hmac
@@ -15,7 +16,7 @@ import os
 import runpy
 import sys
 
-OPEN = ("/health", "/ready", "/metrics")
+OPEN = ("/health", "/ready", "/liveness", "/metrics")
 
 
 def guard(app, key):

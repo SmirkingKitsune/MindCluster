@@ -2,6 +2,7 @@
 
 import io
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -77,6 +78,37 @@ class Worker(BaseHTTPRequestHandler):
         if self.path == "/v1/audio/transcriptions":
             assert b'name="model"\r\n\r\nasr\r\n' in q and audio in q
             self.send({"text": "example"})
+        elif self.path in ("/v1/images/generations", "/v1/images/edits"):
+            # SGLang Diffusion names the file it saved on the worker's host.
+            saved = {"file_path": "/worker/outputs/image.png"}
+            if form:
+                text = q.decode("latin1")
+                asked = {
+                    "model": re.search('name="model"\r\n\r\n([^\r]*)', text)[1],
+                    "images": len(
+                        re.findall('name="image(?:\\[\\])?"; filename=', text)
+                    ),
+                }
+            else:
+                asked = {
+                    "model": q.get("model"),
+                    "true_cfg_scale": q.get("true_cfg_scale"),
+                }
+            self.send(
+                {
+                    **asked,
+                    **saved,
+                    "created": 1,
+                    "data": [
+                        {
+                            "b64_json": "AAAA",
+                            "revised_prompt": "a mountain",
+                            "url": "/v1/images/worker/content",
+                            **saved,
+                        }
+                    ],
+                }
+            )
         elif self.path == "/v1/audio/speech":
             self.send(audio, content_type="audio/wav")
         elif self.path == "/v1/videos":
@@ -144,6 +176,25 @@ WorkerA = Node(
             # Only a model that speaks lists what its speech requests take.
             ("asr", "asr", "auto", {"speech": {"fields": None, "voices": None}}),
             ("movies", "diffusion-media", "video"),
+            # Image models say which tasks their pipeline runs.
+            (
+                "painter",
+                "diffusion-media",
+                "image",
+                {"image_options": {"tasks": ["T2I"]}},
+            ),
+            (
+                "editor",
+                "diffusion-media",
+                "image",
+                {"image_options": {"tasks": ["I2I"], "steps": 40}},
+            ),
+            (
+                "both",
+                "diffusion-media",
+                "image",
+                {"image_options": {"tasks": ["TI2I"]}},
+            ),
         ],
     )
     + [
@@ -191,6 +242,9 @@ wait(
             "asr",
             "movies",
             "pictures",
+            "painter",
+            "editor",
+            "both",
             "ranking",
             "rating",
             "decider",
@@ -260,7 +314,20 @@ assert (
     payload("/v1/chat/completions", dict(thinker_chat, modalities=["text"]))["model"]
     == "thinker"
 )
-assert ingress.call("/v1/models/pictures")["endpoints"] == ["/v1/images/generations"]
+# An image model that hasn't said what its pipeline runs takes both image routes.
+generations, edits = "/v1/images/generations", "/v1/images/edits"
+for name, routes in (
+    ("pictures", [generations, edits]),
+    ("painter", [generations]),
+    ("editor", [edits]),
+    ("both", [generations, edits]),
+):
+    assert ingress.call("/v1/models/" + name)["endpoints"] == routes, name
+assert ingress.call("/v1/models/editor")["image_options"] == {
+    "tasks": ["I2I"],
+    "steps": 40,
+}
+assert "image_options" not in ingress.call("/v1/models/pictures")
 ingress.admin("aliases", {"action": "set", "alias": "embed", "target": "vectors"})
 ingress.admin("aliases", {"action": "set", "alias": "assistant", "target": "vision"})
 ingress.admin(
@@ -347,9 +414,83 @@ assert (
     == "decider"
 )
 assert payload("/generate", {"model": "diffusion", "text": "hello"})["model"] is None
-assert (
-    payload("/v1/images/generations", {"prompt": "A mountain"})["model"] == "pictures"
+picture = payload(
+    "/v1/images/generations",
+    {"model": "painter", "prompt": "A mountain", "true_cfg_scale": 4},
 )
+assert picture["model"] == "painter" and picture["true_cfg_scale"] == 4
+# The worker's file paths stay behind; the image and its prompt come through.
+assert "file_path" not in picture and picture["data"] == [
+    {"b64_json": "AAAA", "revised_prompt": "a mountain"}
+]
+assert wire(generations, {"model": "editor", "prompt": "A mountain"})[0] == 400
+status, _, data = wire(generations, {"prompt": "A mountain"})
+assert status == 400 and b"Specify a model" in data, data
+assert (
+    wire(generations, {"model": "painter", "prompt": "X", "response_format": "url"})[0]
+    == 400
+)
+
+
+def image_form(*parts):
+    body = b""
+    for name, value, *file in parts:
+        named = f'name="{name}"' + (f'; filename="{file[0]}"' if file else "")
+        body += f"--mcBoundary\r\nContent-Disposition: form-data; {named}\r\n".encode()
+        if file:
+            body += b"Content-Type: image/png\r\n"
+        body += b"\r\n" + (value if isinstance(value, bytes) else value.encode())
+        body += b"\r\n"
+    return body + b"--mcBoundary--\r\n"
+
+
+def edit(*parts):
+    return wire(
+        edits,
+        image_form(*parts),
+        content_type="multipart/form-data; boundary=mcBoundary",
+    )
+
+
+png = b"\x89PNG\r\n\x1a\nexample"
+status, _, data = edit(
+    ("model", "editor"), ("prompt", "Make it dusk"), ("image", png, "a.png")
+)
+changed = json.loads(data)
+assert status == 200 and changed["model"] == "editor" and changed["images"] == 1, data
+assert "file_path" not in changed and changed["data"][0] == {
+    "b64_json": "AAAA",
+    "revised_prompt": "a mountain",
+}
+# Reference images, as the OpenAI SDK sends a list.
+status, _, data = edit(
+    ("model", "both"),
+    ("prompt", "Put the cat on the sofa"),
+    *[("image[]", png, f"{n}.png") for n in range(3)],
+)
+assert status == 200 and json.loads(data)["images"] == 3, data
+status, _, data = edit(("prompt", "Make it dusk"), ("image", png, "a.png"))
+assert status == 400 and b"Specify a model" in data, data
+assert edit(("model", "painter"), ("prompt", "X"), ("image", png, "a.png"))[0] == 400
+refusals = {
+    b"Image edits can't take a mask": [("mask", png, "mask.png")],
+    b"Send images as files, not URLs": [("url", "http://127.0.0.1/a.png")],
+    b"Use b64_json for gateway images": [("response_format", "url")],
+    b"Too many files": [("image", png, f"{n}.png") for n in range(10)],
+}
+for message, extra in refusals.items():
+    status, _, data = edit(
+        ("model", "editor"), ("prompt", "X"), ("image", png, "a.png"), *extra
+    )
+    assert status == 400 and message in data, (message, data)
+for missing, parts in (
+    ("prompt", [("model", "editor"), ("image", png, "a.png")]),
+    ("image", [("model", "editor"), ("prompt", "X")]),
+):
+    status, _, data = edit(*parts)
+    error = json.loads(data)["error"]
+    assert status == 400 and error["param"] == missing, data
+assert wire(edits, {"model": "editor", "prompt": "X"})[0] == 400
 assert (
     wire(
         "/v1/videos", {"model": "movies", "prompt": "X", "output_path": "/unapproved"}

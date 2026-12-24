@@ -615,6 +615,10 @@ def server_args(spec, weights, container=False, checkpoint=None):
                 spec["id"],
                 "--output-path",
                 str(Path(weights).parent / "outputs"),
+                # SGLang Diffusion picks a model's own settings by matching its name,
+                # which the folder, named for the deployment, may not carry.
+                "--model-id",
+                diffusion_model_id(card),
             ]
         parts = Path(weights).parent / "parts"
         args += ["--model-impl", card["implementation"]]
@@ -904,6 +908,93 @@ def speech_options(spec, folder):
     return options
 
 
+def diffusion_model_id(card):
+    """The name SGLang Diffusion knows a checkpoint by: its repository's own name."""
+    return card["repo"].rstrip("/").split("/")[-1]
+
+
+# Bumped when image_options() reports more, so a saved answer is read again.
+IMAGE_PROBE = 1
+# Reads an image model's tasks and default settings the way SGLang Diffusion resolves
+# them at launch, without loading weights. Prints one line of JSON. Some pipelines
+# import only with a GPU visible, so it runs with the worker's GPUs.
+IMAGE_OPTIONS = """
+import json, sys
+from sglang.multimodal_gen.registry import get_model_info
+info = get_model_info(sys.argv[1], model_id=sys.argv[2])
+params = info.sampling_param_cls()
+def read(name):
+    value = getattr(params, name, None)
+    if value is None:
+        value = getattr(type(params), "_default_" + name, None)
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+    return value if ok else None
+print(json.dumps({
+    "tasks": [t.name for t in info.pipeline_config_cls().get_supported_task_types()],
+    "steps": read("num_inference_steps"),
+    "guidance": read("guidance_scale"),
+    "true_cfg": read("true_cfg_scale"),
+    "width": read("width"),
+    "height": read("height"),
+}))
+"""
+IMAGE_TASKS = {"T2I", "I2I", "TI2I"}
+
+
+def image_options(spec, folder):
+    """What the Image studio can ask an image model, or None if unknown.
+
+    `tasks` are the image tasks its pipeline runs: T2I makes an image from text,
+    I2I changes an image, TI2I does either. The rest are its default steps,
+    guidance, true CFG scale, width and height, each None where the pipeline sets
+    none. The answer is kept for the runtime and checkpoint it came from."""
+    environment = spec["environment"]["path"]
+    model_id = diffusion_model_id(spec["card"])
+    key = {"environment": environment, "probe": IMAGE_PROBE, "model_id": model_id}
+    cache = folder / "image.json"
+    saved = read_json(cache)
+    if saved and all(saved.get(k) == v for k, v in key.items()):
+        return saved.get("options")
+    base = folder.parent.parent
+    env = native.environment(base)
+    env.update(
+        HF_HUB_OFFLINE="1", CUDA_VISIBLE_DEVICES=",".join(map(str, spec["gpus"]))
+    )
+    python = (base / environment).resolve() / "bin/python"
+    try:
+        found = native.run(
+            [python, "-I", "-c", IMAGE_OPTIONS, folder / "weights", model_id],
+            env,
+            "Image options",
+            300,
+        )
+        options = json.loads(found.splitlines()[-1])
+    except native.Stopped:
+        raise
+    except (RuntimeError, ValueError, IndexError):
+        return None
+    if not isinstance(options, dict):
+        return None
+    tasks = options.get("tasks")
+    if not (
+        isinstance(tasks, list)
+        and all(isinstance(t, str) for t in tasks)
+        and IMAGE_TASKS & set(tasks)
+    ):
+        return None
+    number = (int, float)
+    options = {
+        "tasks": [t for t in tasks if t in IMAGE_TASKS],
+        **{
+            k: v if isinstance(v, number) and not isinstance(v, bool) else None
+            for k, v in options.items()
+            if k in ("steps", "guidance", "true_cfg", "width", "height")
+        },
+    }
+    native.write_record(cache, {**key, "options": options})
+    return options
+
+
 def launch(spec, folder, name):
     proc = None
     try:
@@ -939,6 +1030,17 @@ def launch(spec, folder, name):
             and cards.canonical(card.get("family")) == "llm"
         ):
             spec["vision"] = reads_images(card, folder / "weights")
+        # `image` is a Docker worker's image, so these go by another name.
+        spec.pop("image_options", None)
+        if (
+            spec.get("profile") == "card"
+            and card.get("family") == "diffusion-media"
+            and spec.get("media_kind", card.get("media_kind", "auto")) != "video"
+            and spec.get("environment")
+        ):
+            options = image_options(spec, folder)
+            if options:
+                spec["image_options"] = options
         checkpoint = checkpoint_kernel(spec, folder / "weights")
         # A server must not start without the cleanup below.
         with native.shielded():

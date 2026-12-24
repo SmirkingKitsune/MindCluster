@@ -1,0 +1,748 @@
+/* The Image studio: a settings rail, the canvas, and the takes, filling the
+   window's height so the canvas gets every pixel the controls don't need. */
+.image {
+  --map-accent: var(--map-image);
+  /* A neutral surround for judging colour, in either theme. */
+  --matte: var(--bg-300);
+}
+
+/* .page's own rules load after this file, so these name both classes. */
+.page.image {
+  max-width: 1680px;
+  height: 100%;
+  min-height: 600px;
+  padding-block: var(--space-6);
+  gap: var(--space-4);
+  container-type: inline-size;
+}
+
+[data-theme="dark"] .image {
+  --matte: var(--bg-000);
+}
+
+/* The studio's own width decides its layout. The page around it is the
+   container, since a container can't restyle itself. */
+.studio-mount {
+  height: 100%;
+  container: studio-mount / inline-size;
+}
+
+.image-branch {
+  display: contents;
+}
+
+.image-branch[hidden] {
+  display: none;
+}
+
+.image-work {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr) 96px;
+  gap: var(--space-4);
+}
+
+/* The canvas needs the height, so on a wide window the branches sit beside the
+   studio's name, on one shared line. 924px is 860px inside the page's padding. */
+@container studio-mount (min-width: 924px) {
+  .page.image {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    column-gap: 0;
+  }
+
+  .image > .studio-head {
+    padding-bottom: var(--space-3);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .image > .studio-branches {
+    align-self: end;
+    justify-content: flex-end;
+  }
+
+  .image .image-work,
+  .image > .studio-planned {
+    grid-column: 1 / -1;
+  }
+}
+
+.image .field-label {
+  font: 500 12px/16px var(--font-sans);
+}
+
+.image-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* The rail: settings scroll on their own, the action stays in reach. */
+.image-rail {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-100);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+
+.image-rail-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-5);
+}
+
+.image-rail-foot {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-5);
+  border-top: 1px solid var(--line);
+}
+
+.image-rail-foot p {
+  margin: 0;
+}
+
+.image-prompt {
+  min-height: 120px;
+}
+
+/* Aspect and count choices: small segments rather than a menu, since the shape
+   is what changes the frame. */
+.image-aspects,
+.image-segments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.image-aspect,
+.image-segment {
+  min-width: 40px;
+  height: var(--size-control-sm);
+  padding: 0 var(--space-2);
+  color: var(--ink-muted);
+  font: 500 12px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-100);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.image-aspect:hover,
+.image-segment:hover {
+  color: var(--ink);
+  border-color: var(--line-strong);
+}
+
+.image-aspect[aria-pressed="true"],
+.image-segment[aria-pressed="true"] {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--map-accent) 14%, var(--bg-100));
+  border-color: var(--map-accent);
+}
+
+.image-dimensions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: end;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.image .image-dimensions .field .in {
+  font: 500 13px/20px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Steps of 16 pixels are quicker to type than to click through. */
+.image-dimensions .in {
+  appearance: textfield;
+}
+
+.image-dimensions .in::-webkit-inner-spin-button,
+.image-dimensions .in::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
+}
+
+.image-lock {
+  display: grid;
+  place-items: center;
+  width: var(--size-control-md);
+  height: var(--size-control-md);
+  color: var(--ink-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.image-lock:hover {
+  background: var(--bg-200);
+}
+
+.image-lock[aria-pressed="true"] {
+  color: var(--map-accent);
+}
+
+.image-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));
+  gap: var(--space-3);
+}
+
+.image-more summary {
+  width: fit-content;
+  margin-bottom: var(--space-3);
+  color: var(--ink-muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.image-more summary:hover {
+  color: var(--ink);
+}
+
+/* Reference images, as chips that show what they are. */
+.image-references {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.image-reference,
+.image-reference-add {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  border-radius: var(--radius-sm);
+}
+
+.image-reference img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+}
+
+.image-reference-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  color: var(--ink);
+  background: var(--bg-100);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-full);
+  cursor: pointer;
+}
+
+.image-reference-add {
+  display: grid;
+  place-items: center;
+  color: var(--ink-muted);
+  background: transparent;
+  border: 1px dashed var(--line-strong);
+  cursor: pointer;
+}
+
+.image-reference-add:hover {
+  color: var(--map-accent);
+  border-color: var(--map-accent);
+}
+
+/* The stage: the open take's bar, the canvas, then zoom and how it was made. */
+.image-stage {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-100);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+
+.image-stage[data-over="true"] {
+  border-color: var(--map-accent);
+}
+
+.image-take-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  min-height: 48px;
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--line);
+}
+
+.image-take-title {
+  flex: 1 1 180px;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-weight: 500;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.image-take-actions {
+  gap: var(--space-1);
+}
+
+.image-icon-button {
+  width: var(--size-control-sm);
+  padding: 0;
+}
+
+.image-matte {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--matte);
+  cursor: grab;
+  touch-action: none;
+  outline: none;
+}
+
+.image-matte:active {
+  cursor: grabbing;
+}
+
+.image-matte:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--focus);
+}
+
+/* The frame: before a run, the exact shape and size that will come back; while
+   the model works, its outline marches; afterwards, it is the image. */
+.image-frame {
+  position: absolute;
+  background: color-mix(in srgb, var(--map-accent) 6%, var(--matte));
+}
+
+.image-frame[data-filled="true"] {
+  background: transparent;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 10%, transparent);
+}
+
+.image-frame-size {
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  margin-bottom: 6px;
+  color: var(--map-accent);
+  font: 500 12px/16px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.image-frame-line {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.image-frame-line rect {
+  x: 0.75px;
+  y: 0.75px;
+  width: calc(100% - 1.5px);
+  height: calc(100% - 1.5px);
+  fill: none;
+  stroke: var(--map-accent);
+  stroke-width: 1.5;
+  stroke-dasharray: 7 5;
+}
+
+.image-frame[data-busy="true"] .image-frame-line rect {
+  animation: image-march 0.9s linear infinite;
+}
+
+@keyframes image-march {
+  to {
+    stroke-dashoffset: -12;
+  }
+}
+
+.image-frame[data-busy="true"][data-filled="true"] img {
+  opacity: 0.45;
+}
+
+.image-frame img {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+}
+
+.image-frame img[data-sharp="true"] {
+  image-rendering: pixelated;
+}
+
+.image-before {
+  object-fit: contain;
+  background: var(--matte);
+}
+
+/* Compare: a divider to drag between the image before and after the edit. */
+.image-wipe {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 24px;
+  margin-left: -12px;
+  cursor: ew-resize;
+  touch-action: none;
+  outline: none;
+}
+
+.image-wipe::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 11px;
+  width: 2px;
+  background: var(--map-accent);
+}
+
+.image-wipe-grip {
+  position: absolute;
+  top: 50%;
+  left: 4px;
+  width: 16px;
+  height: 36px;
+  margin-top: -18px;
+  background: var(--bg-100);
+  border: 2px solid var(--map-accent);
+  border-radius: var(--radius-full);
+}
+
+.image-wipe:focus-visible .image-wipe-grip {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.image-wipe-tag {
+  position: absolute;
+  top: var(--space-2);
+  padding: 1px var(--space-2);
+  color: var(--ink);
+  font-size: 11px;
+  background: color-mix(in srgb, var(--bg-100) 85%, transparent);
+  border-radius: var(--radius-xs);
+  pointer-events: none;
+}
+
+.image-wipe-tag[data-side="before"] {
+  left: var(--space-2);
+}
+
+.image-wipe-tag[data-side="after"] {
+  right: var(--space-2);
+}
+
+/* What the canvas says: what to do first, or how long the model has worked. */
+.image-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: var(--space-8);
+  pointer-events: none;
+}
+
+.image-overlay > * {
+  pointer-events: auto;
+}
+
+.image-empty {
+  max-width: 38ch;
+  color: var(--ink-muted);
+  text-align: center;
+}
+
+.image-empty p {
+  margin: 0;
+}
+
+.image-empty .stack > div {
+  display: flex;
+  justify-content: center;
+}
+
+.image-working {
+  display: flex;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-1) var(--space-3);
+  color: var(--ink);
+  font-weight: 500;
+  background: color-mix(in srgb, var(--bg-100) 80%, transparent);
+  border-radius: var(--radius-full);
+}
+
+.image-working span {
+  color: var(--map-accent);
+  font: 500 13px/22px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.image-error {
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  border-top: 1px solid var(--line);
+}
+
+/* Edit's instruction sits under the picture it changes. */
+.image-instruct {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-top: 1px solid var(--line);
+}
+
+.image-instruct-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.image-instruct textarea {
+  min-height: var(--size-control-md);
+  max-height: 120px;
+  field-sizing: content;
+  resize: none;
+}
+
+.image-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 40px;
+  padding: var(--space-1) var(--space-2);
+  border-top: 1px solid var(--line);
+}
+
+.image-zoom {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.image-tool {
+  height: var(--size-control-sm);
+  padding: 0 var(--space-2);
+  color: var(--ink-muted);
+  font: 500 12px/1 var(--font-sans);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.image-tool:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--bg-200);
+}
+
+.image-tool[aria-pressed="true"] {
+  color: var(--ink);
+  background: var(--bg-200);
+  border-color: var(--line);
+}
+
+.image-tool:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.image-tool-icon {
+  display: grid;
+  place-items: center;
+  width: var(--size-control-sm);
+  padding: 0;
+}
+
+.image-divider {
+  width: 1px;
+  height: 16px;
+  margin-inline: var(--space-2);
+  background: var(--line);
+}
+
+.image-readout {
+  min-width: 4.5ch;
+  color: var(--ink-muted);
+  font: 500 12px/16px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.image-recipe {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  min-width: 0;
+  margin: 0 0 0 auto;
+  overflow: hidden;
+  color: var(--ink-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.image-recipe span:first-child:not(.image-readout) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.image-recipe .image-readout {
+  flex: none;
+}
+
+/* Takes: every image the branch holds, newest first. */
+.image-takes {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.image-takes-title {
+  margin: 0 0 var(--space-2);
+  font: 600 13px/20px var(--font-sans);
+}
+
+.image-takes-title .muted {
+  margin-left: var(--space-1);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.image-takes ul {
+  display: grid;
+  align-content: start;
+  gap: var(--space-2);
+  min-height: 0;
+  margin: 0;
+  padding: 2px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.image-thumb {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  padding: 0;
+  overflow: hidden;
+  background: var(--matte);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.image-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.image-thumb:hover {
+  border-color: var(--line-strong);
+}
+
+.image-thumb[aria-current="true"] {
+  border-color: var(--map-accent);
+  box-shadow: 0 0 0 1px var(--map-accent);
+}
+
+.image-thumb:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .image-frame[data-busy="true"] .image-frame-line rect {
+    animation: none;
+  }
+}
+
+/* Narrower: slimmer side columns. */
+@container (max-width: 1080px) {
+  .image-work {
+    grid-template-columns: 264px minmax(0, 1fr) 80px;
+  }
+}
+
+/* Narrower still: the takes run under the canvas. */
+@container (max-width: 860px) {
+  .image-work {
+    grid-template-columns: 232px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+
+  .image-rail {
+    grid-row: 1 / span 2;
+  }
+
+  .image-takes ul {
+    grid-auto-flow: column;
+    grid-auto-columns: 64px;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .image-takes-title {
+    margin-bottom: var(--space-1);
+  }
+}
+
+/* Narrowest: one column, settings first, the canvas a fixed height. */
+@container studio-mount (max-width: 664px) {
+  .page.image {
+    height: auto;
+  }
+}
+
+@container (max-width: 600px) {
+  .image-work {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+  }
+
+  .image-rail {
+    grid-row: auto;
+  }
+
+  .image-rail-body {
+    flex: none;
+    overflow: visible;
+  }
+
+  .image-stage {
+    height: 70vh;
+    min-height: 420px;
+  }
+}
