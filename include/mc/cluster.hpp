@@ -1,4 +1,5 @@
 #pragma once
+#include "attachments.hpp"
 #include "gateway.hpp"
 #include "intelligence.hpp"
 #include "scheduler.hpp"
@@ -58,6 +59,7 @@ class Cluster {
     State state;
     Scheduler scheduler;
     Intelligence intelligence;
+    Attachments attachments;
     explicit Cluster(const Config &);
     ~Cluster();
     J members();
@@ -81,6 +83,9 @@ class Cluster {
     // The model a request that names none goes to: the only ready model that can serve
     // it, or else the only stopped one that scaling would start for it.
     string sole_model(const std::function<bool(const J &)> &serves);
+    // What an online deployment of a model, by name, alias or adapter, reports about chats,
+    // with `images` for whether it reads them. Null when no online peer has the model.
+    J chat_options(const string &name);
     J serial(string key, const std::function<J()> &);
 };
 } // namespace mc

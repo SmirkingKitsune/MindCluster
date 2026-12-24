@@ -94,8 +94,8 @@ async function main() {
     await p.locator('[data-sector="chat"] > path').click();
     assert.equal(await expanded("Chat"), "true");
     assert.equal(await expanded("Audio"), "false");
-    await p.locator('[data-sector="chat/attach"] > path').click();
-    assert.equal(await expanded("Attach"), "true");
+    await p.locator('[data-sector="chat/talk"] > path').click();
+    assert.equal(await expanded("Talk"), "true");
     await map
       .getByRole("button", { name: "Agents", exact: true })
       .press("Enter");
@@ -131,7 +131,7 @@ async function main() {
     await button("Home");
     await map.getByRole("button", { name: "Chat", exact: true }).press("Enter");
     await map.getByRole("button", { name: "Type", exact: true }).press("Enter");
-    await p.getByRole("radio", { name: "Conversation-only memory" }).waitFor();
+    await p.getByRole("heading", { name: /^Ask / }).waitFor();
     await button("Home");
     await map
       .getByRole("button", { name: "Nodes & cluster", exact: true })
@@ -295,7 +295,7 @@ async function main() {
       .waitFor();
     await button("Models");
     await button("Try it");
-    await p.getByRole("radio", { name: "Conversation-only memory" }).waitFor();
+    await p.getByRole("heading", { name: /^Ask / }).waitFor();
     await button("Models");
     await button("Deploy model");
     await p.getByRole("heading", { name: "Name apps will use" }).waitFor();
@@ -364,13 +364,13 @@ async function main() {
     for (const folder of [card, older, plain, "probe-card-retired"])
       fs.rmSync(path.resolve(staging, folder), { recursive: true });
 
-    await button("Conversations");
+    await button("Chat");
     // Each chat stream's tokens carry its id, and stopping one leaves the
     // others running.
     const probe = await p.evaluate(async () => {
       const tokens = {};
-      const unlisten = window.mind.listen((stream, text) => {
-        tokens[stream] = (tokens[stream] ?? "") + text;
+      const unlisten = window.mind.listen((stream, text, kind) => {
+        if (kind === "text") tokens[stream] = (tokens[stream] ?? "") + text;
       });
       const chat = (stream, input) =>
         window.mind
@@ -393,64 +393,61 @@ async function main() {
     assert.deepEqual(probe.tokens, {
       "probe-2": "Test response: Second stream",
     });
-    const localMemory = p.getByRole("radio", {
-      name: "Conversation-only memory",
-    });
-    assert(await localMemory.isChecked());
-    await p.getByLabel("Message").fill("Keep in this conversation");
+    const newChat = async (kind) => {
+      await button("New chat");
+      await p
+        .getByRole("group", { name: "New chat" })
+        .getByRole("button", { name: kind })
+        .click();
+    };
+    const answered = (text) =>
+      p.getByText("Test response: " + text, { exact: false }).waitFor();
+    const shown = (name) =>
+      p.getByRole("button", { name, exact: true }).last().waitFor();
+    const recent = p.locator(".chat-recent").getByRole("button");
+    await p.getByLabel("Message").fill("Keep in this chat");
     await button("Send");
-    await p.getByText(/first token \d+ ms/).waitFor();
-    await p.getByText("Conversation-only memory", { exact: true }).waitFor();
-    await button("New chat");
-    await button("Keep in this conversation");
-    await p.getByText(/Test response: Keep in this conversation/).waitFor();
-    await p.getByText("Conversation-only memory", { exact: true }).waitFor();
-    await button("New chat");
-    await p
-      .getByRole("radio", { name: "Global + conversation memory" })
-      .check();
+    await answered("Keep in this chat");
+    await shown("Copy");
+    await newChat(/^New chat Remembers/);
+    await recent.filter({ hasText: "Keep in this chat" }).click();
+    await answered("Keep in this chat");
+    assert.equal(await p.getByText("Global memory").count(), 0);
+    await newChat(/^New chat with global memory/);
+    await p.getByText("Global memory", { exact: true }).waitFor();
     await p.getByLabel("Message").fill("Check memory");
     await button("Send");
-    await p
-      .getByText("Test response: Check memory", { exact: false })
-      .waitFor();
-    await p.getByText(/first token \d+ ms/).waitFor();
-    await button("New chat");
-    await button("Check memory");
-    await p
-      .getByText("Test response: Check memory", { exact: false })
-      .waitFor();
+    await answered("Check memory");
+    await shown("Branch here");
+    await newChat(/^New chat Remembers/);
+    await recent.filter({ hasText: "Check memory" }).click();
+    await answered("Check memory");
     await button("Branch here");
-    await p.getByRole("heading", { name: "Branch · Check memory" }).waitFor();
-    await p
-      .getByText("Global + conversation memory", { exact: true })
-      .waitFor();
-    await p
-      .getByText("Test response: Check memory", { exact: false })
-      .waitFor();
-    await p.getByLabel("Message").fill("Draft stays here");
-    await button("New private chat");
+    await p.getByRole("heading", { name: "Branch of Check memory" }).waitFor();
+    await p.getByText("Global memory", { exact: true }).waitFor();
+    await answered("Check memory");
+    await p.getByLabel("Message").fill("Draft goes with its chat");
+    await newChat(/^New private chat/);
     assert.equal(await p.getByLabel("Message").inputValue(), "");
-    await p.getByText(/Private · Memory off/).waitFor();
+    await p.getByText("Private, not saved", { exact: true }).waitFor();
+    await p.getByLabel("Message").fill("Keep this here");
+    await p.keyboard.press("Enter");
+    await answered("Keep this here");
+    await shown("Copy");
     assert.equal(
       await p.getByRole("button", { name: "Branch here" }).count(),
       0,
     );
-    await p.getByLabel("Message").fill("Keep this here");
-    await p.keyboard.press("Enter");
-    await p
-      .getByText("Test response: Keep this here", { exact: false })
-      .waitFor();
     // Replies render as Markdown. What the person typed stays as typed.
     const typed = "**Bold** and `code`\n\n```js\nlet x = 1;\n```";
     await p.getByLabel("Message").fill(typed);
     await button("Send");
-    const reply = p.locator("article.lt-msg-assistant").last();
+    const reply = p.locator("article.chat-reply").last();
     await reply.locator("strong", { hasText: "Bold" }).waitFor();
     assert.equal(await reply.locator("p code").textContent(), "code");
     assert.equal(await reply.locator("pre code").textContent(), "let x = 1;");
     assert.equal(
-      await p.locator("article.lt-msg-user .lt-msg-body").last().textContent(),
+      await p.locator(".chat-user .lt-msg-body").last().textContent(),
       typed,
     );
 
@@ -474,14 +471,13 @@ async function main() {
     await p.getByText("Green", { exact: true }).waitFor({ state: "detached" });
 
     // An unsaved chat lasts until the window closes.
-    await button("Conversations");
-    await p
-      .getByText("Test response: Keep this here", { exact: false })
-      .waitFor();
-    assert.equal(
-      await p.getByRole("button", { name: "Keep this here" }).count(),
-      0,
-    );
+    await button("Chat");
+    await answered("Keep this here");
+    await p.keyboard.press("Control+k");
+    const history = p.getByRole("dialog", { name: "History" });
+    await history.getByText("Keep in this chat").waitFor();
+    assert.equal(await history.getByText("Keep this here").count(), 0);
+    await p.keyboard.press("Escape");
 
     // The maximum LoRA rank takes a whole number from 0 to 4096. A save that
     // leaves a cached card needing new weights says so.

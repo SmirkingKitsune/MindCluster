@@ -728,6 +728,7 @@ J Runtime::change(J spec) {
         // The worker helper reads these from the checkpoint at launch.
         spec.erase("vision");
         spec.erase("image_options");
+        spec.erase("chat_options");
         if (profile == "card") {
             string family = card.at("family");
             spec["revision"] = card.at("revision");
@@ -821,11 +822,18 @@ J Runtime::change(J spec) {
     workers[id] = spec;
     persist();
     jobs.insert(id);
+    // The checks above need a measurement. Without one the helper makes an estimate, once
+    // the worker this replaces has stopped and the checkpoint's size is known.
+    bool first = (cmd == "deploy" || cmd == "start") &&
+                 !performance.required(Performance::identity(hw, spec));
     // A finished helper for this worker has left the lock, so replacing it joins at once.
-    tasks[id] = std::jthread([this, spec, cmd, id, prev] {
+    tasks[id] = std::jthread([this, spec, cmd, id, prev, first] {
         J result;
         try {
-            result = invoke(cmd, spec);
+            J job = spec;
+            if (first)
+                job["first_launch"] = true;
+            result = invoke(cmd, std::move(job));
         } catch (const std::exception &e) {
             result = prev.empty() ? spec : prev;
             result["error"] = e.what();

@@ -12,6 +12,7 @@ bin_dir.mkdir()
 log = Path(tmp.name) / "docker.log"
 pulling = Path(tmp.name) / "pulling"
 validating = Path(tmp.name) / "validating"
+starting = Path(tmp.name) / "starting"
 free = Path(tmp.name) / "free"
 free.write_text("24000")
 keyfile = Path(tmp.name) / "key"
@@ -38,6 +39,7 @@ esac
 (bin_dir / "python3").write_text(
     f"""#!/bin/sh
 if [ "$2" = validate-card ]; then touch {validating}; sleep 3; fi
+if [ "$2" = start ]; then cp "$3" {starting}.new; mv {starting}.new {starting}; fi
 exec {python} "$@"
 """
 )
@@ -194,7 +196,21 @@ def launch(beside, memory):
     return learned
 
 
+def first_launch():
+    """Whether the daemon asked the helper to estimate the memory "late" needs."""
+    return json.loads(starting.read_text()).get("first_launch", False)
+
+
 assert launch("near", 10000) == {}
+assert first_launch()
 assert launch("far", 10000)["peak_mib"] == 10000
+assert first_launch()
+# Once measured, the daemon checks what the model really used.
+starting.unlink()
+free.write_text("24000")
+read_hardware()
+manage("start", "late")
+wait(starting.exists)
+assert not first_launch() and "first_launch" not in worker("late")
 node.stop()
 print("Deployments don't hold up inference or other workers")

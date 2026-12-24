@@ -406,7 +406,7 @@ function CardList({
                 {ready ? (
                   <Button
                     size="sm"
-                    onClick={() => go("Conversations", { worker: ready })}
+                    onClick={() => go("Chat", { worker: ready })}
                   >
                     Try it
                   </Button>

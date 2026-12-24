@@ -631,6 +631,31 @@ def estimate(card, metadata, config, draft, settings, count, unified=False):
     }
 
 
+# What a model's cache and working memory take, and what the rest of the system keeps,
+# on a machine whose GPU shares the system's memory. Voice, music and omni models run
+# more stages beside their engine: under load Drama 3 takes 30 GiB more than its weights.
+ROOM = 16 * 1024**3
+STAGED_ROOM = 32 * 1024**3
+
+
+def shortfall(family, weights, free_mib, total_mib):
+    """Why a model of this many bytes, never measured, may not fit in memory that the
+    system also uses, or "" when it should.
+
+    With little else in memory, only weights that can't fit count against it: closing
+    programs would free nothing, and the rest is an estimate."""
+    free, total = free_mib * MIB, total_mib * MIB
+    room = STAGED_ROOM if family in cards.OMNI - {"asr"} else ROOM
+    need = weights + max(2 * 1024**3, math.ceil(weights * 0.15)) + room
+    if free >= need or (free >= weights and free >= 0.75 * total):
+        return ""
+    return (
+        f"This model may need about {math.ceil(need / 1024**3)} GiB of memory, and "
+        f"{free // 1024**3} GiB is free. Close programs that use memory, then try "
+        "again."
+    )
+
+
 def trained_elsewhere(base, repo):
     # Only a Hub repository can be compared. Training often records a local path.
     hub = isinstance(base, str) and re.fullmatch(

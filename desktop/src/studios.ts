@@ -73,18 +73,18 @@ export const STUDIOS: Studio[] = [
         input: "text",
         output: "text",
         about: "Send messages to a chat model and keep the thread.",
-        families: [...TEXT, "omni"],
-        view: "Conversations",
+        families: TEXT,
+        view: "Chat",
       },
       {
         id: "attach",
         label: "Attach",
         input: "files",
         output: "text",
-        about:
-          "Add images, video or audio to a message for models that can read them.",
-        families: [...VISION, "audio"],
+        about: "Add images or text files to a message.",
+        families: TEXT,
         images: true,
+        view: "Chat",
       },
       {
         id: "talk",

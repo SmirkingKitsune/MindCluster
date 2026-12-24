@@ -223,25 +223,6 @@
   color: var(--on-danger);
 }
 
-.lt-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  height: var(--size-control-md);
-  padding: 0 var(--space-3) 0 var(--space-2);
-  border-radius: var(--radius-full);
-  border: 1px solid var(--line-strong);
-  background: var(--bg-200);
-  color: var(--ink);
-  font: 500 13px/20px var(--font-sans);
-  cursor: pointer;
-}
-.lt-chip:hover {
-  background: var(--bg-300);
-}
-.lt-chip-ready {
-  background: var(--signal-soft);
-}
 .lt-dot {
   width: 8px;
   height: 8px;
@@ -265,12 +246,6 @@
   }
 }
 
-.lt-msg {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  max-width: var(--size-measure);
-}
 .lt-msg-head {
   font: 500 12px/16px var(--font-sans);
   color: var(--ink-muted);
@@ -280,9 +255,6 @@
   line-height: 24px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-.lt-msg-user {
-  align-self: flex-end;
 }
 
 /* Markdown in model output */
@@ -390,16 +362,6 @@
   color: var(--ink-muted);
   overflow-wrap: anywhere;
 }
-.lt-msg-user .lt-msg-body {
-  background: var(--bg-200);
-  border-radius: var(--radius-md);
-  padding: var(--space-2) var(--space-3);
-}
-.lt-msg-meta {
-  font: 400 12px/16px var(--font-mono);
-  color: var(--ink-faint);
-  font-variant-numeric: tabular-nums;
-}
 .lt-caret {
   display: inline-block;
   width: 8px;
@@ -441,15 +403,6 @@
   outline: none;
 }
 .lt-composer textarea::placeholder {
-  color: var(--ink-faint);
-}
-.lt-composer-bar {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--space-3);
-}
-.lt-composer-count {
   color: var(--ink-faint);
 }
 .lt-spin {

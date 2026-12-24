@@ -5,16 +5,8 @@ import {
   type ButtonHTMLAttributes,
   type ReactNode,
 } from "react";
-import {
-  ArrowUp,
-  ChevronDown,
-  LoaderCircle,
-  Minus,
-  Square,
-  X,
-} from "lucide-react";
+import { LoaderCircle, Minus, Square, X } from "lucide-react";
 import { PROFILES, STATES, call, poll, size, type Worker } from "./data";
-import { Markdown } from "./markdown";
 
 const cx = (...names: (string | false | undefined)[]) =>
   names.filter(Boolean).join(" ");
@@ -58,7 +50,7 @@ export function Mark({ size = 16 }: { size?: number }) {
   );
 }
 
-export function TitleBar({ slot }: { slot: (el: HTMLElement | null) => void }) {
+export function TitleBar() {
   const act = (action: string) => () => call("window", { action });
   return (
     <header className="lt-titlebar">
@@ -66,7 +58,7 @@ export function TitleBar({ slot }: { slot: (el: HTMLElement | null) => void }) {
         <Mark size={14} />
         MindCluster
       </div>
-      <div className="lt-titlebar-center" ref={slot} />
+      <div className="lt-titlebar-center" />
       <div className="lt-wcs">
         <button
           className="lt-wc"
@@ -91,31 +83,6 @@ export function TitleBar({ slot }: { slot: (el: HTMLElement | null) => void }) {
         </button>
       </div>
     </header>
-  );
-}
-
-export function ModelChip({
-  name,
-  ready,
-  open,
-  onClick,
-}: {
-  name: string;
-  ready: boolean;
-  open: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      className={cx("lt-chip", ready && "lt-chip-ready")}
-      aria-haspopup="menu"
-      aria-expanded={open}
-      onClick={onClick}
-    >
-      <span className={cx("lt-dot", ready && "lt-dot-ready")} />
-      {name}
-      <ChevronDown size={14} strokeWidth={1.75} />
-    </button>
   );
 }
 
@@ -220,108 +187,6 @@ export function Working({ children }: { children: ReactNode }) {
     <div className="state" role="status">
       <LoaderCircle size={16} strokeWidth={1.75} className="lt-spin" />
       {children}
-    </div>
-  );
-}
-
-// `markdown` is model output, rendered as Markdown before `children`.
-export function ChatMessage({
-  role,
-  name,
-  meta,
-  streaming,
-  markdown,
-  children,
-}: {
-  role: string;
-  name?: string;
-  meta?: ReactNode;
-  streaming?: boolean;
-  markdown?: string;
-  children?: ReactNode;
-}) {
-  const caret = streaming ? (
-    <span className="lt-caret" aria-hidden="true" />
-  ) : undefined;
-  return (
-    <article className={"lt-msg lt-msg-" + role} aria-busy={streaming}>
-      {role !== "user" && <div className="lt-msg-head">{name}</div>}
-      <div className="lt-msg-body">
-        {markdown === undefined ? (
-          <>
-            {children}
-            {caret}
-          </>
-        ) : (
-          <>
-            <Markdown text={markdown} tail={caret} />
-            {children}
-          </>
-        )}
-      </div>
-      {meta && <div className="lt-msg-meta">{meta}</div>}
-    </article>
-  );
-}
-
-export function Composer({
-  placeholder,
-  disabled,
-  generating,
-  tokens,
-  onSend,
-  onStop,
-}: {
-  placeholder: string;
-  disabled: boolean;
-  generating: boolean;
-  tokens?: string;
-  onSend: (text: string) => void;
-  onStop: () => void;
-}) {
-  const [text, set] = useState("");
-  const send = () => {
-    if (disabled || generating || !text.trim()) return;
-    onSend(text.trim());
-    set("");
-  };
-  return (
-    <div className="lt-composer">
-      <textarea
-        rows={2}
-        aria-label="Message"
-        placeholder={placeholder}
-        value={text}
-        onChange={(e) => set(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing)
-            return;
-          e.preventDefault();
-          send();
-        }}
-      />
-      <div className="lt-composer-bar">
-        {tokens && <span className="lt-composer-count numeric">{tokens}</span>}
-        {generating ? (
-          <Button
-            className="lt-btn-icon"
-            aria-label="Stop generating"
-            onClick={onStop}
-          >
-            <Square size={14} strokeWidth={1.75} fill="currentColor" />
-          </Button>
-        ) : (
-          <Button
-            variant="primary"
-            className="lt-btn-icon"
-            aria-label="Send"
-            disabled={disabled || !text.trim()}
-            onClick={send}
-          >
-            <ArrowUp size={16} strokeWidth={1.75} />
-          </Button>
-        )}
-      </div>
     </div>
   );
 }

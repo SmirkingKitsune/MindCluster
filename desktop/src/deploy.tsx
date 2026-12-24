@@ -580,7 +580,7 @@ export function Deploy({
             {live.chat_capable !== false && (
               <Button
                 variant="primary"
-                onClick={() => go("Conversations", { worker: live })}
+                onClick={() => go("Chat", { worker: live })}
               >
                 Try it
               </Button>

@@ -93,6 +93,20 @@ int main(int, char **argv) {
         CHECK(perf.required(key) == 24200 && perf.required(other) == 0);
         auto discrete = hw;
         discrete["unified"] = false;
+        // Omni workers are measured apart from when their cache had no limit. Only shared
+        // memory has one.
+        auto capped = [&](const J &machine, const char *family) {
+            auto speech = w;
+            speech["profile"] = "card";
+            speech["card"] = {{"family", family}};
+            return Performance::identity(machine, speech)
+                .at("profile")
+                .get<string>()
+                .ends_with("-capped");
+        };
+        for (auto family : {"asr", "tts", "omni", "audio"})
+            CHECK(capped(hw, family) && !capped(discrete, family));
+        CHECK(!capped(hw, "llm") && !capped(hw, "diffusion-media"));
         discrete["gpus"][0].update({{"total_mib", 40000}, {"free_mib", 16000}});
         CHECK(Performance::available(discrete, w) == 16000);
         CHECK(Performance::available(hw, w) == 115000);

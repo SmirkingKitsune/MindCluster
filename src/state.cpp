@@ -17,6 +17,30 @@ string table(const string &kind) {
 J op(string k, string t, J v, string parent = "") {
     return {{"kind", k}, {"tenant", t}, {"id", v.at("id")}, {"parent", parent}, {"data", v}};
 }
+// The files behind the images in a stored message, or in a stored response's own input.
+std::set<string> image_files(const J &record) {
+    std::set<string> files;
+    auto scan = [&](const J &item) {
+        if (!item.is_object() || !item.contains("content") || !item["content"].is_array())
+            return;
+        for (auto &part : item["content"]) {
+            if (!part.is_object() || part.value("type", "") != "input_image")
+                continue;
+            auto id = part.value("file_id", J());
+            // A peer sent this. Anything but a plain hash could name a path.
+            if (id.is_string() && id.get_ref<const string &>().size() == 69 &&
+                id.get_ref<const string &>().starts_with("file_") &&
+                id.get_ref<const string &>().find_first_not_of("0123456789abcdef", 5) ==
+                    string::npos)
+                files.insert(id.get_ref<const string &>().substr(5));
+        }
+    };
+    scan(record);
+    if (record.contains("turn") && record["turn"].is_array())
+        for (auto &item : record["turn"])
+            scan(item);
+    return files;
+}
 J without_users(const J &ops) {
     J kept = J::array();
     for (const auto &o : ops)
@@ -72,6 +96,19 @@ State::State(const Config &c) : node(c.id) {
     // the changes it applies.
     sql("CREATE TABLE IF NOT EXISTS memory_removals(tenant TEXT,scope TEXT,digest TEXT,stamp "
         "TEXT,PRIMARY KEY(tenant,scope,digest))");
+    // The image files each stored message uses, derived on every peer from the rows it
+    // stores. An earlier version may already have received such rows from a newer peer.
+    bool derive =
+        sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachment_uses'").empty();
+    sql("CREATE TABLE IF NOT EXISTS attachment_uses(folder TEXT,file TEXT,kind TEXT,id "
+        "TEXT,PRIMARY "
+        "KEY(folder,file,kind,id))");
+    sql("CREATE INDEX IF NOT EXISTS attachment_uses_by_record ON attachment_uses(folder,kind,id)");
+    if (derive)
+        for (string k : {"items", "responses"})
+            for (auto &r :
+                 sql("SELECT tenant,id,data FROM " + k + " WHERE data LIKE '%\"input_image\"%'"))
+                note_images(k, r[0], r[1], J::parse(r[2]));
     sql("CREATE TABLE IF NOT EXISTS tombstones(kind TEXT,tenant TEXT,id TEXT,PRIMARY "
         "KEY(kind,tenant,id))");
     sql("CREATE TABLE IF NOT EXISTS events(origin TEXT,seq INTEGER,clock INTEGER,ops TEXT,PRIMARY "
@@ -203,6 +240,30 @@ void State::note_removal(const string &t, const string &id, const J &next, const
         "SET stamp=max(stamp,excluded.stamp)",
         {t, rows[0][0], sha(content), stamp});
 }
+void State::note_images(const string &k, const string &t, const string &id, const J &v) {
+    auto folder = sha(t);
+    sql("DELETE FROM attachment_uses WHERE folder=? AND kind=? AND id=?", {folder, k, id});
+    bool changed = sqlite3_changes(db) > 0;
+    if (!v.is_null())
+        for (auto &file : image_files(v)) {
+            sql("INSERT INTO attachment_uses VALUES(?,?,?,?)", {folder, file, k, id});
+            changed = true;
+        }
+    if (changed)
+        ++image_changes;
+}
+std::vector<std::pair<string, string>> State::attachments() {
+    std::lock_guard l(mu);
+    std::vector<std::pair<string, string>> out;
+    for (auto &r : sql("SELECT DISTINCT folder,file FROM attachment_uses"))
+        out.emplace_back(r[0], r[1]);
+    return out;
+}
+bool State::uses_attachment(const string &folder, const string &file) {
+    std::lock_guard l(mu);
+    return !sql("SELECT 1 FROM attachment_uses WHERE folder=? AND file=? LIMIT 1", {folder, file})
+                .empty();
+}
 void State::store(const J &o, const string &stamp, int64_t &position) {
     string k = table(o.at("kind")), t = o.at("tenant"), id = o.at("id");
     if (k == "users")
@@ -213,6 +274,8 @@ void State::store(const J &o, const string &stamp, int64_t &position) {
     if (v.is_null()) {
         sql("INSERT OR IGNORE INTO tombstones VALUES(?,?,?)", {k, t, id});
         sql("DELETE FROM " + k + " WHERE tenant=? AND id=?", {t, id});
+        if (k == "items" || k == "responses")
+            note_images(k, t, id, nullptr);
         if (k == "items") {
             sql("DELETE FROM content_parts WHERE tenant=? AND item=?", {t, id});
             sql("DELETE FROM tool_calls WHERE tenant=? AND item=?", {t, id});
@@ -236,6 +299,8 @@ void State::store(const J &o, const string &stamp, int64_t &position) {
         {t, id, o.at("parent"), stamp, std::to_string(position++), v.dump()});
     if (!sqlite3_changes(db))
         return;
+    if (k == "items" || k == "responses")
+        note_images(k, t, id, v);
     if (k == "items") {
         int part = 0;
         if (v.contains("content") && v["content"].is_array())
@@ -491,6 +556,29 @@ void State::erase(string k, string t, string id) {
     auto o = op(k, t, {{"id", id}});
     o["data"] = nullptr;
     write(J::array({o}));
+}
+J State::activity(const string &t) {
+    std::lock_guard l(mu);
+    J out = J::object();
+    // A stamp starts with its time in microseconds.
+    for (auto &r : sql("SELECT parent,max(stamp) FROM items WHERE tenant=? AND parent<>'' GROUP BY "
+                       "parent",
+                       {t}))
+        out[r[0]] = std::stoll(r[1]) / 1000;
+    return out;
+}
+void State::forget_chat(const string &t, const string &cid) {
+    std::lock_guard l(mu);
+    get("conversations", t, cid);
+    J ops = J::array();
+    // The conversation last, so a peer never applies part of this: one event is one change.
+    for (string k : {"items", "responses", "memories"})
+        for (auto &r : sql("SELECT id FROM " + k + " WHERE tenant=? AND parent=?", {t, cid}))
+            ops.push_back(
+                {{"kind", k}, {"tenant", t}, {"id", r[0]}, {"parent", cid}, {"data", nullptr}});
+    ops.push_back(
+        {{"kind", "conversations"}, {"tenant", t}, {"id", cid}, {"parent", ""}, {"data", nullptr}});
+    write(ops);
 }
 void State::append(string t, string cid, J items, J response, J turn, string parent, J job,
                    J background, string memory_conversation) {

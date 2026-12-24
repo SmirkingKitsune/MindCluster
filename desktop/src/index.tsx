@@ -30,7 +30,7 @@ import { Library } from "./library";
 import { CardWorkspace } from "./card-workspace";
 import { Memory } from "./memory";
 import { Models } from "./models";
-import { Conversations } from "./conversations";
+import { ChatStudio } from "./chat";
 import { Agents } from "./agents";
 import { Settings } from "./settings";
 import { Button, TitleBar, Working } from "./ui";
@@ -42,7 +42,7 @@ const NAV: [View, typeof Network][] = [
   ["Home", House],
   ["Cluster", Network],
   ["Models", Boxes],
-  ["Conversations", MessagesSquare],
+  ["Chat", MessagesSquare],
   ["Agents", Bot],
   ["Memory", BrainCircuit],
   ["Settings", Settings2],
@@ -50,7 +50,7 @@ const NAV: [View, typeof Network][] = [
 // The daemon usually answers within a couple of seconds of the app opening.
 const GRACE = 4;
 // Views that open a studio, which stays mounted once opened.
-const STUDIO_VIEWS: View[] = ["Audio", "Image"];
+const STUDIO_VIEWS: View[] = ["Audio", "Image", "Chat"];
 
 function App() {
   const [view, show] = useState<View>("Home");
@@ -63,11 +63,9 @@ function App() {
   const [theme, dress] = useState(
     localStorage.getItem("theme") === "dark" ? "dark" : "light",
   );
-  const [side, sideSlot] = useState<HTMLElement | null>(null);
   // A studio keeps what it made until the app closes, so it stays mounted
   // once opened.
   const [opened, open] = useState<ReadonlySet<View>>(new Set());
-  const [bar, barSlot] = useState<HTMLElement | null>(null);
   const missed = useRef(0);
   const known = useRef(false);
 
@@ -126,14 +124,14 @@ function App() {
   };
   return (
     <div className="window">
-      <TitleBar slot={barSlot} />
+      <TitleBar />
       <div className="panes">
         <div className="side">
           <nav aria-label="Main">
             {NAV.map(([name, Icon]) => {
               const here =
                 view === name ||
-                (STUDIO_VIEWS.includes(view) && name === "Home") ||
+                ((view === "Audio" || view === "Image") && name === "Home") ||
                 (view === "Intelligence" && name === "Cluster") ||
                 ((view === "Deploy" || view === "Library" || view === "Card") &&
                   name === "Models");
@@ -154,7 +152,7 @@ function App() {
               );
             })}
           </nav>
-          <div className="slot" ref={sideSlot} />
+          <div className="slot" />
           <div className="foot" role="status">
             <div className="state">
               <span
@@ -248,14 +246,16 @@ function App() {
               />
             </div>
           )}
-          {status && (
-            <Conversations
-              {...shared}
-              active={!!up && view === "Conversations"}
-              side={side}
-              bar={bar}
-              wanted={view === "Conversations" ? preset.worker?.id : undefined}
-            />
+          {status && opened.has("Chat") && (
+            <div className="chat-mount" hidden={!up || view !== "Chat"}>
+              <ChatStudio
+                {...shared}
+                active={!!up && view === "Chat"}
+                branch={view === "Chat" ? preset.branch : undefined}
+                wanted={view === "Chat" ? preset.worker?.id : undefined}
+                visit={visit}
+              />
+            </div>
           )}
         </main>
       </div>

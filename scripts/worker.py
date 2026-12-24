@@ -92,6 +92,15 @@ STEADY = ("arch", "docker", "rdma", "rdma_ports", "native")
 WIRING = ("links", "cpu_affinity", "numa_node")
 
 
+def system_memory():
+    """The system's memory readings in MiB, by their names in /proc/meminfo."""
+    return {
+        s.split(":")[0]: int(s.split()[1]) // 1024
+        for s in Path("/proc/meminfo").read_text().splitlines()
+        if ":" in s
+    }
+
+
 def hardware(previous=None):
     """Host and GPU state. Given an earlier sample, only memory and GPU readings are
     measured again, and the rest is copied from it."""
@@ -105,11 +114,7 @@ def hardware(previous=None):
         stats.update({k: previous[k] for k in STEADY if k in previous})
     else:
         steady(stats)
-    mem = {
-        s.split(":")[0]: int(s.split()[1]) // 1024
-        for s in Path("/proc/meminfo").read_text().splitlines()
-        if ":" in s
-    }
+    mem = system_memory()
     stats.update(ram_mib=mem["MemTotal"], available_mib=mem["MemAvailable"])
     try:
         fields = "index,name,memory.total,memory.free,utilization.gpu"
@@ -607,6 +612,9 @@ def server_args(spec, weights, container=False, checkpoint=None):
                     flags.append("--text-only")
                 if spec.get("omni_codec"):
                     flags += ["--vocoder.factory.codec_path", str(weights)]
+                tokens = CACHE_TOKENS.get(family, OMNI_CACHE_TOKENS)
+                for stage in spec.get("cache_stages", []):
+                    flags += [f"--{stage}.engine.max_total_tokens", str(tokens)]
                 return flags + ["--model-name", spec["id"]]
             return flags + [
                 "--num-gpus",
@@ -658,6 +666,15 @@ def server_args(spec, weights, container=False, checkpoint=None):
             args += ["--dllm-algorithm", card["dllm"]]
         if family == "embedding":
             args += ["--is-embedding"]
+        if (
+            family == "llm"
+            and not container
+            and spec.get("sglang_version", native.VERSION).split(".post")[0] == "1.0.0"
+        ):
+            # Thinking and tool calls then arrive apart from the reply. SGLang reads
+            # the formats from the chat template, and leaves a parser off when it
+            # finds none. A Docker image can be a version without `auto`.
+            args += ["--reasoning-parser", "auto", "--tool-call-parser", "auto"]
         if spec.get("vision"):
             # SGLang leaves images off for some vision-language checkpoints, such as
             # Gemma 3 and Llama 4, unless asked.
@@ -908,6 +925,76 @@ def speech_options(spec, folder):
     return options
 
 
+# How many tokens a speech, music or omni engine's attention cache holds on a machine
+# whose GPU shares the system's memory. SGLang-Omni otherwise takes most of what is
+# free: 95 GB for a 4 GB model on a DGX Spark. No model's longest request needs more
+# than 40960 tokens, and SGLang takes less when less fits.
+CACHE_TOKENS = {"asr": 40960}
+OMNI_CACHE_TOKENS = 65536
+# Bumped when cache_stages() chooses differently, so a saved answer is read again.
+CACHE_PROBE = 1
+# Reads which stages of a pipeline run an SGLang engine that takes what it finds free.
+# The models listed size their own cache. Prints one line of JSON.
+CACHE_STAGES = """
+import json, sys
+from sglang_omni.cli.serve import engine_stage_names
+from sglang_omni.config.manager import ConfigManager
+config = ConfigManager.from_model_path(sys.argv[1], variant=sys.argv[2] or None).config
+own = {
+    "FunCosyVoice3SGLangModel",
+    "HaruForConditionalGeneration",
+    "NemotronVoiceChatForCausalLM",
+    "YuE2ForCausalLM",
+    "Zonos3ForCausalLM",
+}
+names = []
+if type(config).architecture not in own:
+    engines = {stage.name: stage.engine for stage in config.stages}
+    for name in engine_stage_names(config):
+        sizes = ("kv_cache_bytes", "max_total_tokens")
+        if all(getattr(engines[name], size, None) is None for size in sizes):
+            names.append(name)
+print(json.dumps(names))
+"""
+
+
+def cache_stages(spec, folder):
+    """The stages of an SGLang-Omni model whose cache to limit, or [] if unknown.
+
+    The answer is kept for the runtime it came from."""
+    environment = spec["environment"]["path"]
+    # As --text-only chooses it. Another variant's stages would stop the launch.
+    variant = "text" if spec.get("omni_text_only") else ""
+    key = {"environment": environment, "variant": variant, "probe": CACHE_PROBE}
+    cache = folder / "cache.json"
+    saved = read_json(cache)
+    if saved and all(saved.get(name) == value for name, value in key.items()):
+        return saved.get("stages") or []
+    base = folder.parent.parent
+    env = native.environment(base)
+    env.update(HF_HUB_OFFLINE="1", CUDA_VISIBLE_DEVICES="")
+    python = (base / environment).resolve() / "bin/python"
+    try:
+        found = native.run(
+            [python, "-I", "-c", CACHE_STAGES, folder / "weights", variant],
+            env,
+            "Cache stages",
+            180,
+        )
+        stages = json.loads(found.splitlines()[-1])
+    except native.Stopped:
+        raise
+    except (RuntimeError, ValueError, IndexError):
+        return []
+    if not isinstance(stages, list) or not all(
+        isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]+", name)
+        for name in stages
+    ):
+        return []
+    native.write_record(cache, {**key, "stages": stages})
+    return stages
+
+
 def diffusion_model_id(card):
     """The name SGLang Diffusion knows a checkpoint by: its repository's own name."""
     return card["repo"].rstrip("/").split("/")[-1]
@@ -995,9 +1082,200 @@ def image_options(spec, folder):
     return options
 
 
-def launch(spec, folder, name):
+# Bumped when chat_options() reports more, so a saved answer is read again.
+CHAT_PROBE = 1
+# Reads how a text model thinks from its chat template, without loading weights. The
+# template is rendered as SGLang renders it, because templates differ in the efforts they
+# take and some fail on one they don't know. Prints one line of JSON.
+CHAT_OPTIONS = """
+import json, sys
+from sglang.srt.hf_transformers import get_tokenizer
+from sglang.srt.parser import template_detection as detection
+tokenizer = get_tokenizer(sys.argv[1])
+template = getattr(tokenizer, "chat_template", None)
+force, config = detection.detect_reasoning_pattern(template)
+context = detection.build_detection_context(template, tokenizer, config, force)
+parser = context and detection.match_rules(
+    context, detection.REASONING_PARSER_RULES, "reasoning parser"
+)
+tools = context and detection.match_rules(
+    context, detection.TOOL_CALL_PARSER_RULES, "tool-call parser"
+)
+def render(**options):
+    try:
+        return tokenizer.apply_chat_template(
+            [{"role": "user", "content": "Hello"}],
+            tokenize=False,
+            add_generation_prompt=True,
+            **options,
+        )
+    except Exception:
+        return None
+def toggled(on, **options):
+    return render(enable_thinking=on, thinking=on, **options)
+levels = ("minimal", "low", "medium", "high", "xhigh", "max")
+usual = render()
+answer = None
+if usual is not None:
+    on, off = toggled(True), toggled(False)
+    switch = None
+    if on is not None and off is not None and on != off:
+        switch = "toggle"
+    else:
+        on, off = usual, render(reasoning_effort="none")
+    seen = {level: toggled(True, reasoning_effort=level) for level in levels}
+    seen = {level: text for level, text in seen.items() if text is not None}
+    # A template that takes any word would take a wrong one, so keep to the usual three.
+    odd = toggled(True, reasoning_effort="mindcluster")
+    if odd is not None and "mindcluster" in odd:
+        efforts = [level for level in ("low", "medium", "high") if level in seen]
+    else:
+        efforts = []
+        for level in ("high", "medium", "low", "xhigh", "max", "minimal"):
+            if level in seen and seen[level] not in [seen[e] for e in efforts]:
+                efforts.append(level)
+        if len(efforts) < 2:
+            efforts = []
+    # Some templates take one effort by another name, which SGLang fills in for "low".
+    # Any other effort is what they do anyway.
+    if not efforts and config is not None and config.effort_kwarg:
+        efforts, seen = ["low", "high"], {"high": on}
+    if (
+        switch is None
+        and efforts
+        and off is not None
+        and "mindcluster" not in (odd or "")
+        and off not in [seen.get(e) for e in efforts]
+    ):
+        switch = "effort"
+    if switch:
+        thinking = "switchable"
+        usually = (
+            "off"
+            if usual == off
+            else next((e for e in efforts if seen.get(e) == usual), "on")
+        )
+    else:
+        thinking = "always" if parser else "never"
+        usually = next((e for e in efforts if seen.get(e) == usual), None)
+    if thinking == "never":
+        efforts = []
+        usually = None
+    answer = {
+        "thinking": thinking,
+        "switch": switch,
+        "efforts": [level for level in levels if level in efforts],
+        "default": usually,
+        "tools": bool(tools),
+    }
+print(json.dumps(answer))
+"""
+
+
+def chat_options(spec, folder):
+    """What the Chat studio can ask a text model, or None if unknown.
+
+    `thinking` is "never", "always" or "switchable". `switch` says how to turn it on and
+    off: "toggle" for the template's own switch, or "effort". `efforts` are the levels the
+    template takes, and `default` is the level it uses when none is asked for, or "on" or
+    "off". `tools` is whether SGLang can read the model's tool calls. The answer is kept
+    for the runtime and tokenizer it came from."""
+    environment = spec["environment"]["path"]
+    card = spec.get("card") or {}
+    tokenizer = folder / "weights"
+    if card.get("quantization") == "gguf":
+        tokenizer = folder / "parts/tokenizer/weights"
+    key = {
+        "environment": environment,
+        "probe": CHAT_PROBE,
+        "revision": spec.get("revision", ""),
+    }
+    cache = folder / "chat.json"
+    saved = read_json(cache)
+    if saved and all(saved.get(k) == v for k, v in key.items()):
+        return saved.get("options")
+    base = folder.parent.parent
+    env = native.environment(base)
+    env.update(HF_HUB_OFFLINE="1", CUDA_VISIBLE_DEVICES="")
+    python = (base / environment).resolve() / "bin/python"
+    try:
+        found = native.run(
+            [python, "-I", "-c", CHAT_OPTIONS, tokenizer], env, "Chat options", 180
+        )
+        options = json.loads(found.splitlines()[-1])
+    except native.Stopped:
+        raise
+    except (RuntimeError, ValueError, IndexError):
+        return None
+    if not isinstance(options, dict):
+        return None
+    efforts = options.get("efforts")
+    if (
+        options.get("thinking") not in ("never", "always", "switchable")
+        or options.get("switch") not in (None, "toggle", "effort")
+        or not isinstance(efforts, list)
+        or not all(isinstance(effort, str) for effort in efforts)
+        or not isinstance(options.get("tools"), bool)
+        or not isinstance(options.get("default"), (str, type(None)))
+    ):
+        return None
+    options = {
+        k: options.get(k) for k in ("thinking", "switch", "efforts", "default", "tools")
+    }
+    native.write_record(cache, {**key, "options": options})
+    return options
+
+
+def context_length(spec):
+    """The context a running text worker serves, from its own model list, or None."""
+    request = urllib.request.Request(spec["url"] + "/v1/models")
+    if spec.get("key"):
+        request.add_header("Authorization", "Bearer " + spec["key"])
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            rows = json.load(response).get("data")
+        length = rows[0].get("max_model_len")
+    except (OSError, ValueError, AttributeError, IndexError, KeyError, TypeError):
+        return None
+    return length if type(length) is int and length > 0 else None
+
+
+def stored_weights(folder):
+    """Bytes of the weights a deployment loads, with its adapters and draft."""
+    return sum(
+        path.stat().st_size
+        for part in ("weights", "parts")
+        for path in (folder / part).rglob("*")
+        if path.name.endswith(provisioning.WEIGHTS) and path.is_file()
+    )
+
+
+def hold_back(spec, folder, patience=15):
+    """Refuse to load a model that may not fit in the memory the system also uses.
+
+    A worker that just stopped can take a few seconds to give its memory back."""
+    family = cards.canonical((spec.get("card") or {}).get("family"))
+    weights = stored_weights(folder) // spec.get("nodes", 1)
+    for wait in range(patience, -1, -1):
+        memory = system_memory()
+        problem = provisioning.shortfall(
+            family, weights, memory["MemAvailable"], memory["MemTotal"]
+        )
+        if not problem:
+            return
+        if wait:
+            native.stopped()
+            time.sleep(1)
+    raise RuntimeError(problem)
+
+
+def launch(spec, folder, name, shared=False, first=False):
+    """Start a worker and wait until it answers. `shared` says that its GPU uses the
+    system's memory, and `first` that nobody has measured what it needs."""
     proc = None
     try:
+        if shared and first:
+            hold_back(spec, folder)
         card = spec.get("card") or {}
         if cards.canonical(card.get("family")) in cards.OMNI:
             config_path = folder / "weights/config.json"
@@ -1025,6 +1303,9 @@ def launch(spec, folder, name):
                 options = speech_options(spec, folder)
                 if options:
                     spec["speech"] = options
+            spec.pop("cache_stages", None)
+            if shared and spec.get("environment"):
+                spec["cache_stages"] = cache_stages(spec, folder)
         if (
             spec.get("profile") == "card"
             and cards.canonical(card.get("family")) == "llm"
@@ -1041,6 +1322,15 @@ def launch(spec, folder, name):
             options = image_options(spec, folder)
             if options:
                 spec["image_options"] = options
+        spec.pop("chat_options", None)
+        text = (
+            spec.get("profile") != "card"
+            or cards.canonical(card.get("family")) == "llm"
+        ) and spec.get("rank", 0) == 0
+        if text and spec.get("environment"):
+            options = chat_options(spec, folder)
+            if options:
+                spec["chat_options"] = options
         checkpoint = checkpoint_kernel(spec, folder / "weights")
         # A server must not start without the cleanup below.
         with native.shielded():
@@ -1084,6 +1374,12 @@ def launch(spec, folder, name):
                         "Worker accepted a request without its key. "
                         "Any local account could use it."
                     )
+                context = context_length(spec) if text else None
+                if context:
+                    spec["chat_options"] = {
+                        **spec.get("chat_options", {}),
+                        "context": context,
+                    }
                 spec["state"] = "ready"
                 return
             time.sleep(1)
@@ -1375,6 +1671,7 @@ def worker(action, spec, base):
         raise ValueError(
             "NVIDIA GPU unavailable. Check nvidia-smi and the NVIDIA driver."
         )
+    shared, first = host.get("unified", False), spec.pop("first_launch", False)
     if spec.get("card") and action in ("deploy", "start", "rollback"):
         (base / "logs" / (alias + ".log")).unlink(missing_ok=True)
     if action == "deploy":
@@ -1414,6 +1711,15 @@ def worker(action, spec, base):
                 spec.get("replacing_live", False),
             )
             cards.check(not current["errors"], " ".join(current["errors"]))
+            if shared and first and not spec.get("replacing_live"):
+                # Before a download that can take hours. launch() checks again.
+                problem = provisioning.shortfall(
+                    card["family"],
+                    current["minimum"] // spec.get("nodes", 1),
+                    host["available_mib"],
+                    host["ram_mib"],
+                )
+                cards.check(not problem, problem)
             stage = card_stage(base, spec, card)
             provisioning.disk_check(
                 base,
@@ -1470,7 +1776,7 @@ def worker(action, spec, base):
     else:
         verify(folder)
         spec = read_deployment(folder / "deployment.json", key)
-        launch(spec, folder, name)
+        launch(spec, folder, name, shared, first)
         return spec
     backup = base / "staging" / (alias + "-retired")
     backup.parent.mkdir(exist_ok=True)
@@ -1489,7 +1795,7 @@ def worker(action, spec, base):
     try:
         with native.shielded():
             stage.rename(folder)
-        launch(spec, folder, name)
+        launch(spec, folder, name, shared, first)
     except Exception as exc:
         with native.shielded():
             if spec.get("card"):
@@ -1514,7 +1820,7 @@ def worker(action, spec, base):
         if had_old:
             # The daemon drained this worker before the swap. Report the state
             # of the restarted deployment, including the failed upgrade reason.
-            launch(old_spec, folder, name)
+            launch(old_spec, folder, name, shared)
             old_spec["error"] = (
                 f"{failure_message(exc, action)}. Previous deployment restored."
             )

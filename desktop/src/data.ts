@@ -29,7 +29,7 @@ export type View =
   | "Models"
   | "Library"
   | "Card"
-  | "Conversations"
+  | "Chat"
   | "Agents"
   | "Memory"
   | "Settings"
@@ -94,7 +94,14 @@ declare global {
   interface Window {
     mind: {
       invoke: (method: string, data?: Data) => Promise<any>;
-      listen: (callback: (stream: string, text: string) => void) => () => void;
+      listen: (
+        callback: (
+          stream: string,
+          text: string,
+          kind: string,
+          index: number,
+        ) => void,
+      ) => () => void;
     };
   }
 }

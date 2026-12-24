@@ -51,5 +51,7 @@ struct Api {
     J compact(const string &tenant, const string &model, const J &history, size_t skip,
               string prior, J &extra, const std::function<void(const string &, size_t)> &save);
     J learn(const J &);
+    // The least thinking a model can do, for the daemon's own short requests.
+    J brief(const string &model);
 };
 } // namespace mc

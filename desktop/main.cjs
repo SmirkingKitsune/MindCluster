@@ -56,6 +56,7 @@ const allowed = new Set([
   "transfer",
   "history",
   "branch",
+  "chat-delete",
   "memory",
   "edit",
   "forget",
@@ -102,6 +103,13 @@ const IMAGE_EDIT = [
 const WAKES = new Set(["chat", "speech", "transcribe", "image", "image-edit"]);
 // Requests that can take longer than Node's fetch waits for a reply.
 const SLOW = new Set(["transfer", "speech", "image", "image-edit"]);
+// The pieces of a chat stream the window shows, and what it calls them.
+const PIECES = {
+  "response.output_text.delta": "text",
+  "response.reasoning_text.delta": "think",
+  "response.reasoning_summary_text.delta": "think",
+  "response.function_call_arguments.delta": "args",
+};
 // What an image's first bytes say it is.
 const imageType = (bytes) =>
   bytes[0] === 0xff && bytes[1] === 0xd8
@@ -542,6 +550,7 @@ async function request(sender, method, payload) {
   let route = admin ? "/admin/" + method : "";
   const user = payload.user || "desktop";
   let data = payload;
+  const conversation = /^conv_[a-f0-9]+$/.test(payload.id) ? payload.id : "";
   if (method === "conversation") {
     route = "/v1/conversations";
     data = {
@@ -549,8 +558,21 @@ async function request(sender, method, payload) {
       memory_scope: payload.memory_scope,
     };
   }
-  if (method === "items" && /^conv_[a-f0-9]+$/.test(payload.id)) {
-    route = "/v1/conversations/" + payload.id + "/items?order=desc&limit=100";
+  // A chat's name and pin. They sync with it.
+  if (method === "chat-metadata" && conversation) {
+    route = "/v1/conversations/" + conversation;
+    const { label, ...rest } = payload.metadata;
+    data = { metadata: { ...rest, label: String(label).slice(0, 100) } };
+  }
+  // The latest items first, or the ones before the item `after`.
+  if (method === "items" && conversation) {
+    route = `/v1/conversations/${conversation}/items?order=desc&limit=100`;
+    if (/^\w+$/.test(payload.after ?? "")) route += "&after=" + payload.after;
+    data = null;
+  }
+  // An image from a saved chat.
+  if (method === "file" && /^file_[a-f0-9]{64}$/.test(payload.id)) {
+    route = `/v1/files/${payload.id}/content`;
     data = null;
   }
   if (method === "chat") {
@@ -568,6 +590,8 @@ async function request(sender, method, payload) {
       store: !!payload.id,
     };
     if (payload.id) data.conversation = payload.id;
+    for (const key of given(payload, ["reasoning", "tools", "instructions"]))
+      data[key] = payload[key];
   }
   if (method === "models") {
     route = "/v1/models";
@@ -681,6 +705,11 @@ async function request(sender, method, payload) {
         audio: new Uint8Array(await result.arrayBuffer()),
         type: result.headers.get("content-type") || "audio/wav",
       };
+    if (method === "file")
+      return {
+        data: new Uint8Array(await result.arrayBuffer()),
+        type: result.headers.get("content-type"),
+      };
     // Images come back as base64. The window gets their bytes.
     if (method === "image" || method === "image-edit") {
       const reply = await result.json();
@@ -694,8 +723,10 @@ async function request(sender, method, payload) {
     if (method !== "chat") return result.json();
     const decoder = new TextDecoder();
     let buffer = "",
-      first = 0,
       final = null;
+    // How long after the request each output item began, by its index. One begins when
+    // the last ends, though its text can come later, as the daemon counts it too.
+    const begun = {};
     try {
       for await (const chunk of result.body) {
         buffer += decoder.decode(chunk, { stream: true });
@@ -704,9 +735,23 @@ async function request(sender, method, payload) {
         for (const line of lines) {
           if (!line.startsWith("data:")) continue;
           const e = JSON.parse(line.slice(5));
-          if (e.type === "response.output_text.delta") {
-            first ||= Date.now();
-            sender.send("token", payload.stream, e.delta);
+          const kind = PIECES[e.type];
+          const index = e.output_index ?? 0;
+          if (kind) {
+            begun[index] ??= Date.now() - started;
+            sender.send("token", payload.stream, e.delta, kind, index);
+          }
+          if (
+            e.type === "response.output_item.added" &&
+            e.item?.type === "function_call"
+          ) {
+            begun[index] ??= Date.now() - started;
+            sender.send("token", payload.stream, e.item.name, "call", index);
+          }
+          if (e.type === "response.output_item.done") {
+            begun[index] ??= Date.now() - started;
+            begun[index + 1] ??= Date.now() - started;
+            sender.send("token", payload.stream, "", "end", index);
           }
           if (
             e.type === "response.completed" ||
@@ -714,7 +759,9 @@ async function request(sender, method, payload) {
           )
             final = e.response;
           if (e.type === "error" || e.type === "response.failed")
-            throw Error(e.message || "Inference failed");
+            throw Error(
+              e.message || e.response?.error?.message || "Inference failed",
+            );
         }
       }
     } catch (error) {
@@ -723,16 +770,11 @@ async function request(sender, method, payload) {
     }
     if (!final) throw Error("Incomplete response");
     return {
-      item_id:
-        final.status === "completed"
-          ? final.output?.findLast(
-              (item) => item.type === "message" && item.role === "assistant",
-            )?.id
-          : undefined,
+      output: final.output ?? [],
       usage: final.usage,
       cut: final.status === "incomplete",
-      first_ms: first ? first - started : 0,
-      output_ms: first ? Date.now() - first : 0,
+      begun,
+      ms: Date.now() - started,
     };
   } finally {
     if (stop) streams.delete(payload.stream);

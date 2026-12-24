@@ -28,7 +28,7 @@ Cluster::Cluster(const Config &cfg)
     : c(cfg), liveness(std::max<int64_t>(1000, c.options.value("peer_timeout_ms", 5000))),
       keep(std::max<int64_t>(0, c.options.value("event_keep_ms", 3600000))),
       retention(std::max<int64_t>(0, c.options.value("event_retention_ms", 604800000))),
-      started(now()), state(c), scheduler(c), intelligence(c, *this) {
+      started(now()), state(c), scheduler(c), intelligence(c, *this), attachments(c, *this, state) {
     if (fs::exists(c.dir / "peers.json"))
         peers = J::parse(read_file(c.dir / "peers.json"));
     if (fs::exists(c.dir / "removed.json"))
@@ -125,8 +125,10 @@ Cluster::Cluster(const Config &cfg)
             beat.request_stop();
     });
     intelligence.start();
+    attachments.start();
 }
 Cluster::~Cluster() {
+    attachments.stop();
     intelligence.stop();
     heart.request_stop();
     monitor.request_stop();
@@ -711,6 +713,8 @@ Reply Cluster::rpc(Request &r, const Sink &emit) {
     }
     if (r.path == "/infer")
         return scheduler.execute(q, q.value("stream", false) ? emit : Sink{});
+    if (r.path == "/attachment")
+        return attachments.serve(q);
     if (r.path == "/artifact")
         return scheduler.runtime.artifact(q);
     if (r.path == "/artifact-data") {
@@ -792,11 +796,33 @@ string Cluster::sole_model(const std::function<bool(const J &)> &serves) {
     require(found.size() == 1, "Specify a model when multiple models support this endpoint");
     return *found.begin();
 }
+J Cluster::chat_options(const string &name) {
+    auto model = resolve_model(name);
+    model.resize(std::min(model.size(), model.find(':')));
+    J found;
+    auto nodes = members();
+    for (const auto &peer : nodes) {
+        if (!peer.value("online", false) || !peer.contains("workers") ||
+            !peer.at("workers").contains(model))
+            continue;
+        const auto &worker = peer.at("workers").at(model);
+        auto options = worker.value("chat_options", J::object());
+        if (!options.is_object())
+            options = J::object();
+        // Copies of one model agree, except where one was started by an older version.
+        options["images"] = reads_images(worker);
+        if (found.is_null() || options.size() > found.size() ||
+            (options["images"] == true && found["images"] == false))
+            found = std::move(options);
+    }
+    return found;
+}
 J Cluster::generate(J r, const Sink &emit, bool extraction) {
     r["model"] = resolve_model(r.at("model"));
 
     string model = r.at("model"), key = Scheduler::prefix(r);
-    bool large = r.at("input").dump().size() >= 32768;
+    bool images = has_images(r.at("input"));
+    bool large = images || r.at("input").dump().size() >= 32768;
     bool schema = r.contains("text") &&
                   r.at("text").value("format", J::object()).value("type", "") == "json_schema";
     auto nodes = members();
@@ -810,9 +836,15 @@ J Cluster::generate(J r, const Sink &emit, bool extraction) {
         intelligence.request(model);
         intelligence.load_on_demand(nodes, model, [&](const J &worker) {
             return worker.value("chat_capable", true) &&
-                   (!schema || worker.value("schema", true)) && model_adapter(worker, requested);
+                   (!schema || worker.value("schema", true)) && (!images || reads_images(worker)) &&
+                   model_adapter(worker, requested);
         });
     }
+    if (images)
+        for (auto &node : nodes)
+            if (node.contains("workers") && node["workers"].contains(model) &&
+                !reads_images(node["workers"].at(model)))
+                node["workers"].erase(model);
     if (separator != string::npos) {
         for (auto &node : nodes) {
             if (!node.contains("workers") || !node["workers"].contains(model))

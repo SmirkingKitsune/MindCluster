@@ -125,15 +125,6 @@ string family(const J &worker) {
     auto name = declared_family(worker);
     return name == "vlm" ? "llm" : name;
 }
-// A text generation worker reads images when its checkpoint has a vision encoder, which
-// the worker helper records as `vision` at launch.
-bool reads_images(const J &worker) {
-    auto name = declared_family(worker);
-    if (name == "omni")
-        return true;
-    auto vision = worker.find("vision");
-    return vision != worker.end() && vision->is_boolean() ? vision->get<bool>() : name == "vlm";
-}
 // The tasks a diffusion worker's pipeline runs (T2I, I2I, TI2I), which the worker helper
 // reads at launch. A worker that hasn't said may take either image route.
 bool runs_image_task(const J &worker, const string &path) {
@@ -359,6 +350,15 @@ bool valid_method(const Endpoint &route, const string &path, const string &metho
 }
 } // namespace
 
+// A text generation worker reads images when its checkpoint has a vision encoder, which
+// the worker helper records as `vision` at launch.
+bool reads_images(const J &worker) {
+    auto name = declared_family(worker);
+    if (name == "omni")
+        return true;
+    auto vision = worker.find("vision");
+    return vision != worker.end() && vision->is_boolean() ? vision->get<bool>() : name == "vlm";
+}
 bool model_alias(const string &name) {
     static const std::regex pattern("[A-Za-z0-9][A-Za-z0-9_.-]{0,95}");
     return std::regex_match(name, pattern);

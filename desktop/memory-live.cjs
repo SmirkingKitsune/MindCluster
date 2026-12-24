@@ -22,10 +22,21 @@ async function live() {
       page.getByRole("button", { name, exact: true }).click();
     await button("Cluster");
     await page.getByText(/Both peers are online/).waitFor();
-    await button("Conversations");
-    await page
-      .getByRole("radio", { name: "Global + conversation memory" })
-      .check();
+    const newChat = async (kind) => {
+      await button("New chat");
+      await page
+        .getByRole("group", { name: "New chat" })
+        .getByRole("button", { name: kind })
+        .click();
+    };
+    const answered = () =>
+      page
+        .locator("article.chat-reply")
+        .last()
+        .getByRole("button", { name: "Copy", exact: true })
+        .waitFor();
+    await button("Chat");
+    await newChat(/^New chat with global memory/);
     const bench = "PINE-" + Date.now().toString().slice(-6);
     const label = "I always prefer my woodworking measurements in millimeters.";
     await page
@@ -35,10 +46,10 @@ async function live() {
           ` Please remember this across chats. For this chat only our bench is called ${bench}. Acknowledge briefly.`,
       );
     await button("Send");
-    await page.getByText(/first token [\d,]+ ms/).waitFor();
+    await answered();
     await button("Branch here");
-    await page.getByRole("heading", { name: /Branch · I always/ }).waitFor();
-    await button("View memory");
+    await page.getByRole("heading", { name: /Branch of I always/ }).waitFor();
+    await button("Memory");
     await page.getByText("Global memories", { exact: true }).waitFor();
     await page.getByText("Used in one chat").waitFor();
     await page.locator(".mem").filter({ hasText: bench }).first().click();
@@ -48,27 +59,24 @@ async function live() {
       path: path.join(__dirname, "../build/memory-live.png"),
     });
     await button("Cancel");
-    await button("Conversations");
+    await button("Cluster");
     fs.writeFileSync(marker, "", { flag: "wx" });
     try {
-      await page.getByText(/Peer sync pending/).waitFor();
+      await page.getByText(/Saved changes sync when this peer/).waitFor();
     } finally {
       fs.unlinkSync(marker);
     }
-    await page
-      .getByText("Global + conversation memory", { exact: true })
-      .waitFor();
-    await button("New private chat");
+    await button("Chat");
+    await page.getByText("Global memory", { exact: true }).waitFor();
+    await newChat(/^New private chat/);
     await page
       .getByLabel("Message")
       .fill(
         "What is our bench called? Use only saved facts, otherwise reply UNKNOWN.",
       );
     await button("Send");
-    await page.getByText(/first token [\d,]+ ms/).waitFor();
-    const answer = await page
-      .locator(".lt-msg-assistant .lt-msg-body")
-      .innerText();
+    await answered();
+    const answer = await page.locator("article.chat-reply .md").innerText();
     assert(/UNKNOWN/i.test(answer) && !answer.includes(bench));
     assert.equal(
       await page.getByRole("button", { name: "Branch here" }).count(),

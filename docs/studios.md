@@ -2,9 +2,9 @@
 
 Home in the desktop app is organized around studios rather than model families. A studio is a working surface named for the medium it works with: chat, audio, image, video and so on. A studio's branches are the same studio set up for a different input. The Audio studio takes text when it speaks, lyrics when it composes and a recording when it transcribes, and all three share its editor, recorder and takes. Building a branch should mostly mean adding an input to its studio, not writing a new page.
 
-Model families still exist. The library, card checks, the gateway and worker launch use them. Each branch names the families that can drive it, and Home's **Model cards** button opens the library filtered to them. Studios cross family lines: an omni model can drive Chat, Audio Speak and Audio Transcribe. Language and vision-language models share one family, text generation (`llm`), and whether a model reads images comes from its checkpoint. A branch that takes images counts only the text generation models that read them, as the gateway does.
+Model families still exist. The library, card checks, the gateway and worker launch use them. Each branch names the families that can drive it, and Home's **Model cards** button opens the library filtered to them. Studios cross family lines: an omni model can drive Chat Talk, Audio Speak and Audio Transcribe. Language and vision-language models share one family, text generation (`llm`), and whether a model reads images comes from its checkpoint. A branch that takes images counts only the text generation models that read them, as the gateway does.
 
-Chat, Agents, three Audio branches (Speak, Transcribe and Compose) and two Image branches (Create and Edit) are built. Everything else on this page is planned. `desktop/src/studios.ts` holds the same catalog that Home draws, and `desktop/studios.test.cjs` checks it against the families in `scripts/cards.py`.
+Agents, two Chat branches (Type and Attach), three Audio branches (Speak, Transcribe and Compose) and two Image branches (Create and Edit) are built. Everything else on this page is planned. `desktop/src/studios.ts` holds the same catalog that Home draws, and `desktop/studios.test.cjs` checks it against the families in `scripts/cards.py`.
 
 In the tables, **Gateway** says whether MindCluster's gateway (`src/gateway.cpp`) already routes what the branch needs.
 
@@ -14,11 +14,19 @@ Talk with a model in a saved conversation.
 
 | Branch | Input → output | Families | Endpoint | Gateway |
 | --- | --- | --- | --- | --- |
-| Type (built: Conversations) | text → text | llm, omni | `/v1/responses`, `/v1/chat/completions` | Yes |
-| Attach | image, video or audio with text → text | llm that reads images, omni, audio | `/v1/chat/completions` | Images and `input_audio` yes. `video_url` parts no |
+| Type (built) | text → text | llm | `/v1/responses` | Yes |
+| Attach (built) | images or text files with text → text | llm that reads images, or any llm for text files | `/v1/responses` | Yes. Video and audio no |
 | Talk | live voice → voice | omni | SGLang-Omni `/v1/realtime` (WebSocket) | No |
 
-Attach adds a file button to the Conversations composer that accepts what the selected model can read. Talk is a call surface on the same thread: server voice activity detection, interruption, and replies spoken by a model with a speech stage, such as Qwen3-Omni or MiniCPM-o.
+Type and Attach are one thread and one composer. Attach keeps the composer's file tray open and lists only the models that read images, when there are any. A message carries up to 8 images of up to 20 MB each and 40 MB in all, and text files of up to 200 KB each, which go in as text. If an image is more than the model's context has room for, the reply offers to send a smaller copy.
+
+A strip on each reply shows where its time went: waiting, thinking, tools and writing. Thinking and tool calls open from their labels. The model menu lists the levels of thinking a model takes, and Off when it can stop thinking. Workers read these from the model's chat template at launch, along with whether it can call tools, so redeploy or restart a text model started by an earlier version to see them.
+
+The **+** menu lists the tools of the MCP servers added under Agents. They're off in every new chat, and each call waits for an answer: run it once, allow that tool in this chat, or don't run it. What you allow lasts until the app closes and is never saved. A model can make 4 calls at a time, over 8 rounds a message.
+
+Dictation writes speech into the message with a deployed speech recognition model. A GPU runs one deployed model at a time, so next to a chat model it needs another GPU or another peer. History finds chats by title, and can pin, rename and delete them. Private chats keep their messages, images and tool results in the window and store nothing.
+
+Talk is a call surface on the same thread: server voice activity detection, interruption, and replies spoken by a model with a speech stage, such as Qwen3-Omni or MiniCPM-o.
 
 ## Agents
 

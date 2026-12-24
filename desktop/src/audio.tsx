@@ -35,13 +35,13 @@ import {
   area,
   clock,
   decode,
-  encodeWav,
   envelope,
   rulerStep,
   shrink,
   timecode,
   type Envelope,
 } from "./wave";
+import { useRecorder } from "./recorder";
 import "./audio.css";
 
 const studio = STUDIOS.find((s) => s.id === "audio")!;
@@ -783,18 +783,11 @@ function Transcribe({
   const [error, setError] = useState("");
   const [over, setOver] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
-  const recorder = useRef<MediaRecorder | null>(null);
-  const [started, setStarted] = useState(0);
-  const [, tick] = useState(0);
+  const recorder = useRecorder();
+  const { started } = recorder;
   // Where the source is playing, so its transcript can follow along.
   const [heard, setHeard] = useState(0);
   const [cue, setCue] = useState<Cue>();
-  useEffect(() => {
-    if (!started) return;
-    const timer = setInterval(() => tick((n) => n + 1), 250);
-    return () => clearInterval(timer);
-  }, [started]);
-  useEffect(() => () => recorder.current?.stop(), []);
 
   // Plays a transcript's clip from a moment, in the editor above.
   function listen(t: Transcript, at: number) {
@@ -812,54 +805,25 @@ function Transcribe({
     choose(await sound(bytes, file.type || "audio/wav", file.name, file.name));
   }
 
-  async function record() {
+  const record = () => {
     setError("");
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch {
-      setError(
-        "MindCluster can't use a microphone. Check that one is connected and that the system lets MindCluster use it.",
-      );
-      return;
-    }
-    const media = new MediaRecorder(stream);
-    const chunks: Blob[] = [];
-    media.ondataavailable = (e) => chunks.push(e.data);
-    media.onstop = async () => {
-      stream.getTracks().forEach((t) => t.stop());
-      try {
-        // Speech models read 16 kHz WAV most widely, whatever the recorder made.
-        const blob = new Blob(chunks, { type: media.mimeType });
-        const { samples } = await decode(
-          new Uint8Array(await blob.arrayBuffer()),
-          16000,
-        );
-        const at = new Date().toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-        });
-        choose(
-          await sound(
-            encodeWav(samples, 16000),
-            "audio/wav",
-            "recording.wav",
-            `Recording at ${at}`,
-          ),
-        );
-      } catch {
-        setError("The recording couldn't be read. Record it again.");
-      }
-    };
-    media.start();
-    recorder.current = media;
-    setStarted(Date.now());
-  }
+    recorder.start().catch((e) => setError(reason(e)));
+  };
 
-  function stop() {
-    recorder.current?.stop();
-    recorder.current = null;
-    setStarted(0);
+  async function stop() {
+    try {
+      const bytes = await recorder.stop();
+      if (!bytes) return;
+      const at = new Date().toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      choose(
+        await sound(bytes, "audio/wav", "recording.wav", `Recording at ${at}`),
+      );
+    } catch (e) {
+      setError(reason(e));
+    }
   }
 
   async function transcribe(event: FormEvent) {

@@ -247,6 +247,20 @@ static J simulate(const J &r, const Sink &emit, int delay) {
     event("completed", {{"response", response}});
     return response;
 }
+// Turns an effort into the switch a model's chat template has. SGLang does that for "none"
+// alone: a template that leaves thinking off stays off at any other effort. A template can
+// also fail on an effort it doesn't list, "none" included.
+static void choose_thinking(J &req, const J &worker) {
+    auto options = worker.value("chat_options", J::object());
+    if (!options.is_object() || options.value("switch", J()) != "toggle" ||
+        !req.contains("reasoning") || !req["reasoning"].is_object() ||
+        !req["reasoning"].value("effort", J()).is_string())
+        return;
+    bool on = req["reasoning"]["effort"] != "none";
+    req["chat_template_kwargs"] = {{"enable_thinking", on}, {"thinking", on}};
+    if (!on || options.value("efforts", J::array()).empty())
+        req.erase("reasoning");
+}
 J Scheduler::execute(J req, const Sink &emit, bool extraction, J *measurement,
                      const string &card_id) {
     string requested = req.at("model"), key = prefix(req);
@@ -274,6 +288,7 @@ J Scheduler::execute(J req, const Sink &emit, bool extraction, J *measurement,
         if (!adapter.empty())
             req["model"] = id + ":" + adapter;
     }
+    choose_thinking(req, w);
     const auto begin = std::chrono::steady_clock::now();
     auto elapsed = [&] {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)

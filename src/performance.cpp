@@ -89,8 +89,15 @@ J Performance::identity(const J &hw, const J &w) {
     string runtime = w.value("runtime", "external");
     string version = runtime == "docker" ? w.value("image", "") : w.value("sglang_version", "");
     string model = w.value("profile", "");
-    if (model == "card" && w.contains("card"))
+    if (model == "card" && w.contains("card")) {
+        string family = w.at("card").value("family", "");
+        bool omni = family == "omni" || family == "tts" || family == "asr" || family == "audio";
         model += "-" + sha(w.at("card").dump() + w.value("tuning", J::object()).dump());
+        // On shared memory these workers once took most of what was free for their cache.
+        // They no longer do, so what was measured then doesn't count against them.
+        if (omni && hw.value("unified", false))
+            model += "-capped";
+    }
     if (model.empty())
         model = "external-" + sha(w.value("id", "") + "|" + w.value("url", ""));
     return {{"profile", model},

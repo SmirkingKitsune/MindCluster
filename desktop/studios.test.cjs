@@ -51,7 +51,7 @@ const data = fs.readFileSync(path.join(__dirname, "src/data.ts"), "utf8");
 const views = [
   ...data.match(/export type View =([\s\S]*?);/)[1].matchAll(/"(\w+)"/g),
 ].map((m) => m[1]);
-assert.ok(views.includes("Conversations") && views.includes("Agents"));
+assert.ok(views.includes("Chat") && views.includes("Agents"));
 
 const ids = STUDIOS.map((s) => s.id);
 assert.equal(new Set(ids).size, ids.length, "studio ids are unique");
@@ -79,6 +79,11 @@ assert.equal(studioFilter("llm"), undefined);
 assert.deepEqual(
   STUDIOS.filter((s) => s.branches.some((b) => b.view)).map((s) => s.id),
   ["chat", "agents", "audio", "image"],
+);
+assert.deepEqual(
+  STUDIOS.find((s) => s.id === "chat").branches.map((b) => b.view ?? null),
+  ["Chat", "Chat", null],
+  "Type and Attach are built, Talk planned",
 );
 assert.deepEqual(
   STUDIOS.find((s) => s.id === "audio").branches.map((b) => !!b.view),
@@ -113,13 +118,16 @@ for (const [studio, id] of [
 ]) {
   assert.equal(branch(studio, id).images, true, `${studio}/${id}`);
   assert.equal(drives(branch(studio, id), text), false);
-  for (const worker of [sees, old, omni])
+  for (const worker of [sees, old])
     assert.equal(drives(branch(studio, id), worker), true);
+  // Omni models don't serve the Responses API, which Chat uses.
+  assert.equal(drives(branch(studio, id), omni), studio !== "chat");
 }
 assert.equal(
   drives(branch("chat", "attach"), { card: { family: "audio" } }),
-  true,
+  false,
 );
+assert.equal(drives(branch("chat", "type"), omni), false);
 assert.equal(drives(branch("chat", "type"), text), true);
 assert.equal(drives(branch("chat", "type"), old), true);
 assert.equal(drives(branch("image", "create"), sees), false);

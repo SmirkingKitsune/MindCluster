@@ -1,7 +1,9 @@
 """Operator catalog, worker launch contracts and routing with no GPU or Hub access."""
 
 import asyncio
+import contextlib
 import hashlib
+import io
 import json
 import os
 import struct
@@ -554,6 +556,34 @@ with patch.object(worker.native, "run", return_value=told) as probe:
     (voice_folder / "speech.json").write_text(json.dumps(native_record))
     worker.speech_options({"environment": {"path": "runtimes/b"}}, voice_folder)
     assert probe.call_count == 3
+# On shared memory every engine of these models gets a cache of a set size. The stages
+# that run an engine come from the pipeline too.
+for family, tokens in (("asr", "40960"), ("tts", "65536"), ("omni", "65536")):
+    model = dict(spec, card=cards.deployment(make("qa", family)))
+    assert not any("max_total_tokens" in f for f in worker.server_args(model, "/w"))
+    flags = worker.server_args(dict(model, cache_stages=["a", "b"]), "/w")
+    for stage in "ab":
+        assert flags[flags.index(f"--{stage}.engine.max_total_tokens") + 1] == tokens
+ear_folder = Path(tmp.name) / "data/models/ear"
+ear_folder.mkdir(parents=True)
+with patch.object(worker.native, "run", return_value='Loading\n["asr"]') as probe:
+    assert worker.cache_stages(runtime, ear_folder) == ["asr"]
+    assert worker.cache_stages(runtime, ear_folder) == ["asr"]
+    assert probe.call_count == 1
+    assert probe.call_args.args[1]["CUDA_VISIBLE_DEVICES"] == ""
+    assert probe.call_args.args[0][-1] == ""
+    worker.cache_stages({"environment": {"path": "runtimes/b"}}, ear_folder)
+    assert probe.call_count == 2
+    # A text-only omni model runs another variant, which has other stages.
+    worker.cache_stages(dict(runtime, omni_text_only=True), ear_folder)
+    assert probe.call_count == 3 and probe.call_args.args[0][-1] == "text"
+# Without an answer the model still launches, as SGLang-Omni sizes it.
+for answer in ('{"asr": 1}', '["a b"]', "[1]", "not json"):
+    (ear_folder / "cache.json").unlink(missing_ok=True)
+    with patch.object(worker.native, "run", return_value=answer):
+        assert worker.cache_stages(runtime, ear_folder) == [], answer
+with patch.object(worker.native, "run", side_effect=RuntimeError("Cache stages")):
+    assert worker.cache_stages(runtime, ear_folder) == []
 # Music models make songs from lyrics and a style.
 (voice_folder / "speech.json").unlink()
 song = '{"fields": null, "voices": null, "architecture": "YuE2ForCausalLM"}'
@@ -615,6 +645,164 @@ for answer in ('{"tasks": ["T2V"]}', '{"tasks": "T2I"}', "[]", "not json"):
         assert worker.image_options(painter, picture_folder) is None, answer
 with patch.object(worker.native, "run", side_effect=RuntimeError("Image options")):
     assert worker.image_options(painter, picture_folder) is None
+
+# Text models get SGLang's parsers for thinking and tool calls, read from the chat
+# template. Docker images and other versions may not know `auto`.
+text = dict(spec, card=cards.deployment(make("qa", "llm")))
+flags = worker.server_args(text, "/weights")
+for flag in ("--reasoning-parser", "--tool-call-parser"):
+    assert flags[flags.index(flag) + 1] == "auto"
+    assert flag not in worker.server_args(text, "/weights", True)
+    assert flag not in worker.server_args(dict(text, sglang_version="0.9.1"), "/w")
+    assert flag in worker.server_args(dict(text, sglang_version="1.0.0.post1"), "/w")
+    for family in ("embedding", "diffusion-language"):
+        other = cards.deployment(make("qa", family))
+        assert flag not in worker.server_args(dict(spec, card=other), "/weights")
+
+
+def probe_chat(template, parser="qwen3", tools="qwen", effort_kwarg=None):
+    """What the chat probe prints for a template, given as a render function."""
+
+    def apply_chat_template(messages, tokenize, add_generation_prompt, **options):
+        assert messages[-1]["role"] == "user" and not tokenize and add_generation_prompt
+        return template(**options)
+
+    detection = SimpleNamespace(
+        detect_reasoning_pattern=lambda _: (
+            False,
+            SimpleNamespace(effort_kwarg=effort_kwarg),
+        ),
+        build_detection_context=lambda *_: True,
+        match_rules=lambda _, rules, label: rules,
+        REASONING_PARSER_RULES=parser,
+        TOOL_CALL_PARSER_RULES=tools,
+    )
+    tokenizer = SimpleNamespace(
+        chat_template="", apply_chat_template=apply_chat_template
+    )
+    modules = {
+        "sglang": SimpleNamespace(),
+        "sglang.srt": SimpleNamespace(),
+        "sglang.srt.hf_transformers": SimpleNamespace(
+            get_tokenizer=lambda _: tokenizer
+        ),
+        "sglang.srt.parser": SimpleNamespace(template_detection=detection),
+    }
+    out = io.StringIO()
+    with (
+        patch.dict(sys.modules, modules),
+        patch.object(sys, "argv", ["-c", "/weights"]),
+        contextlib.redirect_stdout(out),
+    ):
+        exec(worker.CHAT_OPTIONS, {})
+    found = json.loads(out.getvalue())
+    return found and tuple(
+        found[k] for k in ("thinking", "switch", "efforts", "default")
+    )
+
+
+def strict(enable_thinking=True, reasoning_effort="xhigh", **_):
+    """Fails on an effort it doesn't list, but only while it thinks."""
+    if not enable_thinking:
+        return "<think></think>"
+    if reasoning_effort not in ("low", "medium", "xhigh"):
+        raise ValueError(reasoning_effort)
+    return f"effort {['low', 'medium', 'xhigh'].index(reasoning_effort)}<think>"
+
+
+def toggle(enable_thinking=True, **_):
+    return "<think>" if enable_thinking else "<think></think>"
+
+
+def quiet(thinking=False, **_):
+    return "deep thinking" if thinking else "plain"
+
+
+def pasted(reasoning_effort="medium", **_):
+    return f"Reasoning: {reasoning_effort}"
+
+
+def by_effort(reasoning_effort="none", **_):
+    if reasoning_effort not in ("none", "high", "low"):
+        raise ValueError(reasoning_effort)
+    return f"[THINK {reasoning_effort}]" if reasoning_effort != "none" else "[/INST]"
+
+
+def lenient(reasoning_effort=None, **_):
+    return "max<think>" if reasoning_effort == "max" else "<think>"
+
+
+def broken(**_):
+    raise ValueError("no template")
+
+
+levels = ["low", "medium", "xhigh"]
+assert probe_chat(strict) == ("switchable", "toggle", levels, "xhigh")
+assert probe_chat(toggle) == ("switchable", "toggle", [], "on")
+assert probe_chat(quiet) == ("switchable", "toggle", [], "off")
+# A template that pastes in any word would take a wrong one too.
+usual = ["low", "medium", "high"]
+assert probe_chat(pasted, "gpt-oss") == ("always", None, usual, "medium")
+assert probe_chat(by_effort) == ("switchable", "effort", ["low", "high"], "off")
+# Levels that change nothing count once.
+assert probe_chat(lenient) == ("always", None, ["high", "max"], "high")
+assert probe_chat(toggle, "nemotron_3", effort_kwarg="low_effort") == (
+    "switchable",
+    "toggle",
+    ["low", "high"],
+    "high",
+)
+assert probe_chat(lambda **_: "a") == ("always", None, [], None)
+assert probe_chat(lambda **_: "a", None, None) == ("never", None, [], None)
+assert probe_chat(broken) is None
+
+# The answer is kept for its runtime and revision, like a speech model's.
+chat_folder = Path(tmp.name) / "data/models/chat"
+chat_folder.mkdir(parents=True)
+talker = {"environment": {"path": "runtimes/a"}, "revision": "a" * 40}
+answer = {"thinking": "switchable", "switch": "toggle", "efforts": levels}
+answer |= {"default": "xhigh", "tools": True}
+told = "Loading\n" + json.dumps(answer | {"extra": 1})
+with patch.object(worker.native, "run", return_value=told) as probe:
+    assert worker.chat_options(talker, chat_folder) == answer
+    assert worker.chat_options(talker, chat_folder) == answer
+    assert probe.call_count == 1
+    args, env = probe.call_args.args[:2]
+    assert env["HF_HUB_OFFLINE"] == "1" and env["CUDA_VISIBLE_DEVICES"] == ""
+    assert args[-1] == chat_folder / "weights"
+    worker.chat_options(dict(talker, revision="b" * 40), chat_folder)
+    assert probe.call_count == 2
+    # A GGUF has no tokenizer files of its own.
+    joined = dict(talker, card={"quantization": "gguf"}, revision="c" * 40)
+    worker.chat_options(joined, chat_folder)
+    assert probe.call_args.args[0][-1] == chat_folder / "parts/tokenizer/weights"
+for wrong in ({"thinking": "maybe"}, {"switch": "x"}, {"efforts": "low"}, {"tools": 1}):
+    (chat_folder / "chat.json").unlink(missing_ok=True)
+    told = json.dumps(answer | wrong)
+    with patch.object(worker.native, "run", return_value=told):
+        assert worker.chat_options(talker, chat_folder) is None, wrong
+for told in ("null", "[]", "not json"):
+    with patch.object(worker.native, "run", return_value=told):
+        assert worker.chat_options(talker, chat_folder) is None, told
+with patch.object(worker.native, "run", side_effect=RuntimeError("Chat options")):
+    assert worker.chat_options(talker, chat_folder) is None
+# The context length comes from the running server, whatever set it.
+served = {"data": [{"id": "qa", "max_model_len": 8192}]}
+reply = io.BytesIO(json.dumps(served).encode())
+with patch.object(worker.urllib.request, "urlopen", return_value=reply) as opened:
+    assert worker.context_length({"url": "http://127.0.0.1:1", "key": "k"}) == 8192
+    assert opened.call_args.args[0].get_header("Authorization") == "Bearer k"
+for told in (
+    b"[]",
+    b"{}",
+    b'{"data": []}',
+    b'{"data": [{"max_model_len": null}]}',
+    b"-",
+):
+    with patch.object(worker.urllib.request, "urlopen", return_value=io.BytesIO(told)):
+        assert worker.context_length({"url": "http://127.0.0.1:1"}) is None, told
+with patch.object(worker.urllib.request, "urlopen", side_effect=OSError("refused")):
+    assert worker.context_length({"url": "http://127.0.0.1:1"}) is None
 
 # Simulate a real multipart snapshot, including per-repository digests.
 revision = "c" * 40

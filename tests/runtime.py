@@ -91,7 +91,7 @@ with (
     )
     staging.mkdir(parents=True)
 
-    def start_candidate(candidate, folder, name):
+    def start_candidate(candidate, folder, name, *_):
         if candidate["revision"] != "previous":
             raise RuntimeError("simulated failure")
         candidate["state"] = "ready"
@@ -168,6 +168,65 @@ with (
         ), e
     else:
         raise AssertionError("startup exit ignored")
+
+# On a machine whose GPU shares the system's memory, a model nobody has measured is held
+# back when it may not fit beside the programs that are using memory.
+gib = 1024
+total = 120 * gib
+for family, weights, free, held in (
+    ("llm", 50, 74, False),
+    ("llm", 50, 73, True),
+    ("asr", 4, 22, False),
+    ("asr", 4, 21, True),
+    # These run more stages beside their engine.
+    ("tts", 39, 77, False),
+    ("tts", 39, 76, True),
+    # With little else in memory only the weights count, since the rest is a guess.
+    ("llm", 95, 100, False),
+    ("llm", 101, 100, True),
+):
+    problem = worker.provisioning.shortfall(
+        family, weights * 1024**3, free * gib, total
+    )
+    assert bool(problem) == held, (family, weights, free, problem)
+assert "about 74 GiB of memory, and 40 GiB is free" in worker.provisioning.shortfall(
+    "llm", 50 * 1024**3, 40 * gib, total
+)
+heavy = root / "models" / "heavy"
+for part, name in (
+    ("weights", "a.safetensors"),
+    ("weights/codec", "b.pth"),
+    ("weights", "readme.md"),
+    ("parts/draft/weights", "c.safetensors"),
+):
+    (heavy / part).mkdir(parents=True, exist_ok=True)
+    with (heavy / part / name).open("wb") as file:
+        file.truncate(10 * 1024**3)
+assert worker.stored_weights(heavy) == 30 * 1024**3
+
+
+def launched(readings, **how):
+    """How a launch ends while the free memory, in GiB, goes through `readings`."""
+    seen = iter(readings)
+    memory = lambda: {"MemTotal": total, "MemAvailable": next(seen) * gib}
+    with (
+        patch.object(worker, "system_memory", side_effect=memory),
+        patch.object(worker.native, "spawn", return_value=dead) as spawn,
+        patch.object(worker.native, "stop"),
+        patch.object(worker.time, "sleep"),
+    ):
+        try:
+            worker.launch(dict(spec, runtime="native"), heavy, "heavy", **how)
+        except RuntimeError as e:
+            return spawn.called, str(e)
+
+
+started, why = launched([40] * 16, shared=True, first=True)
+assert not started and why.startswith("This model may need about 51 GiB"), why
+# The worker it replaces can take a few seconds to give its memory back.
+assert launched([10, 20, 60], shared=True, first=True)[0]
+# A measured model, or a GPU with its own memory, isn't held back.
+assert launched([], shared=True)[0] and launched([], first=True)[0]
 
 # A worker's key reaches Docker in its environment, never in the command line.
 assert "MC_WORKER_KEY" not in args

@@ -8,9 +8,10 @@
     "build": "tsc --noEmit && esbuild src/index.tsx --bundle --outfile=dist/app.js --minify",
     "start": "electron .",
     "test": "node test.cjs",
-    "test:unit": "node markdown.test.cjs && node setup.test.cjs && node poll.test.cjs && node service.test.cjs && node tray.test.cjs && node studios.test.cjs && node wave.test.cjs && node update.test.cjs",
+    "test:unit": "node markdown.test.cjs && node setup.test.cjs && node poll.test.cjs && node service.test.cjs && node tray.test.cjs && node studios.test.cjs && node wave.test.cjs && node update.test.cjs && node chat.test.cjs",
     "test:audio": "node test-audio.cjs",
     "test:image": "node test-image.cjs",
+    "test:chat": "node test-chat.cjs",
     "package": "node package.cjs"
   },
   "dependencies": {

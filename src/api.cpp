@@ -47,6 +47,33 @@ J page(J data, Headers q = {}) {
             {"last_id", data.empty() ? J(nullptr) : data.back()["id"]},
             {"has_more", more}};
 }
+// Checks an inline image, adds its size to `total`, and drops fields workers don't take.
+J image_part(const J &part, size_t &total) {
+    require(part.contains("image_url") && part["image_url"].is_string(),
+            "Send images inline, as base64 PNG, JPEG, WebP or GIF data", "invalid_image");
+    auto &url = part["image_url"].get_ref<const string &>();
+    auto bytes = decode_image(url);
+    total += bytes.size();
+    auto detail = part.value("detail", J());
+    require(detail.is_null() || detail == "auto" || detail == "low" || detail == "high",
+            "Image detail must be auto, low or high");
+    return {{"type", "input_image"},
+            {"detail", detail.is_null() ? J("auto") : detail},
+            {"image_url", "data:" + image_type(bytes) + url.substr(url.find(";base64,"))}};
+}
+// What a client may keep with a tool result: which tool ran, where, and for how long.
+J tool_run(const J &run) {
+    J out = J::object();
+    if (!run.is_object())
+        return out;
+    for (string key : {"server", "tool", "status"})
+        if (run.contains(key) && run[key].is_string() &&
+            run[key].get_ref<const string &>().size() <= 128)
+            out[key] = run[key];
+    if (run.contains("ms") && run["ms"].is_number_unsigned())
+        out["ms"] = run["ms"];
+    return out;
+}
 J normalize(J data) {
     if (data.is_string())
         data = J::array({J{{"role", "user"}, {"content", data}}});
@@ -66,10 +93,23 @@ J normalize(J data) {
                 parts = J::array({J{{"type", role == "assistant" ? "output_text" : "input_text"},
                                     {"text", parts}}});
             require(parts.is_array() && !parts.empty(), "Expected text content");
+            size_t images = 0, bytes = 0;
             for (auto &p : parts) {
+                if (p["type"] == "input_image") {
+                    require(role == "user", "Only a user message can carry images");
+                    require(++images <= message_images,
+                            "A message can carry at most " + std::to_string(message_images) +
+                                " images",
+                            "too_many_images");
+                    p = image_part(p, bytes);
+                    require(bytes <= message_image_bytes,
+                            "The images in one message can total at most 40 MB", "image_too_large",
+                            413);
+                    continue;
+                }
                 require((p["type"] == "input_text" || p["type"] == "output_text") &&
                             p["text"].is_string(),
-                        "Only text is supported");
+                        "Only text and images are supported");
             }
         } else {
             require(v["call_id"].is_string(), "Missing call_id");
@@ -78,6 +118,12 @@ J normalize(J data) {
                         "Invalid function call");
             else
                 require(v["output"].is_string(), "Expected string tool output");
+        }
+        if (v.contains("run")) {
+            auto run = type == "function_call_output" ? tool_run(v["run"]) : J::object();
+            v.erase("run");
+            if (!run.empty())
+                v["run"] = std::move(run);
         }
         v["id"] = random_id(type == "message" ? "msg_" : type == "function_call" ? "fc_" : "fco_");
         v["status"] = "completed";
@@ -95,9 +141,51 @@ J replay(const J &items) {
             continue;
         i.erase("id");
         i.erase("status");
+        i.erase("run");
         out.push_back(i);
     }
     return out;
+}
+// Outputs for the calls that have none, because the app or daemon that ran them stopped
+// first. Workers refuse a call without one. Nothing is run again.
+J interrupted(const J &items) {
+    std::vector<string> open;
+    for (const auto &item : items) {
+        auto type = item.value("type", "");
+        if (type == "function_call")
+            open.push_back(item.at("call_id"));
+        if (type == "function_call_output")
+            std::erase(open, item.at("call_id").get<string>());
+    }
+    J out = J::array();
+    for (const auto &id : open)
+        out.push_back({{"id", random_id("fco_")},
+                       {"type", "function_call_output"},
+                       {"call_id", id},
+                       {"output", "Tool execution was interrupted."},
+                       {"status", "completed"}});
+    return out;
+}
+// How a reply went, kept as `run` on the items a saved chat stores: the model, how long it
+// waited and how long each part took, and on the last item the tokens. `begun` has the time
+// each output item began, which only a stream tells.
+void note_run(J &output, const J &response, const string &model, int64_t asked, int64_t ended,
+              const std::map<size_t, int64_t> &begun) {
+    for (size_t i = 0; i < output.size(); ++i) {
+        J run = {{"model", model}};
+        if (auto at = begun.find(i); at != begun.end()) {
+            auto next = std::next(at);
+            if (at == begun.begin())
+                run["wait_ms"] = std::max<int64_t>(0, at->second - asked);
+            run["ms"] =
+                std::max<int64_t>(0, (next == begun.end() ? ended : next->second) - at->second);
+        }
+        if (i + 1 == output.size() && response.contains("usage") && response["usage"].is_object())
+            for (string key : {"input_tokens", "output_tokens"})
+                if (response["usage"].contains(key) && response["usage"][key].is_number_integer())
+                    run[key] = response["usage"][key];
+        output[i]["run"] = std::move(run);
+    }
 }
 std::set<string> terms(const string &text) {
     std::set<string> words;
@@ -232,6 +320,16 @@ J model_list(Cluster &cluster) {
                             endpoints.end())
                         catalog[id]["speech"] = w.at("speech");
                     // The tasks and default settings of an image model, read the same way.
+                    // How a text model thinks, whether it calls tools or reads images, and
+                    // its context length.
+                    if (catalog.contains(id) && std::find(endpoints.begin(), endpoints.end(),
+                                                          "/v1/responses") != endpoints.end()) {
+                        auto options = w.value("chat_options", J::object());
+                        if (options.is_object()) {
+                            options["images"] = reads_images(w);
+                            catalog[id]["chat_options"] = std::move(options);
+                        }
+                    }
                     if (w.contains("image_options") && catalog.contains(id) &&
                         std::any_of(endpoints.begin(), endpoints.end(), [](const J &path) {
                             return path.get<string>().starts_with("/v1/images/");
@@ -416,13 +514,33 @@ void Api::extract(std::stop_token stop) {
         }
     }
 }
+J Api::brief(const string &model) {
+    auto options = cluster.chat_options(model);
+    if (options.is_null() || !options.contains("efforts"))
+        return {{"effort", "low"}};
+    // Thinking could use up a short reply before its answer starts.
+    if (options.value("thinking", J()) == "switchable")
+        return {{"effort", "none"}};
+    const auto &efforts = options.at("efforts");
+    if (efforts.empty() || std::find(efforts.begin(), efforts.end(), "low") != efforts.end())
+        return {{"effort", "low"}};
+    return {{"effort", efforts.front()}};
+}
 J Api::learn(const J &job) {
     string t = job.at("tenant"), rid = job.at("response"), cid = job.at("cid");
     bool conversation_memory_only = job.value("conversation_memory_only", false);
     J user_items = J::array();
-    for (const auto &item : job.at("items"))
-        if (item.value("role", "") == "user" && item.value("type", "") == "message")
-            user_items.push_back(item);
+    for (auto item : job.at("items"))
+        if (item.value("role", "") == "user" && item.value("type", "") == "message") {
+            // The user's own words only: an attached text file holds someone else's.
+            if (item["content"].is_array())
+                std::erase_if(item["content"].get_ref<J::array_t &>(), [](const J &part) {
+                    return part.value("type", "") == "input_image" ||
+                           part.value("text", "").starts_with("<file name=\"");
+                });
+            if (!item["content"].empty())
+                user_items.push_back(std::move(item));
+        }
     if (user_items.empty())
         return J::array();
     J req = {{"input", replay(user_items)},
@@ -439,7 +557,7 @@ J Api::learn(const J &job) {
               "requests. If there are no facts return {\"memories\":[],\"notes\":[]}."},
              {"model", job.at("model")},
              {"temperature", 0},
-             {"reasoning", {{"effort", "low"}}},
+             {"reasoning", brief(job.at("model"))},
              {"max_output_tokens", 512},
              {"cache_salt", sha(t)}};
     auto answer = cluster.generate(req, {}, true);
@@ -547,7 +665,7 @@ J Api::compact(const string &t, const string &model, const J &history, size_t sk
              {"input", J::array({J{{"role", "user"}, {"content", transcript.dump()}}})},
              {"model", model},
              {"temperature", 0},
-             {"reasoning", {{"effort", "low"}}},
+             {"reasoning", brief(model)},
              {"cache_salt", sha(t)},
              {"max_output_tokens", 512}});
         auto data = model_json(res);
@@ -618,7 +736,16 @@ J Api::respond(const J &q, const string &t, bool store, const Sink &emit,
         model = cluster.sole_model([&](const J &worker) {
             return worker.value("chat_capable", true) && (!schema || worker.value("schema", true));
         });
+    const auto asked = now();
     auto input = normalize(q.at("input"));
+    // Null while no online peer has the model, which generate() then reports.
+    auto options = cluster.chat_options(model);
+    bool readable = !options.is_null() && options.value("images", false);
+    if (has_images(input))
+        require(readable || options.is_null(), "Choose a model that reads images",
+                "unsupported_model");
+    // The files stay until the message that uses them is stored below.
+    auto files = store ? cluster.attachments.keep(t, input) : Attachments::Hold{};
     if (q.contains("tools")) {
         require(q["tools"].is_array(), "Tools must be an array");
         for (auto &tool : q.at("tools"))
@@ -659,6 +786,16 @@ J Api::respond(const J &q, const string &t, bool store, const Sink &emit,
             background.push_back({{"id", m.at("id")}, {"digest", sha(content)}});
         }
     }
+    {
+        J everything = visible;
+        extend(everything, input);
+        auto outputs = interrupted(everything);
+        // Stored with this turn, so the chat holds an answer for every call from here on.
+        if (!outputs.empty() && (!cid.empty() || !prev.empty())) {
+            extend(outputs, input);
+            input = std::move(outputs);
+        }
+    }
     extend(visible, input);
     J wire = q;
     wire["model"] = model;
@@ -666,6 +803,8 @@ J Api::respond(const J &q, const string &t, bool store, const Sink &emit,
         wire.erase(f);
     wire["cache_salt"] = sha((store ? "managed/" : "stateless/") + t);
     wire["input"] = replay(visible);
+    if (has_images(wire["input"]))
+        cluster.attachments.expand(t, wire["input"], readable);
     if (!extra.empty())
         wire["input"].insert(
             wire["input"].begin(),
@@ -685,11 +824,24 @@ J Api::respond(const J &q, const string &t, bool store, const Sink &emit,
         res["instructions"] = q.value("instructions", J(nullptr));
     };
     J terminal;
+    std::map<size_t, int64_t> begun;
     Sink relay = [&](const string &s) {
         auto e = J::parse(s);
         if (e.contains("response"))
             decorate(e["response"]);
         string ty = e.at("type");
+        bool done = ty == "response.output_item.done";
+        bool call = ty == "response.output_item.added" && e.contains("item") &&
+                    e["item"].is_object() && e["item"].value("type", "") == "function_call";
+        if ((done || call || ty.ends_with(".delta")) && e.contains("output_index") &&
+            e["output_index"].is_number_unsigned()) {
+            auto index = e["output_index"].get<size_t>();
+            begun.try_emplace(index, now());
+            // The model goes straight on to the next item, though its text can come much
+            // later: SGLang holds back what might be a tool call.
+            if (done)
+                begun.try_emplace(index + 1, now());
+        }
         if (ty == "response.completed" || ty == "response.incomplete" || ty == "response.failed")
             terminal = e;
         else
@@ -698,8 +850,9 @@ J Api::respond(const J &q, const string &t, bool store, const Sink &emit,
     J res = cluster.generate(wire, streaming ? relay : Sink{});
     decorate(res);
     if (store && (res["status"] == "completed" || res["status"] == "incomplete")) {
-        J turn = input;
-        extend(turn, res.at("output"));
+        J turn = input, output = res.at("output");
+        note_run(output, res, model, asked, now(), begun);
+        extend(turn, output);
         J job;
         if (res["status"] == "completed" && memory_mode != "off" &&
             c.options.value("extract", true) && !text_of(res.at("output")).empty())
@@ -860,8 +1013,20 @@ J Api::admin(const string &path, const J &q) {
             return db.branch(t, cid, q.at("through"), q.value("label", "Branch"));
         });
     }
-    if (path == "history")
-        return db.list("conversations", t);
+    if (path == "chat-delete") {
+        string cid = q.at("id");
+        return cluster.serial(t + cid, [&]() -> J {
+            db.forget_chat(t, cid);
+            return {{"deleted", true}};
+        });
+    }
+    if (path == "history") {
+        auto chats = db.list("conversations", t), active = db.activity(t);
+        for (auto &chat : chats)
+            chat["last_at"] = active.value(chat.at("id").get<string>(),
+                                           chat.value("created_at", int64_t(0)) * 1000);
+        return chats;
+    }
     if (path == "memory") {
         auto summaries = J::array();
         for (auto &conv : db.list("conversations", t)) {
@@ -976,6 +1141,12 @@ Reply Api::handle(Request &r, const Sink &emit) {
         return cluster.serial(cid.empty() ? "" : t + cid,
                               [&] { return respond(q, t, store, emit); });
     }
+    if (p[1] == "files" && p.size() == 4 && p[3] == "content" && method == "GET") {
+        auto bytes = cluster.attachments.read(t, p[2]);
+        require(bytes.has_value(), "Unknown file", "not_found", 404);
+        auto type = image_type(*bytes);
+        return WireReply{200, {{"content-type", std::move(type)}}, std::move(*bytes)};
+    }
     if (p[1] == "responses" && p.size() >= 3) {
         auto record = db.get("responses", t, p[2]);
         if (p.size() == 3 && method == "GET")
@@ -1007,6 +1178,7 @@ Reply Api::handle(Request &r, const Sink &emit) {
             auto id = random_id("conv_");
             auto items =
                 q.contains("items") && !q["items"].empty() ? normalize(q["items"]) : J::array();
+            auto files = cluster.attachments.keep(t, items);
             auto result = db.put("conversations", t,
                                  {{"id", id},
                                   {"object", "conversation"},
@@ -1041,6 +1213,7 @@ Reply Api::handle(Request &r, const Sink &emit) {
                         return page(items, r.query);
                     if (p.size() == 4 && method == "POST") {
                         auto add = normalize(q.at("items"));
+                        auto files = cluster.attachments.keep(t, add);
                         db.append(t, id, add);
                         return page(add, {{"order", "asc"}, {"limit", "100"}});
                     }

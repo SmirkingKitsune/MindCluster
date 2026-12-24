@@ -2,6 +2,8 @@
 #include "core.hpp"
 #include <map>
 #include <set>
+#include <utility>
+#include <vector>
 struct sqlite3;
 namespace mc {
 struct State {
@@ -47,6 +49,18 @@ struct State {
     // event older than `expired`. Clocks are in microseconds. Returns the number deleted.
     int64_t prune(const J &acknowledged, int64_t settled, int64_t expired);
     J snapshot(string tenant, string cid);
+    // When each of a tenant's conversations last gained an item, in milliseconds, by ID.
+    J activity(const string &tenant);
+    // Deletes a conversation with its items, responses, summaries and its own memories, in
+    // one write. Memories shared by every conversation stay.
+    void forget_chat(const string &tenant, const string &cid);
+    // The image files that stored messages use: SHA-256 of the tenant, SHA-256 of the file.
+    std::vector<std::pair<string, string>> attachments();
+    bool uses_attachment(const string &folder, const string &file);
+    // Rises whenever attachments() may have changed.
+    uint64_t attachment_changes() const {
+        return image_changes;
+    }
     J memories(string tenant, string cid, bool include_global = true);
     string lookup(const string &key, bool manage);
     // The application record for a key, with its limits.
@@ -63,6 +77,7 @@ struct State {
     std::set<std::pair<string, string>> claimed;
     string node;
     int64_t clock = 0;
+    std::atomic<uint64_t> image_changes{1};
     // Per origin: the last applied sequence number, and the highest pruned one.
     std::map<string, int64_t> heads, bases;
     Rows sql(const string &, std::vector<string> args = {});
@@ -71,6 +86,8 @@ struct State {
     void store(const J &op, const string &stamp, int64_t &position);
     void advance(int64_t ts);
     void forget_user_ids();
+    // Records which image files a message or a response uses, from its data.
+    void note_images(const string &kind, const string &tenant, const string &id, const J &data);
     void note_removal(const string &tenant, const string &id, const J &next, const string &stamp);
 };
 } // namespace mc

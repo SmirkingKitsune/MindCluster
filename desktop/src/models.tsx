@@ -101,9 +101,7 @@ export function WorkerRow({ w, app }: { w: Worker; app: App }) {
         )}
         <div className="row push">
           {w.state === "ready" && w.online && w.chat_capable !== false && (
-            <Button onClick={() => go("Conversations", { worker: w })}>
-              Try it
-            </Button>
+            <Button onClick={() => go("Chat", { worker: w })}>Try it</Button>
           )}
           {alone &&
             installed(w) &&

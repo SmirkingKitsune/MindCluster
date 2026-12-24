@@ -652,7 +652,7 @@ export function CardWorkspace(
           deploy={() => deploy()}
           download={() => act("start-download")}
           pin={() => pin(life.unpinned)}
-          tryIt={(w) => go("Conversations", { worker: w })}
+          tryIt={(w) => go("Chat", { worker: w })}
           jump={jump}
           pause={() => jobAct("pause-download")}
           resume={() => jobAct("resume-download")}
