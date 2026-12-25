@@ -8,7 +8,8 @@ language-model server and gets the key as its own --api-key option. With guard,
 the server has no such option, so the same check is added to every app uvicorn
 serves in this process. Either way, paths under /health, /ready, /liveness and
 /metrics stay open, so the daemon's probes need no key, and neither does the
-liveness check SGLang Diffusion makes on itself before its warmup.
+liveness check SGLang Diffusion makes on itself before its warmup. The requests
+SGLang-Omni warms itself up with get the key. See admit_itself().
 
 The server runs in a child process. See keep() for why.
 """
@@ -53,6 +54,28 @@ def guard(app, key):
     return checked
 
 
+def admit_itself(config, key):
+    """Gives the key to a client the server makes for its own address.
+
+    SGLang-Omni warms some models up, such as Qwen3-Omni and Qwen3-TTS, with requests
+    to itself before it reports ready, and stops if one is refused. Clients made for
+    any other address, or for none, don't get the key: some fetch URLs that a request
+    names, which must not reach this server as if it had asked itself."""
+    try:
+        from httpx import AsyncClient
+    except ImportError:
+        return
+    start = AsyncClient.__init__
+    hosts = {"127.0.0.1", "::1", "localhost", config.host}
+
+    def started(self, *args, **options):
+        start(self, *args, **options)
+        if self.base_url.port == config.port and self.base_url.host in hosts:
+            self.headers["Authorization"] = "Bearer " + key
+
+    AsyncClient.__init__ = started
+
+
 def install(key):
     """Guards each app uvicorn loads from now on in this process."""
     import uvicorn.config
@@ -62,6 +85,7 @@ def install(key):
     def guarded(self):
         load(self)
         self.loaded_app = guard(self.loaded_app, key)
+        admit_itself(self, key)
 
     uvicorn.config.Config.load = guarded
 

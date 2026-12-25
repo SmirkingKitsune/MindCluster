@@ -1,6 +1,6 @@
 {
   "name": "mindcluster-desktop",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "private": true,
   "main": "main.cjs",
   "desktopName": "mindcluster.desktop",

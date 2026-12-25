@@ -587,21 +587,54 @@ assert answer("/v1/realtime", "secret", kind="websocket") == 200
 
 # Guarding uvicorn wraps each app it loads.
 import types
+import urllib.parse
 
 fake = types.ModuleType("uvicorn")
 fake.config = types.ModuleType("uvicorn.config")
 
 
 class Config:
+    host, port = "0.0.0.0", 31000
+
     def load(self):
         self.loaded_app = app
 
 
+class AsyncClient:
+    """As httpx's: its address, taken apart, and the headers it always sends."""
+
+    def __init__(self, base_url="", headers=None):
+        self.base_url = urllib.parse.urlsplit(base_url)
+        self.base_url = types.SimpleNamespace(
+            host=self.base_url.hostname or "", port=self.base_url.port
+        )
+        self.headers = dict(headers or {})
+
+
 fake.config.Config = Config
-with patch.dict(sys.modules, {"uvicorn": fake, "uvicorn.config": fake.config}):
+modules = {"uvicorn": fake, "uvicorn.config": fake.config}
+modules["httpx"] = types.SimpleNamespace(AsyncClient=AsyncClient)
+with patch.dict(sys.modules, modules):
     serve.install("secret")
     loaded = Config()
     loaded.load()
+# SGLang-Omni warms some models up with requests to its own address, which then carry the
+# key. No other client gets it, such as one that fetches the URL in a request.
+for address, own in (
+    ("http://127.0.0.1:31000", True),
+    ("http://[::1]:31000", True),
+    ("http://localhost:31000/v1", True),
+    ("http://127.0.0.1:31001", False),
+    ("http://example.com:31000", False),
+    ("http://127.0.0.1", False),
+    ("", False),
+):
+    sent = AsyncClient(address, headers={"x": "y"}).headers
+    assert sent.pop("x") == "y"
+    assert sent == ({"Authorization": "Bearer secret"} if own else {}), address
+# A server without httpx is guarded all the same.
+with patch.dict(sys.modules, modules | {"httpx": None}):
+    Config().load()
 assert answer("/v1/images/generations", target=loaded.loaded_app) == 401
 assert answer("/v1/images/generations", "secret", target=loaded.loaded_app) == 200
 
