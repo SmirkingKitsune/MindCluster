@@ -26,8 +26,7 @@ import { Disconnected } from "./disconnected";
 import { Home } from "./home";
 import { AudioStudio } from "./audio";
 import { ImageStudio } from "./image";
-import { Library } from "./library";
-import { CardWorkspace } from "./card-workspace";
+import { ModelPage } from "./card-workspace";
 import { Memory } from "./memory";
 import { Models } from "./models";
 import { ChatStudio } from "./chat";
@@ -37,6 +36,7 @@ import { Button, TitleBar, Working } from "./ui";
 import "./latent.css";
 import "./style.css";
 import "./library.css";
+import "./models.css";
 
 const NAV: [View, typeof Network][] = [
   ["Home", House],
@@ -111,7 +111,12 @@ function App() {
   const peers = status ? peersOf(status) : [];
   const online = peers.filter((p) => p.online);
   const workers = online.flatMap((p) => p.workers);
-  const failed = workers.filter((w) => w.state === "failed").length;
+  // Every part of a split model fails when one does.
+  const failed = new Set(
+    workers
+      .filter((w) => w.state === "failed")
+      .map((w) => w.group_id ?? w.node + "/" + w.id),
+  ).size;
   const up = link === "up" && status;
   const shared: Shared = {
     run,
@@ -133,8 +138,7 @@ function App() {
                 view === name ||
                 ((view === "Audio" || view === "Image") && name === "Home") ||
                 (view === "Intelligence" && name === "Cluster") ||
-                ((view === "Deploy" || view === "Library" || view === "Card") &&
-                  name === "Models");
+                ((view === "Deploy" || view === "Card") && name === "Models");
               return (
                 <button
                   key={name}
@@ -200,23 +204,11 @@ function App() {
           )}
           {up && view === "Cluster" && <Cluster {...shared} />}
           {up && view === "Intelligence" && <Intelligence {...shared} />}
-          {up && view === "Models" && <Models {...shared} />}
-          {up && view === "Library" && (
-            <Library
-              key={visit}
-              {...shared}
-              family={preset.family}
-              openDownloads={preset.downloads}
-              add={preset.add}
-            />
+          {up && view === "Models" && (
+            <Models key={visit} {...shared} preset={preset} />
           )}
-          {up && view === "Card" && preset.cardId && (
-            <CardWorkspace
-              key={visit}
-              {...shared}
-              cardId={preset.cardId}
-              initialTab={preset.cardTab}
-            />
+          {up && view === "Card" && (
+            <ModelPage key={visit} {...shared} preset={preset} />
           )}
           {up && view === "Deploy" && (
             <Deploy key={visit} {...shared} preset={preset} />

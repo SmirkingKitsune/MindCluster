@@ -17,7 +17,7 @@ const LITERAL = /^\/[-A-Za-z0-9._+/ ]*$/;
 // turned on, so that installs, downloads and workers find what they found when
 // the app started the daemon.
 const KEPT =
-  /^(PATH|LD_LIBRARY_PATH|(HF|HUGGING_FACE|NCCL|CUDA|UV|PIP)_\w+|(https?|no|all)_proxy)$/i;
+  /^(PATH|LD_LIBRARY_PATH|(HF|HUGGING_FACE|NCCL|GLOO|CUDA|UV|PIP)_\w+|(https?|no|all)_proxy)$/i;
 
 const defaultHome = () => path.join(os.homedir(), ".local/share/mindcluster");
 // The default data folder's service is mindclusterd.service. Another folder,

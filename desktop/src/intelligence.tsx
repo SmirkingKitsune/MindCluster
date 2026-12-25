@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   Activity,
   ArrowLeft,
@@ -13,11 +13,13 @@ import {
   poll,
   reason,
   short,
+  shown,
   type App,
   type Data,
   type Peer,
   type Worker,
 } from "./data";
+import { TimeChart, memoryUsed, type Sample } from "./charts";
 import { Button, Field, State, Working } from "./ui";
 import "./intelligence.css";
 
@@ -181,7 +183,7 @@ function Topology({ peers }: { peers: Peer[] }) {
                     <strong>
                       GPU {gpu.index} · {gpu.name}
                     </strong>
-                    {worker && <State value={worker.state} />}
+                    {worker && <State value={shown(worker)} />}
                   </div>
                   <div className="row muted numeric">
                     {gpu.util != null && <span>{gpu.util}% utilization</span>}
@@ -604,22 +606,6 @@ function PolicyForm({
   );
 }
 
-type Point = {
-  at: number;
-  gpus: {
-    index: number;
-    util?: number;
-    free_mib?: number;
-    total_mib?: number;
-  }[];
-  ram_mib?: number;
-  available_mib?: number;
-  unified?: boolean;
-  requests_per_second?: number;
-  tokens_per_second?: number;
-  ttft_ms?: number;
-  active: number;
-};
 const metrics = {
   load: { name: "GPU utilization", unit: "%", scale: 100 },
   vram: { name: "GPU memory used", unit: "GiB", scale: 0 },
@@ -630,19 +616,15 @@ const metrics = {
   active: { name: "Active requests", unit: "", scale: 0 },
 };
 type Metric = keyof typeof metrics;
-const reading = (point: Point, metric: Metric, index: number) => {
+const reading = (point: Sample, metric: Metric, index: number) => {
   const gpu = point.gpus.find((gpu) => gpu.index === index);
   switch (metric) {
     case "load":
       return gpu?.util;
-    case "vram":
-      return point.unified
-        ? point.ram_mib != null && point.available_mib != null
-          ? (point.ram_mib - point.available_mib) / 1024
-          : undefined
-        : gpu?.total_mib && gpu?.free_mib != null
-          ? (gpu.total_mib - gpu.free_mib) / 1024
-          : undefined;
+    case "vram": {
+      const used = memoryUsed(point, [index]);
+      return used === undefined ? undefined : used / 1024;
+    }
     case "ram":
       return point.ram_mib != null && point.available_mib != null
         ? (point.ram_mib - point.available_mib) / 1024
@@ -663,7 +645,7 @@ function History({ peers, local }: { peers: Peer[]; local: string }) {
   const [period, setPeriod] = useState(60);
   const [metric, setMetric] = useState<Metric>("load");
   const [gpu, selectGPU] = useState(0);
-  const [points, setPoints] = useState<Point[]>([]);
+  const [points, setPoints] = useState<Sample[]>([]);
   const [busy, wait] = useState(true);
   const [error, warn] = useState("");
   const hardware = peers.find((peer) => peer.id === node)?.hardware ?? {};
@@ -788,6 +770,7 @@ function History({ peers, local }: { peers: Peer[]; local: string }) {
               title={`${title} over the selected time range`}
               unit={metricInfo.unit}
               upper={metricInfo.scale}
+              tall
             />
           </div>
           <details>
@@ -821,116 +804,6 @@ function History({ peers, local }: { peers: Peer[]; local: string }) {
         </p>
       )}
     </section>
-  );
-}
-
-function TimeChart({
-  data,
-  title,
-  unit,
-  upper,
-}: {
-  data: { at: number; value?: number }[];
-  title: string;
-  unit: string;
-  upper: number;
-}) {
-  const element = useRef<HTMLCanvasElement>(null);
-  useEffect(() => {
-    const canvas = element.current;
-    if (!canvas || !data.length) return;
-    const draw = () => {
-      const context = canvas.getContext("2d");
-      if (!context) return;
-      const width = canvas.clientWidth,
-        height = canvas.clientHeight;
-      const scale = window.devicePixelRatio;
-      canvas.width = Math.round(width * scale);
-      canvas.height = Math.round(height * scale);
-      context.scale(scale, scale);
-      const theme = getComputedStyle(canvas);
-      const x0 = 68,
-        right = 18,
-        top = 15,
-        bottom = 33;
-      const w = width - x0 - right,
-        h = height - top - bottom;
-      const start = data[0].at,
-        end = data.at(-1)!.at;
-      const max =
-        upper || Math.max(1, ...data.map((point) => point.value ?? 0));
-      context.font = "11px system-ui";
-      context.lineWidth = 1;
-      for (let i = 0; i <= 4; i++) {
-        const y = top + (i / 4) * h;
-        context.strokeStyle = theme.getPropertyValue("--line").trim();
-        context.beginPath();
-        context.moveTo(x0, y);
-        context.lineTo(x0 + w, y);
-        context.stroke();
-        context.fillStyle = theme.getPropertyValue("--ink-muted").trim();
-        context.textAlign = "right";
-        context.fillText(`${number(max * (1 - i / 4))} ${unit}`, x0 - 7, y + 4);
-      }
-      context.textAlign = "left";
-      context.fillText(
-        new Date(start).toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        x0,
-        height - 10,
-      );
-      if (start !== end) {
-        context.textAlign = "right";
-        context.fillText(
-          new Date(end).toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-          }),
-          x0 + w,
-          height - 10,
-        );
-      }
-      context.strokeStyle = theme.getPropertyValue("--signal-ink").trim();
-      context.fillStyle = context.strokeStyle;
-      context.lineWidth = 2;
-      context.beginPath();
-      let pen = false,
-        dot: [number, number] | undefined;
-      for (const point of data) {
-        if (point.value == null || !Number.isFinite(point.value)) {
-          pen = false;
-          continue;
-        }
-        const x =
-          x0 +
-          (end === start ? w / 2 : ((point.at - start) / (end - start)) * w);
-        const y = top + (1 - Math.max(0, Math.min(1, point.value / max))) * h;
-        if (pen) context.lineTo(x, y);
-        else context.moveTo(x, y);
-        dot = [x, y];
-        pen = true;
-      }
-      context.stroke();
-      if (dot) {
-        context.beginPath();
-        context.arc(...dot, 3.5, 0, 2 * Math.PI);
-        context.fill();
-      }
-    };
-    const resize = new ResizeObserver(draw);
-    resize.observe(canvas);
-    draw();
-    return () => resize.disconnect();
-  }, [data, unit, upper]);
-  return (
-    <canvas
-      ref={element}
-      className="intelligence-chart"
-      role="img"
-      aria-label={title}
-    />
   );
 }
 

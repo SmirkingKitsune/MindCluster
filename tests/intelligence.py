@@ -266,6 +266,19 @@ snap = intel("history", via=a, minutes=60)
 assert snap["points"] and snap["points"][-1]["gpus"][0]["util"] == 42
 assert any(point.get("requests_per_second", 0) > 0 for point in snap["points"])
 assert "hold-this-lease" not in (a.root / "utilization.jsonl").read_text()
+# Each model has its own counts, which add up to the machine's.
+owned = [
+    point["models"][name] for point in snap["points"] if name in point.get("models", {})
+]
+assert any(row["requests_per_second"] > 0 for row in owned)
+assert all("ttft_ms" not in row or row["ttft_ms"] >= 0 for row in owned)
+for point in snap["points"]:
+    if "models" in point:
+        total = sum(row["requests_per_second"] for row in point["models"].values())
+        assert abs(total - point["requests_per_second"]) < 1e-6, point
+# Each machine times its own link to the others.
+assert "reply_ms" not in host(a, a)
+assert 0 < host(b, a)["reply_ms"] < 3000 and host(a, b)["reply_ms"] > 0
 
 for node in (a, b):
     (node.root / "available").write_text("5000")
@@ -334,11 +347,17 @@ wait(finished_routine, timeout=20)
 
 assert not intel("save", model=name, enabled=False)["enabled"]
 a.stop()
+# Samples from an earlier version count no models. They still draw the machine's charts.
+history = a.root / "utilization.jsonl"
+lines = [json.loads(line) for line in history.read_text().splitlines()]
+for line in lines:
+    del line["totals"]["models"]
+history.write_text("".join(json.dumps(line) + "\n" for line in lines))
 a.start()
-assert any(
-    point["at"] == snap["points"][0]["at"]
-    for point in intel("history", via=a, minutes=60)["points"]
-)
+points = intel("history", via=a, minutes=60)["points"]
+assert any(point["at"] == snap["points"][0]["at"] for point in points)
+assert any("requests_per_second" in point for point in points)
+assert not any("models" in point for point in points if point["at"] <= lines[-1]["at"])
 wait(lambda: not rule().get("enabled", True))
 primary.shutdown()
 backup.shutdown()

@@ -124,7 +124,7 @@ export function Planned({
       <p>{branch.about}</p>
       <div>
         <Button
-          onClick={() => go("Library", { family: branchKey(studio, branch) })}
+          onClick={() => go("Models", { family: branchKey(studio, branch) })}
         >
           Model cards
           <ArrowUpRight size={15} />
@@ -180,7 +180,7 @@ export function ModelPicker({
       <div className="studio-empty stack">
         <p>{empty}</p>
         <div>
-          <Button onClick={() => go("Library", { family: library })}>
+          <Button onClick={() => go("Models", { family: library })}>
             Model cards
             <ArrowUpRight size={15} />
           </Button>

@@ -10,16 +10,19 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import cards
 import diagnostics
 import downloads
 import gguf_join
+import layouts
 import native
 import provisioning
 
@@ -186,8 +189,19 @@ def hardware(previous=None):
     return stats
 
 
+def docker_works():
+    """Whether this account can use Docker here, not only whether it's installed."""
+    if not shutil.which("docker"):
+        return False
+    try:
+        command("docker", "version", "--format", "{{.Server.Version}}", timeout=3)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def steady(stats):
-    stats["docker"] = bool(shutil.which("docker"))
+    stats["docker"] = docker_works()
     stats["rdma"] = False
     try:
         stats["rdma_ports"] = [
@@ -231,11 +245,12 @@ def monitor(base, requests=sys.stdin, replies=sys.stdout):
     """Answer the daemon's periodic checks from one long-lived process, one JSON line
     per request, until the daemon closes the pipe. A request names whether to sample
     the hardware and which workers to check. Each check is true when the worker's
-    process runs and false when it doesn't or can't be checked."""
+    process runs and false when it doesn't or can't be checked. `reasons` says why a
+    worker exited, which only its own machine can tell."""
     previous, sampled = None, 0.0
     for line in requests:
         request = json.loads(line)
-        reply = {"members": {}}
+        reply = {"members": {}, "reasons": {}}
         if request.get("hardware"):
             try:
                 full = previous is None or time.monotonic() - sampled >= RESAMPLE
@@ -247,16 +262,29 @@ def monitor(base, requests=sys.stdin, replies=sys.stdout):
                 reply["hardware_error"] = str(exc)
         for spec in request.get("members", []):
             try:
-                reply["members"][spec["id"]] = alive(spec, base)
+                running = reply["members"][spec["id"]] = alive(spec, base)
+                if not running and backend(spec) == "native":
+                    folder = base / "models" / spec["id"]
+                    reply["reasons"][spec["id"]] = (
+                        native.exit_reason(spec, folder)
+                        if spec.get("nodes", 1) > 1
+                        else native.last_error(folder, final=False)
+                    )
             except Exception:  # noqa: BLE001 - a failed check counts as exited
                 reply["members"][spec["id"]] = False
         replies.write(json.dumps(reply) + "\n")
         replies.flush()
 
 
-def digest(path):
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+def digest(path, halt=None):
+    """A file's SHA-256, or None if `halt` was set before the end."""
+    found, block = hashlib.sha256(), memoryview(bytearray(1 << 20))
+    with path.open("rb", buffering=0) as f:
+        while size := f.readinto(block):
+            if halt and halt.is_set():
+                return None
+            found.update(block[:size])
+    return found.hexdigest()
 
 
 def safe_name(name):
@@ -269,15 +297,56 @@ def safe_name(name):
     return name
 
 
-def verify(folder):
+def readers(folder):
+    """How many files to check at once. One processor core checks less than a fast disk
+    reads, and a spinning disk loses time going back and forth between files."""
+    device = os.stat(folder).st_dev
+    block = Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}").resolve()
+    # A partition's settings are its disk's.
+    for path in (block, block.parent):
+        with contextlib.suppress(OSError):
+            if (path / "queue/rotational").read_text().strip() == "1":
+                return 1
+            break
+    return max(1, min(8, (os.cpu_count() or 1) // 2))
+
+
+def listed(folder):
+    """A checkpoint's manifest, and the files it names with their records."""
     manifest = json.loads((folder / "manifest.json").read_text())
-    for name, info in manifest["files"].items():
-        path = folder / "weights" / safe_name(name)
-        if path.stat().st_size != info["size"] or digest(path) != info["sha256"]:
-            raise ValueError("Model checksum mismatch: " + name)
+    files = [
+        (name, folder / "weights" / safe_name(name), info)
+        for name, info in manifest["files"].items()
+    ]
     for key, expected in manifest.get("parts", {}).items():
-        if verify(folder / "parts" / safe_name(key)) != expected:
+        part, more = listed(folder / "parts" / safe_name(key))
+        if part != expected:
             raise ValueError("Dependency manifest mismatch")
+        files += more
+    return manifest, files
+
+
+def verify(folder):
+    """Check every file of a checkpoint against its manifest, several at a time."""
+    manifest, files = listed(folder)
+    for name, path, info in files:
+        if path.stat().st_size != info["size"]:
+            raise ValueError("Model checksum mismatch: " + name)
+    # The largest first, so that none of them is left to the end.
+    files.sort(key=lambda entry: -entry[2]["size"])
+    halt = threading.Event()
+    with ThreadPoolExecutor(readers(folder)) as pool:
+        try:
+            checks = {pool.submit(digest, path, halt): (n, i) for n, path, i in files}
+            for check in as_completed(checks):
+                name, info = checks[check]
+                if check.result() != info["sha256"]:
+                    raise ValueError("Model checksum mismatch: " + name)
+        except BaseException:
+            # A job that is told to stop doesn't wait for the files under way.
+            halt.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
     return manifest
 
 
@@ -589,7 +658,8 @@ def server_args(spec, weights, container=False, checkpoint=None):
             str(rank),
             "--dist-init-addr",
             spec["rendezvous"],
-            # A cold peer can still be compiling while rank zero is waiting.
+            # The parts start together, but one can still be compiling kernels while
+            # the others wait for it.
             "--dist-timeout",
             str(spec.get("startup_seconds", 900)),
         ]
@@ -612,9 +682,19 @@ def server_args(spec, weights, container=False, checkpoint=None):
                     flags.append("--text-only")
                 if spec.get("omni_codec"):
                     flags += ["--vocoder.factory.codec_path", str(weights)]
-                tokens = CACHE_TOKENS.get(family, OMNI_CACHE_TOKENS)
-                for stage in spec.get("cache_stages", []):
-                    flags += [f"--{stage}.engine.max_total_tokens", str(tokens)]
+                stages = spec.get("engine_stages", [])
+                if "cache_tokens" in spec:
+                    for stage in stages:
+                        flags += [
+                            f"--{stage}.engine.max_total_tokens",
+                            str(spec["cache_tokens"]),
+                        ]
+                if clients := spec.get("tuning", {}).get("concurrency"):
+                    for stage in stages:
+                        flags += [
+                            f"--{stage}.engine.max_running_requests",
+                            str(clients),
+                        ]
                 return flags + ["--model-name", spec["id"]]
             return flags + [
                 "--num-gpus",
@@ -763,6 +843,8 @@ def docker_args(spec, root, name, checkpoint=None):
         args += ["-p", f"127.0.0.1:{spec['port']}:30000"]
     else:
         args += ["--network", "host"]
+        for key, value in native.meeting_network(spec).items():
+            args += ["-e", f"{key}={value}"]
     entry = ["-m", "sglang.launch_server"]
     if spec.get("key"):
         # Docker copies MC_WORKER_KEY from its own environment, so the key isn't
@@ -925,13 +1007,7 @@ def speech_options(spec, folder):
     return options
 
 
-# How many tokens a speech, music or omni engine's attention cache holds on a machine
-# whose GPU shares the system's memory. SGLang-Omni otherwise takes most of what is
-# free: 95 GB for a 4 GB model on a DGX Spark. No model's longest request needs more
-# than 40960 tokens, and SGLang takes less when less fits.
-CACHE_TOKENS = {"asr": 40960}
-OMNI_CACHE_TOKENS = 65536
-# Bumped when cache_stages() chooses differently, so a saved answer is read again.
+# Bumped when engine_stages() chooses differently, so a saved answer is read again.
 CACHE_PROBE = 1
 # Reads which stages of a pipeline run an SGLang engine that takes what it finds free.
 # The models listed size their own cache. Prints one line of JSON.
@@ -958,8 +1034,9 @@ print(json.dumps(names))
 """
 
 
-def cache_stages(spec, folder):
-    """The stages of an SGLang-Omni model whose cache to limit, or [] if unknown.
+def engine_stages(spec, folder):
+    """The stages of an SGLang-Omni model whose cache and requests to limit, or [] if
+    unknown.
 
     The answer is kept for the runtime it came from."""
     environment = spec["environment"]["path"]
@@ -1240,14 +1317,35 @@ def context_length(spec):
     return length if type(length) is int and length > 0 else None
 
 
-def stored_weights(folder):
-    """Bytes of the weights a deployment loads, with its adapters and draft."""
+def stored_json(folder, name):
+    """A JSON file of a deployment's checkpoint, or {} when it has none by that name."""
+    path = folder / "weights" / name
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def stored_weights(folder, config=None):
+    """Bytes of the weights a deployment loads, with its adapters and draft. `config` is
+    the config.json of a speech, music or omni model."""
+
+    def files(part):
+        return {
+            path.relative_to(folder / part).as_posix(): {"size": path.stat().st_size}
+            for path in (folder / part).rglob("*")
+            if path.is_file()
+        }
+
     return sum(
-        path.stat().st_size
-        for part in ("weights", "parts")
-        for path in (folder / part).rglob("*")
-        if path.name.endswith(provisioning.WEIGHTS) and path.is_file()
+        provisioning.weight_bytes(
+            settings, files(part), lambda name: stored_json(folder, name)
+        )
+        for part, settings in (("weights", config or {}), ("parts", {}))
     )
+
+
+def omni_config(folder):
+    """The config.json of a speech, music or omni model, and the engines in it."""
+    config = stored_json(folder, "config.json")
+    return config, provisioning.engines(config, lambda n: stored_json(folder, n))
 
 
 def hold_back(spec, folder, patience=15):
@@ -1255,11 +1353,16 @@ def hold_back(spec, folder, patience=15):
 
     A worker that just stopped can take a few seconds to give its memory back."""
     family = cards.canonical((spec.get("card") or {}).get("family"))
-    weights = stored_weights(folder) // spec.get("nodes", 1)
+    more, config = 0, {}
+    if family in cards.OMNI:
+        config, inner = omni_config(folder)
+        more = provisioning.more_cache(family, config, spec.get("tuning", {}), inner)
+    nodes = spec.get("nodes", 1)
+    weights = stored_weights(folder, config) // nodes
     for wait in range(patience, -1, -1):
         memory = system_memory()
         problem = provisioning.shortfall(
-            family, weights, memory["MemAvailable"], memory["MemTotal"]
+            family, weights, memory["MemAvailable"], memory["MemTotal"], more, nodes
         )
         if not problem:
             return
@@ -1269,19 +1372,32 @@ def hold_back(spec, folder, patience=15):
     raise RuntimeError(problem)
 
 
+def release_files(folder):
+    """Let go of the memory that holds copies of files just downloaded or checked. The
+    system gives it back when programs ask, but on a DGX Spark a model bigger than its
+    memory can fill it all, and CUDA then fails to start."""
+    for path in folder.rglob("*"):
+        if path.is_file():
+            with contextlib.suppress(OSError), path.open("rb") as f:
+                os.fsync(f.fileno())
+                os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
 def launch(spec, folder, name, shared=False, first=False):
     """Start a worker and wait until it answers. `shared` says that its GPU uses the
     system's memory, and `first` that nobody has measured what it needs."""
     proc = None
     try:
+        if shared and spec.get("nodes", 1) > 1:
+            release_files(folder)
         if shared and first:
             hold_back(spec, folder)
+        # A first start also compiles the kernels this machine doesn't have yet.
+        patience = spec.get("startup_seconds", 2700 if first else 900)
         card = spec.get("card") or {}
         if cards.canonical(card.get("family")) in cards.OMNI:
-            config_path = folder / "weights/config.json"
-            config = (
-                json.loads(config_path.read_text()) if config_path.is_file() else {}
-            )
+            config, _ = omni_config(folder)
+            tuning = spec.get("tuning", {})
             if card.get("family") == "omni":
                 spec["omni_text_only"] = (
                     config.get("model_type") == "qwen3_omni_moe"
@@ -1303,9 +1419,14 @@ def launch(spec, folder, name, shared=False, first=False):
                 options = speech_options(spec, folder)
                 if options:
                     spec["speech"] = options
-            spec.pop("cache_stages", None)
-            if shared and spec.get("environment"):
-                spec["cache_stages"] = cache_stages(spec, folder)
+            for key in ("engine_stages", "cache_tokens"):
+                spec.pop(key, None)
+            if spec.get("environment") and (shared or "concurrency" in tuning):
+                spec["engine_stages"] = engine_stages(spec, folder)
+                if shared:
+                    spec["cache_tokens"] = provisioning.cache_tokens(
+                        cards.canonical(card["family"]), config, tuning
+                    )
         if (
             spec.get("profile") == "card"
             and cards.canonical(card.get("family")) == "llm"
@@ -1332,18 +1453,19 @@ def launch(spec, folder, name, shared=False, first=False):
             if options:
                 spec["chat_options"] = options
         checkpoint = checkpoint_kernel(spec, folder / "weights")
+        timed = {**spec, "startup_seconds": patience}
         # A server must not start without the cleanup below.
         with native.shielded():
             if backend(spec) == "docker":
                 env = {**os.environ, "MC_WORKER_KEY": spec["key"]}
                 command(
-                    *docker_args(spec, folder, name, checkpoint),
+                    *docker_args(timed, folder, name, checkpoint),
                     env=env if spec.get("key") else None,
                 )
             else:
-                flags = server_args(spec, folder / "weights", False, checkpoint)
-                proc = native.spawn(spec, folder, flags)
-        for _ in range(spec.get("startup_seconds", 900)):
+                flags = server_args(timed, folder / "weights", False, checkpoint)
+                proc = native.spawn(spec, folder, flags, shared)
+        for _ in range(patience):
             native.stopped()
             alive = (
                 proc.poll() is None
@@ -1352,7 +1474,12 @@ def launch(spec, folder, name, shared=False, first=False):
                 == "true"
             )
             if not alive:
-                reason = native.last_error(folder) if proc else ""
+                if proc and spec.get("nodes", 1) > 1:
+                    reason = native.exit_reason(spec, folder, started=False)
+                    if reason.endswith(" didn’t start."):
+                        raise RuntimeError(reason)
+                else:
+                    reason = native.last_error(folder) if proc else ""
                 raise RuntimeError(
                     f"Worker exited during startup: {reason}"
                     if reason
@@ -1434,6 +1561,43 @@ def weight_names(repo, revision):
         return None
 
 
+def card_layout(base, data):
+    """The parts of a card's own checkpoint. Hugging Face is asked only about one this
+    peer hasn't downloaded, or about files beside a GGUF that SGLang doesn't load."""
+    card = cards.validate(data)
+    selection = layouts.own(card)
+    found = layouts.cached(base, selection)
+    if found and (not card.get("gguf") or "unloaded" in found):
+        return found
+    repo = card["repo"]
+    meta = cards.metadata(repo, card["revision"])
+    selection["revision"] = meta["sha"]
+    if not found:
+        files = provisioning.selected(
+            repo,
+            meta["sha"],
+            meta["siblings"],
+            gguf=selection["gguf"],
+            extra=selection["extra"],
+            folder=selection.get("folder", ""),
+        )
+        config = provisioning.model_config(
+            card, {"revision": meta["sha"], "files": files}
+        )
+        names = weight_names(repo, meta["sha"]) if cards.SHARD_INDEX in files else None
+        found = layouts.parts(files, config, names=names)
+    if card.get("gguf"):
+        found["unloaded"] = layouts.unloaded(meta["siblings"])
+    return layouts.save(base, cards.part_key(selection), found)
+
+
+def with_layouts(base, result):
+    """A library listing with the layouts already saved, for its first drawing."""
+    if "cards" in result:
+        result["layouts"] = layouts.library(base, result["cards"], read=False)
+    return result
+
+
 def link_snapshot(source, folder):
     """Install a verified cached checkpoint as hard links, without copying weights."""
     manifest = verify(source)
@@ -1445,6 +1609,8 @@ def link_snapshot(source, folder):
     # Small records are copied, so later writes in the stage never reach the cache.
     for name in ("revision", "manifest.json"):
         shutil.copyfile(source / name, folder / name)
+    # When these files last went into a deployment.
+    (source / "used").touch()
     return manifest
 
 
@@ -1545,17 +1711,53 @@ def card_stage(base, spec, card):
     )
 
 
+def deployed_parts(base):
+    """The checkpoints in this peer's deployments, by the key each would be cached under.
+    Deploying again, with other settings or after a failure, links them."""
+    found = {}
+    for record in sorted((base / "models").glob("*/deployment.json")):
+        try:
+            selections = cards.checkpoints(json.loads(record.read_text())["card"])
+        except (OSError, ValueError, KeyError):
+            continue
+        for part, folder in provisioning.layout(record.parent, selections).items():
+            if (folder / "manifest.json").is_file():
+                found.setdefault(cards.part_key(selections[part]), folder)
+    return found
+
+
+def deployed_model(base, repo, revision):
+    """A deployment that has a built-in model's files at this commit."""
+    for path in sorted((base / "models").glob("*/manifest.json")):
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            manifest = json.loads(path.read_text())
+            built_in = json.loads((path.parent / "deployment.json").read_text())
+            if (manifest["repo"], manifest["revision"]) == (repo, revision) and (
+                built_in["profile"] != "card"
+            ):
+                return path.parent
+    return None
+
+
 def cached_parts(base, card):
-    """The card's checkpoints this peer has cached, by part."""
+    """The card's checkpoints this peer has, by part: downloaded or in a deployment."""
     cards.migrate(base, [card])
     paths = cards.cache_paths(base, card) or {}
-    return {k: p for k, p in paths.items() if (p / "manifest.json").is_file()}
+    deployed = deployed_parts(base) if paths else {}
+    found = {}
+    for key, path in paths.items():
+        if (path / "manifest.json").is_file():
+            found[key] = path
+        elif path.name in deployed:
+            found[key] = deployed[path.name]
+    return found
 
 
 def stage_card(base, card, stage, metadata=None):
     """Link cached checkpoints into stage without the Hub, and download the rest."""
     metadata = metadata or {}
     paths = cards.cache_paths(base, card) or {}
+    deployed = deployed_parts(base) if paths else {}
     with contextlib.ExitStack() as held:
         cached = {}
         for key, path in paths.items():
@@ -1565,6 +1767,9 @@ def stage_card(base, card, stage, metadata=None):
                 if (path / "manifest.json").is_file():
                     cached[key] = path
                     continue
+            if path.name in deployed:
+                cached[key] = deployed[path.name]
+                continue
             if "folder" in metadata.get(key, {}):
                 raise ValueError(
                     "Cached weights were removed. Deploy again to download."
@@ -1588,8 +1793,12 @@ def worker(action, spec, base):
         if spec.get("action") == "download":
             return download_card(base, spec)
         if spec.get("action") == "remove-download":
-            return remove_download(base, spec["id"])
-        return cards.catalog(base, spec)
+            return with_layouts(base, remove_download(base, spec["id"]))
+        if request == "layout":
+            return card_layout(base, spec["card"])
+        if request == "layouts":
+            return {"layouts": layouts.library(base, cards.catalog(base, {})["cards"])}
+        return with_layouts(base, cards.catalog(base, spec))
     if action == "huggingface":
         request = spec.get("action")
         if request == "token":
@@ -1622,8 +1831,13 @@ def worker(action, spec, base):
         card = cards.deployment(spec["card"])
         cached = cached_parts(base, card)
         peers = spec["peers"]
-        if len(cached) == len(cards.checkpoints(card)) and spec["local"] in peers:
-            peers[spec["local"]]["has_cache"] = True
+        paths = cards.cache_paths(base, card) or {}
+        for peer in peers.values():
+            # Other machines name the checkpoints they have by folder.
+            stored = peer.get("stored") or []
+            peer["cached"] = [key for key, path in paths.items() if path.name in stored]
+        if spec["local"] in peers:
+            peers[spec["local"]]["cached"] = list(cached)
         return provisioning.plan(
             card, provisioning.inspect(card, cached, spec=spec), spec, peers
         )
@@ -1672,7 +1886,8 @@ def worker(action, spec, base):
             "NVIDIA GPU unavailable. Check nvidia-smi and the NVIDIA driver."
         )
     shared, first = host.get("unified", False), spec.pop("first_launch", False)
-    if spec.get("card") and action in ("deploy", "start", "rollback"):
+    split = spec.get("nodes", 1) > 1
+    if spec.get("card") and action in ("deploy", "start", "load", "rollback"):
         (base / "logs" / (alias + ".log")).unlink(missing_ok=True)
     if action == "deploy":
         card = spec.get("card")
@@ -1697,6 +1912,11 @@ def worker(action, spec, base):
                     "video-to-video",
                 ):
                     spec["media_kind"] = task.rsplit("-", 1)[-1]
+                earlier = metadata["target"].get("folder", base) / "deployment.json"
+                if not task and earlier.is_file():
+                    kind = json.loads(earlier.read_text()).get("media_kind")
+                    if kind:
+                        spec["media_kind"] = kind
             settings = provisioning.tuning(card, config, spec.get("tuning", {}))
             current = provisioning.evaluate(
                 card,
@@ -1709,15 +1929,19 @@ def worker(action, spec, base):
                 spec["runtime"],
                 spec.get("install", "auto"),
                 spec.get("replacing_live", False),
+                spec.get("nodes", 1),
+                spec.get("pp", 1),
             )
             cards.check(not current["errors"], " ".join(current["errors"]))
             if shared and first and not spec.get("replacing_live"):
                 # Before a download that can take hours. launch() checks again.
                 problem = provisioning.shortfall(
                     card["family"],
-                    current["minimum"] // spec.get("nodes", 1),
+                    current["loaded"],
                     host["available_mib"],
                     host["ram_mib"],
+                    current["more_cache"],
+                    spec.get("nodes", 1),
                 )
                 cards.check(not problem, problem)
             stage = card_stage(base, spec, card)
@@ -1736,7 +1960,9 @@ def worker(action, spec, base):
                 raise ValueError("An image requires the Docker runtime")
             spec["environment"] = native.prepare(base, spec)
             spec["sglang_version"] = spec["environment"]["version"]
-            native.prepare_kernels(base, spec)
+            native.prepare_kernels(
+                base, spec, bool(card) and provisioning.needs_moe_kernel(card, config)
+            )
         else:
             image = spec.get("image", "lmsysorg/sglang:latest-cu130")
             if not re.fullmatch(
@@ -1762,11 +1988,16 @@ def worker(action, spec, base):
                     / "staging"
                     / (alias + "-" + hashlib.sha256(identity.encode()).hexdigest()[:16])
                 )
-            manifest = (
-                stage_card(base, card, stage, metadata)
-                if card
-                else snapshot(profile["repo"], revision, stage)
-            )
+            here = None if card else deployed_model(base, profile["repo"], revision)
+            if card:
+                manifest = stage_card(base, card, stage, metadata)
+                # Other machines go by these keys to tell what this one has to fetch.
+                kept = map(cards.part_key, cards.checkpoints(card).values())
+                native.write_record(stage / "checkpoints.json", sorted(set(kept)))
+            elif here:
+                manifest = link_snapshot(here, stage)
+            else:
+                manifest = snapshot(profile["repo"], revision, stage)
         spec["revision"] = manifest["revision"]
         save_deployment(stage / "deployment.json", spec)
     elif action == "rollback":
@@ -1774,7 +2005,9 @@ def worker(action, spec, base):
         verify(stage)
         spec = read_deployment(stage / "deployment.json", key)
     else:
-        verify(folder)
+        if action != "load":
+            # The files of a split model were checked moments ago, as they arrived.
+            verify(folder)
         spec = read_deployment(folder / "deployment.json", key)
         launch(spec, folder, name, shared, first)
         return spec
@@ -1795,7 +2028,11 @@ def worker(action, spec, base):
     try:
         with native.shielded():
             stage.rename(folder)
-        launch(spec, folder, name, shared, first)
+        if split:
+            # The daemon asks to load it once every machine has its files.
+            spec["state"] = "waiting"
+        else:
+            launch(spec, folder, name, shared, first)
     except Exception as exc:
         with native.shielded():
             if spec.get("card"):

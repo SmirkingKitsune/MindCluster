@@ -9,7 +9,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from common import Node, wait
+from common import Node, backlog, wait
 
 # The daemon reports the project version from CMakeLists.txt to MCP servers.
 cmake = (Path(__file__).resolve().parents[1] / "CMakeLists.txt").read_text()
@@ -294,6 +294,9 @@ assert len(routines) == 1 and routines[0]["created_by"] == "agent"
 assert routines[0]["next_at"] >= int(time.time() * 1000) + 50000
 call(owner, "routine-toggle", agent=aid, routine=routines[0]["id"], enabled=False)
 
+# The other agent's machine checks this permission. It must read it first, even when
+# many changes came before it.
+backlog(owner)
 first = call(owner, "save", **settings(first, allow_routines=False, contacts=[target]))
 assert (
     "How is the queue?"

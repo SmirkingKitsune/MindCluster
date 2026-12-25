@@ -39,50 +39,7 @@ Cluster::Cluster(const Config &cfg)
         std::map<string, int64_t> missing;
         while (!stop.stop_requested()) {
             scheduler.runtime.probe();
-            // A distributed SGLang instance cannot survive the loss of a rank.
-            // Drain surviving ranks after a grace period to free their GPUs for recovery.
-            auto nodes = members();
-            auto &local = nodes.at(c.id).at("workers");
-            for (auto &[id, w] : local.items()) {
-                if (!w.contains("members") ||
-                    !(w["state"] == "ready" || w["state"] == "member" ||
-                      w["state"] == "unhealthy" || w["state"] == "draining"))
-                    continue;
-                bool broken = false;
-                for (auto &member : w.at("members")) {
-                    string peer = member;
-                    if (peer == c.id)
-                        continue;
-                    if (!nodes.contains(peer) || nodes[peer]["online"] != true) {
-                        broken = true;
-                        break;
-                    }
-                    auto &others = nodes[peer]["workers"];
-                    if (!others.contains(id) || others[id]["group_id"] != w.at("group_id") ||
-                        others[id]["state"] == "failed" || others[id]["state"] == "stopped") {
-                        broken = true;
-                        break;
-                    }
-                }
-                if (!broken) {
-                    if (w["state"] == "member") {
-                        string first = w.at("members").front();
-                        if (nodes.at(first).at("workers").at(id).at("state") == "ready")
-                            scheduler.runtime.confirm_member(id, w.at("group_id"));
-                    }
-                    missing.erase(id);
-                    continue;
-                }
-                auto [it, fresh] = missing.emplace(id, now());
-                if (fresh || now() - it->second < 15000)
-                    continue;
-                try {
-                    scheduler.runtime.manage({{"action", "drain"}, {"id", id}});
-                    scheduler.runtime.manage({{"action", "stop"}, {"id", id}});
-                    missing.erase(id);
-                } catch (const std::exception &) {
-                }
-            }
+            tend(members(), missing);
             for (int i = 0; i < 30 && !stop.stop_requested(); i++)
                 std::this_thread::sleep_for(100ms);
         }
@@ -180,6 +137,7 @@ void Cluster::forget(const J &removals) {
         peers.erase(id);
         live.erase(id);
         seen.erase(id);
+        replies.erase(id);
         acked.erase(id);
         changed = true;
         std::cerr << "Removed peer " << id << " from the cluster\n";
@@ -196,6 +154,7 @@ void Cluster::drop(const string &id) {
     peers.erase(id);
     live.erase(id);
     seen.erase(id);
+    replies.erase(id);
     acked.erase(id);
     save(c.dir / "peers.json", peers.dump());
     std::cerr << "Peer " << id << " refused this machine, which was removed from the cluster\n";
@@ -213,12 +172,16 @@ J Cluster::removals() {
     std::lock_guard l(mu);
     return removed;
 }
-void Cluster::sync(string id, bool bootstrap) {
+J Cluster::sync(string id, bool bootstrap) {
     auto remote = client(id);
     remote.timeout = 3000;
-    J delta;
+    J delta, versions = {{"versions", state.versions()}};
+    double took = 0;
     try {
-        delta = remote.call("/sync", {{"versions", state.versions()}});
+        auto from = std::chrono::steady_clock::now();
+        delta = remote.call("/sync", versions);
+        took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from)
+                   .count();
     } catch (const Error &e) {
         if (e.code == "peer_removed")
             drop(id);
@@ -229,7 +192,7 @@ void Cluster::sync(string id, bool bootstrap) {
     {
         std::lock_guard l(mu);
         if (!peers.contains(id))
-            return;
+            return J::object();
     }
     if (delta.value("snapshot", false)) {
         // The peer pruned events this store still needs. Only the heartbeat copies.
@@ -248,10 +211,31 @@ void Cluster::sync(string id, bool bootstrap) {
         behind += std::max<int64_t>(0, n.get<int64_t>() - here.value(k, int64_t(0)));
     std::lock_guard l(mu);
     seen[id] = now();
+    auto &recent = replies[id];
+    recent.push_back(took);
+    if (recent.size() > 15)
+        recent.pop_front();
     live[id] = delta.at("status");
     live[id]["pending"] = pending;
     live[id]["behind"] = behind;
     acked[id] = there;
+    return there;
+}
+void Cluster::synchronize(const string &id) {
+    auto wanted = sync(id);
+    auto have = state.versions();
+    auto missing = [&] {
+        for (auto &[origin, n] : wanted.items())
+            if (have.value(origin, int64_t(0)) < n.get<int64_t>())
+                return true;
+        return false;
+    };
+    while (missing()) {
+        auto before = have;
+        sync(id);
+        have = state.versions();
+        require(have != before, "This peer's changes are still arriving", "catching_up", 503);
+    }
 }
 void Cluster::copy(const string &id) {
     std::unique_lock running(copying, std::try_to_lock);
@@ -307,6 +291,12 @@ J Cluster::members() {
         J other = live.value(id, J::object());
         other["online"] = now() - seen[id] < liveness;
         other["last_seen"] = seen[id];
+        if (auto times = replies.find(id); times != replies.end() && !times->second.empty()) {
+            // One slow answer doesn't make a slow link.
+            auto recent = times->second;
+            std::nth_element(recent.begin(), recent.begin() + recent.size() / 2, recent.end());
+            other["reply_ms"] = recent[recent.size() / 2];
+        }
         other["local"] = false;
         all[id] = other;
     }
@@ -321,12 +311,6 @@ string Cluster::leader() {
 }
 J Cluster::plan(const J &request) {
     auto nodes = members();
-    if (request.contains("card")) {
-        J query = request;
-        query["peers"] = std::move(nodes);
-        query["local"] = c.id;
-        return scheduler.runtime.catalog("card-plan", query);
-    }
     for (auto &[id, host] : nodes.items()) {
         if (!host.value("online", false))
             continue;
@@ -336,13 +320,114 @@ J Cluster::plan(const J &request) {
             else {
                 auto peer = client(id);
                 peer.timeout = 2000;
-                host["profiles"] = peer.call("/profiles", J::object()).at("records");
+                auto past = peer.call("/profiles", J::object());
+                host["profiles"] = past.at("records");
+                host["stored"] = past.value("stored", J::array());
             }
         } catch (const Error &) {
-            host["online"] = false;
+            // Only the measurements are missing for a library model.
+            host["online"] = request.contains("card");
         }
     }
+    if (request.contains("card"))
+        return scheduler.runtime.card_plan(nodes, request);
     return scheduler.runtime.plan(nodes, request);
+}
+// A split model can't run without every one of its parts. Each machine gets its own part
+// ready, then waits, and all of them load at once when the last one is ready: a part that
+// loads alone gives up long before another has downloaded its weights. A part whose
+// others can't run stops, which frees its GPU.
+void Cluster::tend(const J &nodes, std::map<string, int64_t> &missing) {
+    auto &runtime = scheduler.runtime;
+    for (auto &[id, w] : nodes.at(c.id).at("workers").items()) {
+        string state = w.at("state"), group = w.value("group_id", "");
+        bool preparing = state == "provisioning", pending = state == "waiting",
+             loading = state == "updating";
+        if (!w.contains("members") ||
+            !(preparing || pending || loading || state == "ready" || state == "member" ||
+              state == "unhealthy" || state == "draining"))
+            continue;
+        string ended, away, why;
+        bool prepared = true;
+        for (auto &member : w.at("members")) {
+            string peer = member;
+            if (peer == c.id)
+                continue;
+            if (!nodes.contains(peer) || nodes[peer]["online"] != true) {
+                away = peer;
+                continue;
+            }
+            auto &others = nodes[peer]["workers"];
+            if (!others.contains(id) || others[id].value("group_id", "") != group) {
+                away = peer;
+                continue;
+            }
+            string theirs = others[id].at("state");
+            if (theirs == "failed" || theirs == "stopped") {
+                ended = peer;
+                why = theirs == "stopped" ? "It was stopped there." : others[id].value("error", "");
+            }
+            prepared = prepared && theirs != "provisioning";
+        }
+        if (ended.empty() && away.empty()) {
+            missing.erase(id);
+            if (state == "member") {
+                string first = w.at("members").front();
+                if (nodes.at(first).at("workers").at(id).at("state") == "ready")
+                    runtime.confirm_member(id, group);
+            }
+            if (pending && prepared)
+                try {
+                    runtime.manage({{"action", "start"}, {"id", id}, {"group_id", group}});
+                } catch (const Error &e) {
+                    // Another change on this machine is finishing. Ask again shortly.
+                    if (e.code != "busy")
+                        runtime.abandon(id, group, e.what());
+                }
+            continue;
+        }
+        bool started = !(preparing || pending || loading);
+        if (!ended.empty() && !started) {
+            missing.erase(id);
+            runtime.abandon(id, group,
+                            "The part on " + ended.substr(0, 8) + " didn’t start." +
+                                (why.empty() ? "" : " " + why));
+            continue;
+        }
+        // Its download can go on. The other machine may be back before it's done.
+        if (preparing) {
+            missing.erase(id);
+            continue;
+        }
+        auto [it, fresh] = missing.emplace(id, now());
+        if (fresh || now() - it->second < (pending ? 60000 : 15000))
+            continue;
+        missing.erase(id);
+        if (!started) {
+            runtime.abandon(id, group,
+                            "Lost contact with " + away.substr(0, 8) +
+                                ", which has another part of this model");
+            continue;
+        }
+        try {
+            runtime.manage({{"action", "drain"}, {"id", id}});
+            runtime.manage({{"action", "stop"}, {"id", id}});
+        } catch (const std::exception &) {
+            // Requests or another job still hold it. Tried again after another wait.
+        }
+    }
+}
+// Where the parts of a split model meet: the first machine's own address, and a port
+// away from the ones workers use and the ones the system hands out.
+string Cluster::meeting(const string &first, int attempt) {
+    string url = c.advertise;
+    if (first != c.id) {
+        std::lock_guard l(mu);
+        require(peers.contains(first), "Unknown peer", "unknown_peer", 404);
+        url = peers[first].at("url");
+    }
+    auto host = url.substr(url.find("://") + 3);
+    return host.substr(0, host.rfind(':')) + ":" + std::to_string(28000 + 10 * attempt);
 }
 // A short preparation lease on every host prevents concurrent group placement.
 // Generation is admitted only at rank zero after its readiness probe succeeds.
@@ -354,27 +439,54 @@ J Cluster::group(J spec) {
     auto manage = [&](const string &node, J job) {
         return node == c.id ? scheduler.runtime.manage(job) : client(node).call("/manage", job);
     };
+    auto nodes = members();
     if (op == "stop") {
         auto id = spec.at("id").get<string>();
-        auto first = manage(ids.front(), {{"id", id}, {"action", "drain"}});
-        require(first.value("active", 0) == 0, "Draining group, retry when requests have finished",
-                "busy", 409);
+        auto lead = nodes.value(ids.front(), J::object()).value("workers", J::object());
+        auto state = lead.value(id, J::object()).value("state", "");
+        // One that hasn't started has no requests to finish.
+        if (state != "provisioning" && state != "waiting" && state != "updating" &&
+            state != "stopped" && state != "failed") {
+            auto first = manage(ids.front(), {{"id", id}, {"action", "drain"}});
+            require(first.value("active", 0) == 0,
+                    "Draining group, retry when requests have finished", "busy", 409);
+        }
+        std::exception_ptr failure;
         for (auto &node : ids)
-            manage(node, {{"id", id}, {"action", "stop"}});
+            try {
+                manage(node, {{"id", id}, {"action", "stop"}});
+            } catch (...) {
+                failure = std::current_exception();
+            }
+        if (failure)
+            std::rethrow_exception(failure);
         return {{"stopping", ids}};
     }
     require(op == "deploy", "Expected deploy or stop");
-    require(spec.value("profile", "") != "card", "Deploy model cards on a single peer");
     Runtime::deployment_defaults(spec);
     if (spec["runtime"] == "docker")
         require(std::regex_match(spec.value("image", ""),
                                  std::regex("lmsysorg/sglang@sha256:[a-f0-9]{64}")),
                 "Pin group image digest");
-    require(std::regex_match(spec.value("revision", ""), std::regex("[a-f0-9]{40}")),
-            "Pin model revision for group");
-    require(std::regex_match(spec.value("rendezvous", ""), std::regex("[a-zA-Z0-9.-]+:[0-9]{1,5}")),
+    // Each machine downloads its own copy, so a branch could give them different files.
+    auto pinned = [](const J &part) {
+        return std::regex_match(part.value("revision", ""), std::regex("[a-f0-9]{40}"));
+    };
+    if (spec.value("profile", "") == "card") {
+        auto &card = spec.at("card");
+        spec["revision"] = card.value("revision", "");
+        auto parts = card.value("parts", J::object());
+        if (auto tokenizer = card.value("tokenizer", J()); tokenizer.is_object())
+            parts["tokenizer"] = tokenizer;
+        for (auto &[name, part] : parts.items())
+            require(pinned(part), "Pin the revision of " + name + " for group");
+    }
+    require(pinned(spec), "Pin model revision for group");
+    bool choose = spec.value("rendezvous", "").empty();
+    if (!choose)
+        require(
+            std::regex_match(spec.value("rendezvous", ""), std::regex("[a-zA-Z0-9.-]+:[0-9]{1,5}")),
             "Set a reachable rendezvous address");
-    auto nodes = members();
     string fingerprint;
     int pp = spec.value("pp", 1);
     auto gpus = spec.value("gpus", J::array({0}));
@@ -383,6 +495,9 @@ J Cluster::group(J spec) {
     for (auto &id : ids) {
         require(nodes.contains(id) && nodes[id]["online"] == true, "Unreachable group host",
                 "unavailable", 503);
+        require(nodes[id].value("joint_start", false),
+                "Update MindCluster on " + id.substr(0, 8) + " to split a model with it",
+                "outdated", 409);
         auto hw = nodes[id].at("hardware");
         auto cards = hw.value("gpus", J::array());
         for (auto &g : gpus) {
@@ -397,23 +512,52 @@ J Cluster::group(J spec) {
     spec["nodes"] = ids.size();
     spec["gpus"] = gpus;
     spec["group_id"] = random_id("group_");
-    std::vector<string> held;
+    std::vector<string> held, sent;
+    auto release = [&] {
+        auto job = spec;
+        job["action"] = "abort";
+        for (auto &id : held)
+            try {
+                manage(id, job);
+            } catch (...) {
+            }
+        held.clear();
+    };
     try {
-        spec["action"] = "reserve";
-        for (auto &id : ids) {
-            manage(id, spec);
-            held.push_back(id);
+        for (int attempt = 0; held.size() < ids.size(); attempt++) {
+            if (choose) {
+                spec["rendezvous"] = meeting(ids.front(), attempt);
+                require(std::regex_match(spec["rendezvous"].get<string>(),
+                                         std::regex("[a-zA-Z0-9.-]+:[0-9]{1,5}")),
+                        "Set a reachable rendezvous address");
+            }
+            auto hold = spec;
+            hold["action"] = "reserve";
+            // SGLang waits for a port someone chose, which may only be busy for a moment.
+            if (!choose)
+                hold.erase("rendezvous");
+            try {
+                for (auto &id : ids) {
+                    manage(id, hold);
+                    held.push_back(id);
+                }
+            } catch (const Error &e) {
+                if (!choose || e.code != "meeting_port" || attempt == 20)
+                    throw;
+                release();
+            }
         }
         spec["action"] = "deploy";
         for (size_t i = 0; i < ids.size(); i++) {
             spec["rank"] = i;
             manage(ids[i], spec);
+            sent.push_back(ids[i]);
         }
     } catch (...) {
-        spec["action"] = "abort";
-        for (auto &id : held)
+        release();
+        for (auto &id : sent)
             try {
-                manage(id, spec);
+                manage(id, {{"id", spec.at("id")}, {"action", "stop"}});
             } catch (...) {
             }
         throw;
@@ -521,7 +665,7 @@ bool Cluster::taken(const string &key) {
         return true;
     for (auto &id : writers)
         try {
-            sync(id);
+            synchronize(id);
         } catch (...) {
             // The next holder would miss its writes. Stay busy until heartbeats copy them.
             return true;
@@ -604,7 +748,7 @@ J Cluster::serial(string key, const std::function<J()> &work) {
         };
         if (!local) {
             try {
-                sync(head);
+                synchronize(head);
             } catch (const Error &e) {
                 // Give the lease back before trying the next leader. Otherwise the
                 // old leader keeps the key busy for the full lease when it returns.
@@ -686,7 +830,7 @@ Reply Cluster::rpc(Request &r, const Sink &emit) {
         return held(q);
     if (r.path == "/unlock") {
         try {
-            sync(q.at("source"));
+            synchronize(q.at("source"));
         } catch (...) {
         }
         unlock(q);

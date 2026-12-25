@@ -67,6 +67,9 @@ async function main() {
     const button = (name) =>
       p.getByRole("button", { name, exact: true }).click();
     const mainNav = p.getByRole("navigation", { name: "Main", exact: true });
+    // A model's page has a Models button of its own, to go back.
+    const models = () =>
+      mainNav.getByRole("button", { name: /^Models/ }).click();
     const map = p.getByRole("navigation", { name: "Studios", exact: true });
     await p.getByRole("heading", { name: "Studios", exact: true }).waitFor();
     assert.equal(
@@ -188,8 +191,10 @@ async function main() {
       .getByRole("heading", { name: "Placement recommendations" })
       .waitFor();
 
-    await button("Models");
-    await p.getByRole("heading", { name: "test-model" }).waitFor();
+    await models();
+    await p.getByRole("heading", { name: "Models", exact: true }).waitFor();
+    const running = p.getByRole("region", { name: "Running now" });
+    await running.getByText("test-model").waitFor();
     const cards = (body) =>
       p.evaluate(
         (b) => window.mind.invoke("cards", b).catch((e) => e.message),
@@ -205,11 +210,7 @@ async function main() {
       }
       assert.fail(what);
     };
-    await button("Model library");
-    await p
-      .getByRole("heading", { name: "Model library", exact: true })
-      .waitFor();
-    await p.screenshot({ path: path.join(__dirname, "../build/library.png") });
+    await p.screenshot({ path: path.join(__dirname, "../build/models.png") });
     // Add a model opens on tested cards. Picking one reads it on Hugging
     // Face, which may be out of reach, then shows what the card will be.
     const addTested = async (name) => {
@@ -220,18 +221,24 @@ async function main() {
       assert.equal(await p.getByLabel("Sort by").inputValue(), "downloads");
       await p.getByRole("heading", { name: "Tested cards" }).waitFor();
       await p.getByRole("button", { name }).click();
+      // Adding can start the download too, once Hugging Face gave a commit.
       await p
-        .getByRole("button", { name: "Add card", exact: true })
+        .getByRole("button", {
+          name: /^(Add without downloading|Add to library)$/,
+        })
         .click({ timeout: 30000 });
-      await p.getByRole("navigation", { name: "Card sections" }).waitFor();
+      await p.getByRole("heading", { name: "Files", exact: true }).waitFor();
     };
-    const rail = p.getByRole("navigation", { name: "Card sections" });
-    const section = (name) => rail.getByRole("link", { name }).click();
+    // The diagram's parts are buttons that open what can be changed about them.
+    const part = (name) =>
+      p.locator(".flow").getByRole("button", { name }).click();
+    const fold = (name) => p.getByText(name, { exact: true });
     await addTested(/^Qwen3 8B EAGLE3 draft /);
     assert.equal(
       await p.getByLabel("Card name").inputValue(),
       "Qwen3 8B EAGLE3 draft",
     );
+    await part(/draft/i);
     assert.equal(
       await p.getByLabel("Speculative algorithm").inputValue(),
       "EAGLE3",
@@ -240,86 +247,90 @@ async function main() {
       (c) => c.family === "draft",
     );
     assert.equal(draft.repo, "RedHatAI/Qwen3-8B-speculator.eagle3");
-    await button("Model library");
+    await p.locator(".mc-back").click();
     await addTested(/^Qwen3 8B Qwen\/Qwen3-8B /);
     const qwen = (await cards({ action: "list" })).cards.find(
       (c) => c.repo === "Qwen/Qwen3-8B",
     );
+    await part("Add a draft model");
     await p
       .getByRole("combobox", { name: "Speculative draft", exact: true })
       .selectOption("card:" + draft.id);
+    await part(/^Language model/);
     await p.getByLabel("Weight format").selectOption("fp8");
     await until(async () => {
       const now = await stored(qwen.id);
       return now.quantization === "fp8" && now.draft === draft.id;
     }, "The draft and weight format weren’t saved");
     await p.getByText("Saved", { exact: true }).waitFor();
-    await section("Weights");
     await p.getByLabel("Weight format").selectOption("awq");
     await until(
       async () => (await stored(qwen.id)).quantization === "awq",
       "The weight format wasn’t saved",
     );
-    await section("Adapters");
+    await part("Add an adapter");
     await p.getByText("There are no LoRA cards in the library yet.").waitFor();
-    // Performance and logs appear once the card is deployed.
-    assert.equal(
-      await rail.getByRole("link", { name: "Performance" }).count(),
-      0,
-    );
-    assert.equal(await rail.getByRole("link", { name: "Logs" }).count(), 0);
-    await section("API");
+    // Speed and logs appear once the model is deployed.
+    await p.getByText("Nothing measured yet.", { exact: false }).waitFor();
+    assert.equal(await fold("Logs").count(), 0);
+    await fold("API").click();
     await p.getByText("MindCluster gateway", { exact: true }).waitFor();
     await p.getByText(/curl .*\/v1\/responses/).waitFor();
     await p.screenshot({
       path: path.join(__dirname, "../build/card-workspace.png"),
     });
-    await section("Deployments");
     await p
       .getByRole("region", { name: "Deployments" })
       .getByRole("button", { name: "Deploy", exact: true })
       .click();
-    await p.getByText(/draft · RedHatAI/).waitFor();
+    await p.getByRole("heading", { name: "Deploy Qwen3 8B" }).waitFor();
+    // Its draft is in the picture, and whether it fits is checked by itself.
     await p
-      .getByRole("combobox", { name: "Deployment preset" })
-      .selectOption("memory");
-    await p.getByRole("button", { name: "Check compatibility" }).waitFor();
+      .locator(".flow")
+      .getByRole("button", { name: /EAGLE-3 draft/ })
+      .waitFor();
+    await p.getByRole("combobox", { name: "Goal" }).selectOption("memory");
+    await p.locator(".verdict").waitFor();
+    assert.equal(await p.getByText("Check compatibility").count(), 0);
     assert.equal(
       await p.getByLabel("Name apps will use").inputValue(),
       "Qwen3-8B",
     );
     await button("Cancel");
-    // Back on the card, at its deployments.
-    await rail
-      .locator('[aria-current="true"]', { hasText: "Deployments" })
-      .waitFor();
-    await button("Models");
-    await button("Try it");
+    // Back on the model's page.
+    await p.getByRole("heading", { name: "Deployments" }).waitFor();
+    await models();
+    await running.getByRole("button", { name: "Try it" }).click();
     await p.getByRole("heading", { name: /^Ask / }).waitFor();
-    await button("Models");
-    await button("Deploy model");
-    await p.getByRole("heading", { name: "Name apps will use" }).waitFor();
+    await models();
+    // Built-in models are in the library before they're ever deployed.
+    await p.getByRole("button", { name: "Qwen3 0.6B", exact: true }).click();
+    await p
+      .getByRole("region", { name: "Deployments" })
+      .getByRole("button", { name: "Deploy", exact: true })
+      .click();
+    await p.getByRole("heading", { name: "Deploy Qwen3 0.6B" }).waitFor();
+    const model = p.getByRole("combobox", { name: "Model", exact: true });
+    await model.selectOption("qwen3");
     assert.equal(
       await p.getByLabel("Name apps will use").inputValue(),
       "qwen3",
     );
-    await p.getByRole("radio", { name: /Qwen3 0\.6B/ }).check();
-    await p.getByText("Compare placements", { exact: true }).click();
-    await button("Use benchmark revision");
-    await button("Check placement");
-    await p.getByText(/No eligible placement|One GPU ·/).waitFor();
+    await model.selectOption("qwen3-small");
     assert.equal(
       await p.getByLabel("Name apps will use").inputValue(),
       "qwen3-small",
     );
-    await p.getByText("Runtime settings").click();
-    assert.equal(
-      await p.getByRole("combobox", { name: "Runtime" }).inputValue(),
-      "native",
-    );
+    await p.getByText(/^More settings/).click();
+    await p.getByText("Compare placements", { exact: true }).click();
+    await button("Use benchmark revision");
+    await button("Check placement");
+    await p.getByText(/No eligible placement|One GPU, /).waitFor();
+    const runtime = p.getByRole("combobox", { name: "Runtime", exact: true });
+    assert.equal(await runtime.inputValue(), "native");
     assert.equal(await p.getByLabel("SGLang version").inputValue(), "1.0.0");
     await p.getByLabel("Installation").selectOption("source");
-    await p.getByRole("combobox", { name: "Runtime" }).selectOption("docker");
+    await runtime.selectOption("docker");
     await p.getByLabel("Container image").waitFor();
     await button("Cancel");
 
@@ -515,16 +526,13 @@ async function main() {
     );
     fs.mkdirSync(cached, { recursive: true });
     assert.equal((await cards({ action: "list" })).cache["probe-llm"], true);
-    await button("Models");
-    await button("Model library");
+    await models();
     await p.getByRole("button", { name: "Probe LLM", exact: true }).click();
-    await section("Adapters");
+    await part("Add an adapter");
     await p.getByRole("checkbox", { name: "Probe LoRA probe-lora" }).check();
     // The model stays downloaded. Its new adapter's weights aren't on this peer.
     await p
-      .getByText(
-        "Saved. Probe LoRA isn’t on this peer yet, so deploying here downloads it first.",
-      )
+      .getByText("Probe LLM is, so deploying here downloads only that first.")
       .waitFor();
     assert.equal((await cards({ action: "list" })).cache["probe-llm"], true);
     await p.getByRole("button", { name: "Download", exact: true }).waitFor();

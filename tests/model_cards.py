@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import struct
 import sys
 import threading
@@ -184,7 +185,10 @@ def launched(version, adapter):
         patch.object(worker.native.subprocess, "Popen") as popen,
     ):
         popen.return_value.pid = 4242
-        worker.native.spawn(spec, folder, ["--enable-lora"])
+        worker.native.spawn(spec, folder, ["--enable-lora"], shared=True)
+    # Compiling with the weights loaded must leave room for them.
+    if "MAX_JOBS" not in os.environ:
+        assert popen.call_args.kwargs["env"]["MAX_JOBS"] in ("1", "2")
     return popen.call_args.args[0]
 
 
@@ -558,32 +562,161 @@ with patch.object(worker.native, "run", return_value=told) as probe:
     assert probe.call_count == 3
 # On shared memory every engine of these models gets a cache of a set size. The stages
 # that run an engine come from the pipeline too.
-for family, tokens in (("asr", "40960"), ("tts", "65536"), ("omni", "65536")):
+for family in ("asr", "tts", "omni"):
     model = dict(spec, card=cards.deployment(make("qa", family)))
-    assert not any("max_total_tokens" in f for f in worker.server_args(model, "/w"))
-    flags = worker.server_args(dict(model, cache_stages=["a", "b"]), "/w")
-    for stage in "ab":
-        assert flags[flags.index(f"--{stage}.engine.max_total_tokens") + 1] == tokens
+    stages = dict(model, engine_stages=["a", "b"])
+    for quiet in (model, stages):
+        assert not any(".engine." in f for f in worker.server_args(quiet, "/w"))
+    flags = worker.server_args(dict(stages, cache_tokens=9), "/w")
+    assert [f for f in flags if ".engine." in f] == [
+        "--a.engine.max_total_tokens",
+        "--b.engine.max_total_tokens",
+    ]
+    assert flags[flags.index("--b.engine.max_total_tokens") + 1] == "9"
+    # Choosing how many requests run at once works on any GPU.
+    flags = worker.server_args(dict(stages, tuning={"concurrency": 4}), "/w")
+    assert flags[flags.index("--b.engine.max_running_requests") + 1] == "4"
+    assert not any("max_total_tokens" in f for f in flags)
+# The cache holds that many requests of full length. Without a choice it stays as it was.
+fish, song = (
+    {"architectures": ["FishOmniModel"]},
+    {"architectures": ["MiniMaxMusic3ForConditionalGeneration"]},
+)
+for family, config, chosen, tokens in (
+    ("tts", fish, None, 65536),
+    ("tts", fish, 4, 41216),
+    ("tts", song, None, 65536),
+    ("tts", song, 1, 24320),
+    ("tts", song, 2, 41088),
+    ("tts", song, 8, 164352),
+    ("asr", {"architectures": ["WhisperForConditionalGeneration"]}, 2, 40960),
+    ("asr", {"architectures": ["WhisperForConditionalGeneration"]}, 64, 69632),
+    ("omni", {}, None, 65536),
+):
+    settings = {"concurrency": chosen} if chosen else {}
+    assert provisioning.cache_tokens(family, config, settings) == tokens, (
+        config,
+        chosen,
+    )
+# The longest song, 5000 tokens of lyrics and 9000 frames, has to be able to start: its
+# first run is kept to the context of 10240 and its second isn't. Each needs one more.
+assert provisioning.cache_tokens("tts", song, {"concurrency": 1}) > (
+    10240 + 1 + 5000 + 9001 + 1
+)
+# A model whose engine sets its own request limit doesn't offer one.
+voice_card = cards.deployment(make("qa", "tts"))
+assert provisioning.tuning(voice_card, fish, {"concurrency": 12}) == {
+    "preset": "latency",
+    "concurrency": 12,
+}
+assert provisioning.tuning(voice_card, song, {}) == {"preset": "latency"}
+assert provisioning.tuning(voice_card, song, {"preset": "memory"}) == {
+    "preset": "memory",
+    "concurrency": 1,
+}
+assert provisioning.usual_requests("tts", song) == 3
+assert provisioning.usual_requests("tts", fish) == 6
+own = {"architectures": ["YuE2ForCausalLM"]}
+assert provisioning.tuning(voice_card, own, {"preset": "memory"}) == {
+    "preset": "memory"
+}
+try:
+    provisioning.tuning(voice_card, own, {"concurrency": 2})
+except ValueError as exc:
+    assert str(exc) == "This model sets how many requests it runs at once"
+else:
+    raise AssertionError("A request limit was accepted that the engine ignores")
+# That cache's memory is read from the language model inside, wherever it's described.
+language = {
+    "num_hidden_layers": 36,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "vocab_size": 1000,
+}
+nested = {**fish, "text_config": language, "audio_config": {"num_hidden_layers": 9}}
+inner = provisioning.engines(nested)
+assert inner == [language]
+assert provisioning.engines(song, {"language_model/config.json": language}.get) == inner
+assert provisioning.cache_bytes("tts", song, {}, inner) == 9 * 1024**3
+assert provisioning.more_cache("tts", song, {}, inner) == 0
+more = provisioning.more_cache("tts", song, {"concurrency": 8}, inner)
+assert more == (164352 - 65536) * 9 * 1024**3 // 65536
+# MiniMax Music's checkpoint holds the model twice. Its engine opens one copy, and of the
+# folder with the older one only the files that hold two parts of it.
+index = "qwen_7B/qwen_7B/model.safetensors.index.json"
+places = {
+    "model.layers.0.weight": "a.safetensors",
+    "model.audio_extra_embedding.weight": "b.safetensors",
+    "model.audio_decoder.0.weight": "c.safetensors",
+}
+stored = {
+    name: {"size": size}
+    for name, size in {
+        "config.json": 1,
+        "language_model/model.safetensors": 2,
+        "qwen_7B/qwen_7B/a.safetensors": 4,
+        "qwen_7B/qwen_7B/b.safetensors": 8,
+        "qwen_7B/qwen_7B/c.safetensors": 16,
+        index: 32,
+        "flowmatching_vae.pth": 64,
+        "dav.pth": 128,
+        "transformer/model.safetensors": 256,
+    }.items()
+}
+absent = lambda name: {}
+loads = lambda files, read: provisioning.weight_bytes(song, files, read)
+assert loads(stored, {index: {"weight_map": places}}.get) == 2 + 8 + 16 + 64 + 128
+# An index that is missing or names other files leaves that folder whole.
+assert loads(stored, absent) == 2 + 4 + 8 + 16 + 64 + 128
+assert (
+    loads(
+        stored, lambda name: {"weight_map": {"model.audio_decoder.0": "z.safetensors"}}
+    )
+    == 2 + 4 + 8 + 16 + 64 + 128
+)
+# Another arrangement, or another model, counts in full.
+moved = {name: info for name, info in stored.items() if name != "dav.pth"}
+assert loads(moved, {index: {"weight_map": places}}.get) == 2 + 4 + 8 + 16 + 64 + 256
+assert provisioning.weight_bytes(fish, stored, absent) == 478
+songs = Path(tmp.name) / "songs"
+for name, content in (
+    ("manifest.json", {"revision": "a" * 40, "files": stored}),
+    ("weights/config.json", song),
+    ("weights/" + index, {"weight_map": places}),
+):
+    (songs / name).parent.mkdir(parents=True, exist_ok=True)
+    (songs / name).write_text(json.dumps(content))
+read_back, _, _ = provisioning.inspect(voice_card, {"target": songs})
+assert read_back["target"]["loaded"] == 218
+# A plan goes by what is loaded, and still downloads the rest.
+planned = provisioning.estimate(
+    voice_card, {"target": {"files": stored, "loaded": 218}}, song, {}, {}, 1, True
+)
+assert planned["loaded"] == planned["weights"] == planned["minimum"] == 218
+assert planned["download"] == sum(info["size"] for info in stored.values())
+assert provisioning.cache_bytes("tts", fish, {"concurrency": 2}, []) is None
+assert provisioning.more_cache("tts", fish, {"concurrency": 2}, []) == 0
 ear_folder = Path(tmp.name) / "data/models/ear"
 ear_folder.mkdir(parents=True)
 with patch.object(worker.native, "run", return_value='Loading\n["asr"]') as probe:
-    assert worker.cache_stages(runtime, ear_folder) == ["asr"]
-    assert worker.cache_stages(runtime, ear_folder) == ["asr"]
+    assert worker.engine_stages(runtime, ear_folder) == ["asr"]
+    assert worker.engine_stages(runtime, ear_folder) == ["asr"]
     assert probe.call_count == 1
     assert probe.call_args.args[1]["CUDA_VISIBLE_DEVICES"] == ""
     assert probe.call_args.args[0][-1] == ""
-    worker.cache_stages({"environment": {"path": "runtimes/b"}}, ear_folder)
+    worker.engine_stages({"environment": {"path": "runtimes/b"}}, ear_folder)
     assert probe.call_count == 2
     # A text-only omni model runs another variant, which has other stages.
-    worker.cache_stages(dict(runtime, omni_text_only=True), ear_folder)
+    worker.engine_stages(dict(runtime, omni_text_only=True), ear_folder)
     assert probe.call_count == 3 and probe.call_args.args[0][-1] == "text"
 # Without an answer the model still launches, as SGLang-Omni sizes it.
 for answer in ('{"asr": 1}', '["a b"]', "[1]", "not json"):
     (ear_folder / "cache.json").unlink(missing_ok=True)
     with patch.object(worker.native, "run", return_value=answer):
-        assert worker.cache_stages(runtime, ear_folder) == [], answer
+        assert worker.engine_stages(runtime, ear_folder) == [], answer
 with patch.object(worker.native, "run", side_effect=RuntimeError("Cache stages")):
-    assert worker.cache_stages(runtime, ear_folder) == []
+    assert worker.engine_stages(runtime, ear_folder) == []
 # Music models make songs from lyrics and a style.
 (voice_folder / "speech.json").unlink()
 song = '{"fields": null, "voices": null, "architecture": "YuE2ForCausalLM"}'
@@ -956,6 +1089,10 @@ offline = (
     patch.object(worker, "fetch", side_effect=AssertionError("unexpected download")),
 )
 
+# The library knows when each downloaded checkpoint last went into a deployment.
+taken = cards.catalog(base, {})["downloads"]
+assert all(time.time() - d["used"] / 1000 < 300 for d in taken) and len(taken) == 4
+
 # Renaming a card or changing settings that select no files keeps its cached weights.
 saved = next(c for c in listing["cards"] if c["id"] == "llm")
 renamed = dict(
@@ -970,6 +1107,24 @@ with offline[0], offline[1]:
     assert parts == {"target", "draft", "adapter-a", "adapter-b"}
     staged = worker.stage_card(base, plan_card, base / "staging" / "renamed")
     assert staged == worker.verify(base / "staging" / "renamed")
+    # Deploying again links the files of a deployment here, even one of another name,
+    # when the library has no copy.
+    apart = Path(tmp.name) / "apart"
+    shutil.copytree(base / "staging" / "renamed", apart / "models" / "first")
+    assert not worker.cached_parts(apart, plan_card)
+    (apart / "models" / "first" / "deployment.json").write_text(
+        json.dumps({"id": "first", "profile": "card", "card": plan_card})
+    )
+    assert set(worker.cached_parts(apart, plan_card)) == parts
+    again = worker.stage_card(apart, plan_card, apart / "staging" / "again")
+    assert again == worker.verify(apart / "staging" / "again") == staged
+    linked = [
+        apart / place / "parts/draft/weights/model.safetensors"
+        for place in ("models/first", "staging/again")
+    ]
+    assert linked[0].samefile(linked[1])
+    other = {**plan_card, "revision": "f" * 40}
+    assert "target" not in worker.cached_parts(apart, other)
 # Two cards that share a model share its cached files.
 twin = dict(renamed, id="twin", name="Twin", adapters=["a"], default_adapter="a")
 twin.pop("draft")
@@ -1227,7 +1382,7 @@ def peer(gpus, **extra):
 peers = {
     "old": peer([device(0, 32768, sm=75)]),
     "fragmented": peer([device(0, 4096), device(1, 25000)]),
-    "unified": peer([device(0, 0)], unified=True, available_mib=26000),
+    "unified": peer([device(0, 0)], unified=True, available_mib=26000, ram_mib=122000),
     "used": {
         **peer([device(0, 32768)]),
         "workers": {"other": {"state": "ready", "gpus": [0]}},
@@ -1239,11 +1394,160 @@ plan = provisioning.plan(
     {"preset": "latency", "node": "old", "gpus": [0]},
     peers,
 )
-assert plan["recommendation"]["node"] == "unified"
+assert plan["recommendation"]["node"] == "fragmented"
 assert plan["selected"]["errors"]
+# Every GPU is listed, with why it won't do.
+spots = {(c["node"], *c["gpus"]): c for c in plan["candidates"]}
+assert list(spots)[0] == ("fragmented", 1)
+assert set(spots) == {
+    ("old", 0),
+    ("fragmented", 0),
+    ("fragmented", 1),
+    ("fragmented", 0, 1),
+    ("unified", 0),
+    ("used", 0),
+}
+assert spots["used", 0]["errors"] == ["In use by other."]
+assert spots["used", 0]["held_by"] == ["other"] and spots["used", 0]["fits"] == "no"
+assert (
+    spots["fragmented", 0]["fits"] == "no" and spots["fragmented", 1]["fits"] == "yes"
+)
+# Shared memory also has to hold the rest of the system, as the launch checks it.
+shared = spots["unified", 0]
+assert not shared["errors"] and shared["fits"] == "no"
+assert shared["short"].startswith("This model may need about 31 GiB of memory, and 25")
+assert shared["required"] == provisioning.expected("llm", shared["loaded"])
+# Another peer downloads every file. The local one says which it has.
+assert shared["remaining"] == shared["download"] > 0
+roomy = peer([device(0, 0)], unified=True, available_mib=36000, ram_mib=122000)
+for state, fits, reason in (
+    ({}, "yes", []),
+    ({"online": False}, None, None),
+    (
+        {"busy": True},
+        "no",
+        ["This machine is busy with another change. Wait for it to finish."],
+    ),
+):
+    answer = provisioning.plan(
+        small, (checkpoint, config, config), {}, {"a": {**roomy, **state}}
+    )
+    found = [(c["fits"], c["errors"]) for c in answer["candidates"]]
+    assert found == ([(fits, reason)] if fits else []), found
+    assert bool(answer["recommendation"]) == (fits == "yes")
+answer = provisioning.plan(
+    small, (checkpoint, config, config), {}, {"a": {**roomy, "cached": ["target"]}}
+)
+assert answer["candidates"][0]["remaining"] == 570 * mib
 assert plan["budget"]["draft"] == 500 * mib and plan["budget"]["adapters"] == 70 * mib
 assert plan["budget"]["kv"] == 2 * 8192 * 4 * 32 * 8 * 128 * 4
 assert plan["settings"]["concurrency"] == 4
+# A model too big for one machine is split over machines with the same GPU, each holding
+# an equal share. The figures are for one of them. This is DeepSeek V4 Flash, which took
+# 87.6 GiB of each of two DGX Sparks at its peak.
+gib = 1024**3
+flash = cards.deployment(make("flash", "llm", revision=revision))
+flash_files = {
+    "target": {
+        "revision": revision,
+        "files": {"model.safetensors": {"size": int(155.4 * gib)}},
+    }
+}
+
+
+def spark(free=112, **extra):
+    gb10 = {"index": 0, "name": "NVIDIA GB10", "sm": 121}
+    host = {"unified": True, "available_mib": free * 1024, "ram_mib": 124000}
+    host |= {"arch": "aarch64", "disk_free": 900 * gib}
+    return {
+        "online": True,
+        "joint_start": True,
+        "hardware": {"gpus": [gb10], **host},
+        **extra,
+    }
+
+
+def split_plan(peers, card=flash, files=flash_files, config=config, **request):
+    query = {"local": "here", **request}
+    return provisioning.plan(card, (files, config, {}), query, peers)
+
+
+pair = {
+    "here": spark(cached=["target"]),
+    "there": spark(108),
+    "tower": peer([device(0, 15000)], arch="x86_64"),
+}
+answer = split_plan(pair)
+assert [c["fits"] for c in answer["candidates"]] == ["yes", "no", "no", "no"]
+best = answer["recommendation"]
+assert best == answer["candidates"][0]
+assert best["members"] == ["here", "there"] and best["node"] == "here"
+assert best["loaded"] == -(-int(155.4 * gib) // 2)
+assert best["required"] == provisioning.expected("llm", best["loaded"])
+assert 87.6 * gib < best["required"] < 106 * gib
+# The figures are those of the machine with the least room to spare.
+assert best["available"] == 108 * gib
+assert best["fetches"] == {"here": 0, "there": int(155.4 * gib)}
+assert best["remaining"] == int(155.4 * gib)
+# Why a machine can't take its share, naming it unless they all say the same.
+for changes, reason in (
+    ({"there": spark(joint_start=False)}, "there: Update MindCluster on this machine"),
+    ({"there": spark(busy=True)}, "there: This machine is busy"),
+    ({"here": spark(busy=True), "there": spark(busy=True)}, "This machine is busy"),
+):
+    found = split_plan({**pair, **changes}, members=["here", "there"], gpus=[0])
+    assert found["selected"]["errors"][0].startswith(reason), found["selected"]
+    assert found["selected"]["fits"] == "no" and not found["recommendation"]
+low = split_plan({**pair, "there": spark(80)})["candidates"]
+low = next(c for c in low if "members" in c)
+assert low["short"].startswith("there: Its share of this model may need about 106 GiB")
+assert low["fits"] == "no" and not low["errors"]
+# Chosen machines are taken as they are asked for. The first one takes the requests.
+chosen = split_plan(pair, members=["there", "here"], gpus=[0])["selected"]
+assert chosen["members"] == ["there", "here"] and chosen["node"] == "there"
+# A third machine that needs an update isn't put before one that doesn't.
+stale = split_plan({**pair, "stale": spark(120, joint_start=False)})
+assert stale["recommendation"]["members"] == ["here", "there"]
+mixed = split_plan(pair, members=["here", "tower"], gpus=[0])["selected"]
+assert "Choose machines with the same kind of GPU." in mixed["errors"]
+for members in (["here", "gone"], ["here", "here"], ["here", 1]):
+    try:
+        split_plan(pair, members=members, gpus=[0])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"{members} was accepted")
+# One machine is suggested while it may do, even when two would fit more easily. A
+# model that can't be divided, or whose family runs on one machine, isn't offered.
+light = {
+    "target": {"revision": revision, "files": {"m.safetensors": {"size": 90 * gib}}}
+}
+answer = split_plan(pair, files=light)
+assert "members" not in answer["recommendation"]
+assert answer["recommendation"]["fits"] == "maybe"
+assert any(c["fits"] == "yes" and "members" in c for c in answer["candidates"])
+odd = split_plan(pair, config=dict(config, num_attention_heads=33))
+assert not odd["recommendation"]
+song = cards.deployment(make("song", "tts", revision=revision))
+assert all("members" not in c for c in split_plan(pair, card=song)["candidates"])
+# Pipeline stages divide the layers instead, so the heads no longer matter.
+staged_plan = split_plan(pair, config=dict(config, num_attention_heads=33), pp=2)
+assert staged_plan["recommendation"]["members"] == ["here", "there"]
+assert split_plan(pair, pp=3)["recommendation"] is None
+# Two GPUs on each of two machines hold a quarter each.
+quad = {
+    name: {
+        **peer([device(0, 30000), device(1, 30000)], arch="x86_64"),
+        "joint_start": True,
+    }
+    for name in ("here", "there")
+}
+medium = {
+    "target": {"revision": revision, "files": {"m.safetensors": {"size": 80 * gib}}}
+}
+answer = split_plan(quad, files=medium)["recommendation"]
+assert answer["members"] == ["here", "there"] and answer["gpus"] == [0, 1]
+assert answer["minimum"] == 20 * gib and answer["weights"] == 40 * gib
 compact = provisioning.tuning(small, config, {"preset": "memory"})
 assert compact["context_length"] == 4096 and compact["concurrency"] == 2
 flags = worker.server_args(
@@ -1279,7 +1583,7 @@ assert online["weights"] == (500 + 7750) * mib  # 500 MiB of 16-bit embeddings
 assert serialized["weights"] == 16000 * mib
 assert online["required"] < 20000 * mib < serialized["required"]
 assert not online["errors"] and not online["warnings"]
-assert any(w.startswith("Estimated memory exceeds") for w in serialized["warnings"])
+assert online["fits"] == "yes" and serialized["fits"] == "maybe"
 # Without a known 16-bit dtype the estimate keeps the full size.
 assert fp8_fit(config, 20000)["weights"] == 16000 * mib
 # Planning reads the whole config, so an FP8 vision-language model keeps its size
@@ -1370,6 +1674,41 @@ resolved = [
 ]
 for method, found, expected in resolved:
     assert provisioning.loaded_quantization(method, found) == expected, method
+
+# 4-bit experts need a large kernel, compiled before the weights take the memory.
+nvfp4 = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+moe = {"num_experts": 256, "quantization_config": nvfp4}
+fp8, mxfp4 = {"quant_method": "fp8"}, {"quant_method": "mxfp4"}
+marked = dict(fp8, routed_experts_quant_method="mxfp4")
+bailing = "BailingMoeV3ForCausalLM"
+flash = {"model_type": "deepseek_v4", "expert_dtype": "fp4", "quantization_config": fp8}
+for family, found, expected in [
+    ("llm", moe, True),
+    ("llm", {"text_config": moe}, True),
+    ("llm", {"llm_config": moe, "quantization_config": nvfp4}, True),
+    (
+        "llm",
+        {"text_config": {"n_routed_experts": 128}, "quantization_config": nvfp4},
+        True,
+    ),
+    ("llm", {"quantization_config": nvfp4}, False),
+    ("llm", {"num_experts": 256}, False),
+    ("llm", dict(moe, model_type="deepseek_v4"), False),
+    ("llm", dict(moe, quantization_config=dict(nvfp4, quant_algo="FP8")), False),
+    ("tts", moe, False),
+    # DeepSeek V4 as DeepSeek publishes it, converted to FP8, and NVIDIA's version.
+    ("llm", flash, True),
+    ("llm", dict(flash, expert_dtype=None), False),
+    ("llm", dict(flash, expert_dtype=None, quantization_config=marked), True),
+    ("llm", dict(flash, quantization_config=dict(fp8, moe_quant_algo="NVFP4")), False),
+    ("llm", {"model_type": "gpt_oss", "quantization_config": mxfp4}, True),
+    ("llm", {"model_type": "gpt_oss"}, False),
+    ("llm", {"architectures": [bailing], "quantization_config": marked}, True),
+    ("llm", {"architectures": [bailing], "quantization_config": fp8}, False),
+    # Another model with such experts runs them with a different kernel.
+    ("llm", {"architectures": ["Other"], "quantization_config": marked}, False),
+]:
+    assert provisioning.needs_moe_kernel({"family": family}, found) == expected, found
 files.update(
     {
         "org/autovlm": files["org/fp8vlm"],

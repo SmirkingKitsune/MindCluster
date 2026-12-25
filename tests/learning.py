@@ -34,6 +34,13 @@ if sys.argv[1]=="hardware":
 if sys.argv[1]=="deploy":
     memory.write_text("103000")
     data.update(state="ready",schema=True)
+if sys.argv[1]=="card-plan":
+    # One place on each machine, all expected to be too small.
+    place = lambda node: {"node":node,"gpus":[0],"errors":[],"short":"Estimated",
+                          "fits":"no","required":0,"available":0}
+    data={"card":data["card"],"settings":data["settings"],"selected":None,
+          "candidates":[place(node) for node in sorted(data["peers"])],
+          "recommendation":None}
 if sys.argv[1]=="stop":
     memory.write_text("115000")
     data.update(state="stopped")
@@ -166,6 +173,57 @@ wait(lambda: current()["state"] == "ready")
 wait(lambda: b.admin("status")["peers"][b.id]["hardware"].get("available_mib") == 5000)
 b.admin("worker", dict(spec, id="oom", action="deploy"), status=409)
 assert "oom" not in b.admin("status")["peers"][b.id]["workers"]
+# A library model is measured under its settings as the helper filled them in. Its plan
+# then goes by that, on the machine that measured it, and by the estimate elsewhere.
+a.admin("worker", {"id": "qa", "action": "stop"})
+wait(lambda: current()["state"] == "stopped")
+wait(lambda: local()["hardware"]["available_mib"] == 115000)
+card = {"family": "llm", "repo": "org/model", "revision": "c" * 40}
+settings = {"preset": "latency", "context_length": 8192, "concurrency": 4}
+place = {"runtime": "native", "sglang_version": "1.0.0"}
+a.admin(
+    "worker",
+    {
+        **place,
+        "profile": "card",
+        "action": "deploy",
+        "id": "library",
+        "card": card,
+        "tuning": settings,
+        "port": server.server_port,
+    },
+)
+deployed = lambda: local()["workers"]["library"]
+wait(lambda: deployed().get("performance", {}).get("peak_mib") == 12000)
+
+
+def places(**changes):
+    query = {**place, "card": card, "settings": settings, **changes}
+    plan = a.admin("plan", query)
+    return plan["recommendation"], {c["node"]: c for c in plan["candidates"]}
+
+
+best, spots = places()
+assert best["node"] == a.id and best["fits"] == "yes" and best["short"] == ""
+assert best["measured"] == 12000 * 1024**2
+# The same figure the launch asks for.
+assert best["required"] == deployed()["required_mib"] * 1024**2
+assert spots[b.id]["fits"] == "no" and "measured" not in spots[b.id]
+# Another machine's plan reads it from the one that measured.
+spots = {
+    c["node"]: c
+    for c in b.admin("plan", {**place, "card": card, "settings": settings})[
+        "candidates"
+    ]
+}
+assert spots[a.id]["fits"] == "yes" and "measured" not in spots[b.id]
+# Other settings haven't been measured.
+best, spots = places(settings={**settings, "concurrency": 8})
+assert best is None and "measured" not in spots[a.id]
+(a.root / "available").write_text("13000")
+wait(lambda: local()["hardware"]["available_mib"] == 13000)
+best, spots = places()
+assert best is None and spots[a.id]["fits"] == "no" and spots[a.id]["measured"]
 if os.getenv("MC_TEST_IDLE_EVICTION"):
     wait(lambda: current()["idle_ms"] >= 60000, timeout=75)
     a.admin(

@@ -141,20 +141,21 @@ export function setupText(
   return "Installing SGLang, downloading the weights and loading the model. A first deployment can take a while.";
 }
 
-// What a model being provisioned is doing. On this machine the main process
-// can measure the weight download, so show how far it has got.
-export function Setup({ w, local }: { w: Worker; local: boolean }) {
+/** What a model being provisioned is doing. On this machine the main process can
+ * measure the weight download, so say how far it has got. */
+export function useSetup(w: Worker | undefined, local: boolean) {
   const [download, measure] = useState<Download>();
   const samples = useRef<[number, number][]>([]);
   const peak = useRef(0);
   // Kept for once the weights move into place and the readings stop.
   const total = useRef<number>(undefined);
+  const id = w?.id;
   useEffect(() => {
-    if (!local) return;
+    if (!local || !id) return;
     const check = () =>
       call("progress")
         .then((sizes: Record<string, Download>) => {
-          const now = sizes?.[w.id];
+          const now = sizes?.[id];
           if (now) {
             const at = Date.now();
             peak.current = Math.max(peak.current, now.bytes);
@@ -168,18 +169,21 @@ export function Setup({ w, local }: { w: Worker; local: boolean }) {
         })
         .catch(() => {});
     return poll(check, 2000);
-  }, [local, w.id]);
-  return (
-    <div className="muted">
-      {setupText(
-        w.profile,
-        download,
-        total.current,
-        peak.current,
-        samples.current,
-      )}
-    </div>
-  );
+  }, [local, id]);
+  const size = total.current;
+  return {
+    text: setupText(w?.profile, download, size, peak.current, samples.current),
+    // How much has arrived, from 0 to 1, while it's downloading.
+    got:
+      size && download && download.bytes < size
+        ? download.bytes / size
+        : undefined,
+    // Everything has arrived, so it's checking, installing or loading.
+    arrived: !!size && peak.current >= size,
+  };
+}
+export function Setup({ w, local }: { w: Worker; local: boolean }) {
+  return <div className="muted">{useSetup(w, local).text}</div>;
 }
 
 export function Working({ children }: { children: ReactNode }) {
@@ -249,6 +253,66 @@ export function Copy({
     >
       {done ? "Copied" : label}
     </Button>
+  );
+}
+
+// A button with a panel that opens over the page. The panel closes on a click
+// elsewhere, and focus comes back to the button.
+export function Menu({
+  open,
+  set,
+  button,
+  className = "",
+  label,
+  children,
+}: {
+  open: boolean;
+  set: (open: boolean) => void;
+  button: ReactNode;
+  className?: string;
+  // Names the panel, unless what's inside does.
+  label?: string;
+  children: ReactNode;
+}) {
+  const anchor = useRef<HTMLDivElement>(null);
+  const was = useRef(false);
+  useEffect(() => {
+    const here = anchor.current!;
+    if (!open) {
+      if (was.current && document.activeElement === document.body)
+        here.querySelector("button")?.focus();
+      was.current = false;
+      return;
+    }
+    was.current = true;
+    const panel = here.lastElementChild!;
+    if (!panel.contains(document.activeElement))
+      (
+        panel.querySelector<HTMLElement>('[aria-pressed="true"]:enabled') ??
+        panel.querySelector<HTMLElement>("button:enabled, input:enabled")
+      )?.focus();
+    const away = (e: MouseEvent) => {
+      if (!here.contains(e.target as Node)) set(false);
+    };
+    document.addEventListener("mousedown", away);
+    return () => document.removeEventListener("mousedown", away);
+  }, [open]);
+  return (
+    <div className="chat-anchor" ref={anchor}>
+      {button}
+      {open &&
+        (label ? (
+          <div
+            className={"chat-pop " + className}
+            role="group"
+            aria-label={label}
+          >
+            {children}
+          </div>
+        ) : (
+          children
+        ))}
+    </div>
   );
 }
 

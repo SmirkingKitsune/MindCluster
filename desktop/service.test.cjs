@@ -57,6 +57,7 @@ const env = service.envText({
   PATH: "/home/u/.local/bin:/usr/bin",
   HF_TOKEN: "hf_abc",
   NCCL_SOCKET_IFNAME: "=eth0",
+  GLOO_SOCKET_IFNAME: "eth0",
   CUDA_HOME: "/usr/local/cuda",
   https_proxy: "http://proxy:3128",
   UV_INDEX_URL: "https://pypi.example/simple",
@@ -70,6 +71,7 @@ const env = service.envText({
 const kept = env.split("\n").filter((line) => line && !line.startsWith("#"));
 assert.deepEqual(kept, [
   'CUDA_HOME="/usr/local/cuda"',
+  'GLOO_SOCKET_IFNAME="eth0"',
   'HF_TOKEN="hf_abc"',
   'NCCL_SOCKET_IFNAME="=eth0"',
   'PATH="/home/u/.local/bin:/usr/bin"',

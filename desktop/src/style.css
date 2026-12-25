@@ -349,57 +349,6 @@ dialog::backdrop {
 }
 
 /* Cluster */
-.peers {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
-  gap: var(--space-6);
-  align-items: start;
-}
-.peers.one {
-  max-width: 520px;
-}
-.gpu {
-  position: relative;
-  width: 100%;
-  overflow: hidden;
-  padding: 0;
-  font: inherit;
-  text-align: left;
-  color: var(--ink);
-  background: var(--bg-200);
-  border: 0;
-  border-radius: var(--radius-sm);
-}
-.gpu.free {
-  background: transparent;
-  border: 1px dashed var(--line-strong);
-  cursor: pointer;
-}
-.gpu.free:hover {
-  background: var(--bg-200);
-}
-.gpu.gone {
-  background: transparent;
-  border: 1px solid var(--line);
-  color: var(--ink-muted);
-}
-.fill {
-  position: absolute;
-  inset: auto 0 0;
-  background: var(--bg-300);
-}
-.gpu.free .fill {
-  background: var(--bg-200);
-}
-.ingpu {
-  position: relative;
-  height: 100%;
-  padding: var(--space-3);
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: var(--space-2);
-}
 .facts {
   padding-top: var(--space-2);
   display: grid;
@@ -413,17 +362,6 @@ dialog::backdrop {
 .facts dd {
   text-align: right;
   line-height: 20px;
-}
-.stats {
-  padding-top: var(--space-5);
-  border-top: 1px solid var(--line);
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  gap: var(--space-4) var(--space-6);
-}
-.stats dd {
-  margin-top: 2px;
-  font: 500 18px/24px var(--font-mono);
 }
 
 /* Models */
@@ -482,20 +420,6 @@ thead th {
 td.end {
   text-align: right;
 }
-
-.provisioning-budget {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: var(--space-2) var(--space-4);
-  padding: var(--space-3);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-}
-.provisioning-budget dd {
-  margin: 0;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
 .card-facts {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
@@ -509,13 +433,6 @@ td.end {
   margin: 0;
   padding-top: var(--space-1);
   font-variant-numeric: tabular-nums;
-}
-.card-table {
-  overflow-x: auto;
-}
-.card-table th,
-.card-table td {
-  white-space: nowrap;
 }
 .card-code {
   max-width: 100%;

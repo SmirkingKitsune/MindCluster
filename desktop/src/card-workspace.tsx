@@ -1,38 +1,52 @@
-// One model card: what it is, how far along it is (pinned, downloaded,
-// serving) with the one thing to do next, then its checkpoints, settings and
-// deployments on one page with a section rail. Settings save as they change.
+// One model: a diagram of its files, where each part can be read about and changed,
+// how it performs, where it runs, and its logs and API. Settings save as they change.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, Check, ChevronDown } from "lucide-react";
 import {
+  ArrowLeft,
+  Copy,
+  Download,
+  Ellipsis,
+  Link,
+  Pin,
+  Trash2,
+  TriangleAlert,
+  type LucideIcon,
+} from "lucide-react";
+import {
+  PROFILES,
   call,
+  familyOf,
   gpuList,
-  plural,
+  holds,
+  list,
   reason,
   short,
-  size,
+  blames,
+  fellOn,
   type App,
   type ModelCard,
+  type Preset,
   type Worker,
 } from "./data";
-import {
-  AdapterFields,
-  DraftFields,
-  FolderField,
-  MediaFields,
-  SpeculationFields,
-  WeightFields,
-  incomplete,
-  type Patch,
-} from "./card-editor";
+import { incomplete, type Patch } from "./card-editor";
+import { PartPanel } from "./part-panel";
 import { CardAPI } from "./card-api";
-import { WorkerRow } from "./models";
-import { Button, Confirm, Copy, Field, State, Working } from "./ui";
+import { Flow, pictureOf, useLayout } from "./flow";
+import { kindOf, shapeOf, type Block, type Shape } from "./flow-model";
+import {
+  Benchmark,
+  Fact,
+  Logs,
+  Performance,
+  keyOf,
+  number,
+  useDetail,
+} from "./performance";
+import { Button, Confirm, Field, Menu, Working } from "./ui";
 import {
   ACTIVE,
   JOB_WORDS,
   PARTIAL,
-  Track,
-  auxiliary,
   checkpoints,
   gigabytes,
   inspectRepo,
@@ -48,112 +62,34 @@ import {
   type Job,
   type Life,
 } from "./lifecycle";
+import { WorkerRow } from "./worker";
 
-export type CardTab = "Deployment";
-type Key =
-  | "checkpoints"
-  | "settings"
-  | "adapters"
-  | "speculation"
-  | "used"
-  | "deployments"
-  | "performance"
-  | "logs"
-  | "api"
-  | "card";
-const SPECIAL = ["omni", "tts", "asr", "audio"];
-const keyOf = (w: Worker) => w.node + "/" + w.id;
-const time = (ms: number) => new Date(ms).toLocaleString();
-const number = (value?: number | null, unit = "") =>
-  value == null
-    ? "Not measured"
-    : new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(
-        value,
-      ) + unit;
 const words = (task = "") =>
   task ? task[0].toUpperCase() + task.slice(1).replace(/-/g, " ") : "";
-const reduced = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-type WorkerDetails = {
-  revision?: string;
-  previous?: { revision: string; bytes: number };
-  bytes?: number;
-  rate?: number;
-  length?: number;
-  startup?: string;
-  failed_startup?: string;
-  deployment_error?: string;
-  errors?: { at: number; http_status: number }[];
-  benchmark?: Sample;
-};
-type Sample = {
-  at?: number;
-  save_failed?: boolean;
-  revision: string;
-  elapsed_ms: number;
-  first_text_ms: number | null;
-  output_tokens: number;
-  tokens_per_second: number | null;
-  status: string;
-};
-
-/** A worker detail, read when `enabled` and again every `poll` ms if given. */
-function useDetail(
-  worker: Worker | undefined,
-  cardId: string,
-  detail: string,
-  enabled: boolean,
-  poll = 0,
-) {
-  const [state, setState] = useState<{
-    key: string;
-    data?: WorkerDetails;
-    error?: string;
-  }>();
-  const key = worker
-    ? [
-        detail,
-        keyOf(worker),
-        worker.instance ?? "",
-        worker.revision,
-        worker.state,
-      ].join("/")
-    : "";
-  const live = !!worker?.online && enabled;
-  useEffect(() => {
-    if (!worker || !live) return;
-    const { node, id } = worker;
-    let stale = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function update() {
-      try {
-        const data = await call("worker-details", {
-          node,
-          id,
-          card_id: cardId,
-          detail,
-        });
-        if (!stale) setState({ key, data });
-      } catch (e) {
-        if (!stale) setState({ key, error: reason(e) });
-      } finally {
-        if (!stale && poll) timer = setTimeout(update, poll);
-      }
-    }
-    update();
-    return () => {
-      stale = true;
-      clearTimeout(timer);
-    };
-  }, [key, live]);
-  return state?.key === key ? state : undefined;
+/** The page of a card, of a built-in model, or of a worker that has no card here. */
+export function ModelPage(app: App & { preset: Preset }) {
+  const { cardId, part, deployments } = app.preset;
+  return cardId ? (
+    <CardPage app={app} {...{ cardId, part, deployments }} />
+  ) : (
+    <LoosePage {...app} />
+  );
 }
 
-export function CardWorkspace(
-  app: App & { cardId: string; initialTab?: CardTab },
-) {
-  const { go, peers, status, cardId, initialTab } = app;
-  const [catalog, setCatalog] = useState<Catalog>();
+function CardPage({
+  app,
+  cardId,
+  part,
+  deployments: atDeployments,
+}: {
+  app: App;
+  cardId: string;
+  part?: string;
+  deployments?: boolean;
+}) {
+  const { go, peers, status } = app;
+  const [listed, setCatalog] = useState<Catalog>();
   const [error, warn] = useState("");
   const [notice, notify] = useState("");
   const [busy, wait] = useState(false);
@@ -165,8 +101,12 @@ export function CardWorkspace(
   const [selection, setSelection] = useState("");
   const [deleting, confirmDelete] = useState(false);
   const [cancelling, confirmCancel] = useState(false);
+  const [removing, confirmRemove] = useState<Checkpoint>();
+  const [menu, setMenu] = useState(false);
+  const [picked, pick] = useState(part ?? "");
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const catalogRef = useRef<Catalog | undefined>(undefined);
-  catalogRef.current = catalog;
+  catalogRef.current = listed;
   const load = () =>
     call("cards")
       .then(setCatalog)
@@ -176,7 +116,8 @@ export function CardWorkspace(
     load();
   }, [cardId]);
 
-  const saved = catalog?.cards.find((c) => c.id === cardId);
+  const saved = listed?.cards.find((c) => c.id === cardId);
+  const catalog = useLayout(saved, listed);
   const all = useMemo(() => peers.flatMap((p) => p.workers), [peers]);
   const life = saved && catalog && lifeOf(saved, catalog, all, jobs?.jobs);
 
@@ -271,89 +212,27 @@ export function CardWorkspace(
     deployments.find((w) => w.online) ??
     deployments[0];
 
-  // Sections, the rail that follows them, and which are on screen.
-  const page = useRef<HTMLDivElement>(null);
-  const [current, setCurrent] = useState<Key>("checkpoints");
-  const [visible, setVisible] = useState<Set<string>>(new Set());
-  const sections = saved && life ? sectionsOf(saved, life) : [];
-  // Sections exist once the card has loaded; the effects below wait for them.
-  const sectionKey = sections.map((s) => s[0]).join();
-  useEffect(() => {
-    const scroller = page.current?.closest(".main");
-    if (!scroller || !sections.length) return;
-    const els = sections
-      .map(([k]) => document.getElementById("card-" + k))
-      .filter(Boolean) as HTMLElement[];
-    const onScroll = () => {
-      const top = scroller.getBoundingClientRect().top + 96;
-      let now = sections[0][0];
-      for (const el of els)
-        if (el.getBoundingClientRect().top <= top) now = el.id.slice(5) as Key;
-      if (
-        scroller.scrollTop + scroller.clientHeight >=
-        scroller.scrollHeight - 4
-      ) {
-        const shown = els.filter(
-          (el) =>
-            el.getBoundingClientRect().top <
-            scroller.getBoundingClientRect().bottom,
-        );
-        if (shown.length) now = shown.at(-1)!.id.slice(5) as Key;
-      }
-      setCurrent(now);
-    };
-    const seen = new IntersectionObserver(
-      (entries) =>
-        setVisible((old) => {
-          const next = new Set(old);
-          for (const e of entries)
-            if (e.isIntersecting) next.add(e.target.id.slice(5));
-            else next.delete(e.target.id.slice(5));
-          return next;
-        }),
-      { root: scroller },
-    );
-    els.forEach((el) => seen.observe(el));
-    scroller.addEventListener("scroll", onScroll, { passive: true });
-    onScroll();
-    return () => {
-      seen.disconnect();
-      scroller.removeEventListener("scroll", onScroll);
-    };
-  }, [sectionKey, !!catalog]);
-  function jump(key: Key) {
-    document.getElementById("card-" + key)?.scrollIntoView({
-      behavior: reduced() ? "auto" : "smooth",
-      block: "start",
-    });
-    setCurrent(key);
-  }
-  const arrived = useRef(false);
-  useEffect(() => {
-    if (initialTab === "Deployment" && sectionKey && !arrived.current) {
-      arrived.current = true;
-      document
-        .getElementById("card-deployments")
-        ?.scrollIntoView({ block: "start" });
-    }
-  }, [sectionKey]);
-
   const weights = useDetail(worker, cardId, "weights", !!worker);
-  const performance = useDetail(
-    worker,
-    cardId,
-    "performance",
-    visible.has("performance"),
-  );
-  const logs = useDetail(worker, cardId, "logs", visible.has("logs"), 4000);
   const speculation = useDetail(
     worker,
     cardId,
     "speculation",
-    visible.has("speculation") &&
+    ["draft", "mtp"].includes(picked) &&
       !!(worker?.card?.draft || worker?.card?.builtin_draft),
     4000,
   );
+  const arrived = useRef(false);
+  useEffect(() => {
+    if (!atDeployments || !life || arrived.current) return;
+    arrived.current = true;
+    document.getElementById("deployments")?.scrollIntoView();
+  }, [!!life]);
+  function show(fold: string) {
+    setOpen(new Set(open).add(fold));
+    requestAnimationFrame(() =>
+      document.getElementById("fold-" + fold)?.scrollIntoView(),
+    );
+  }
 
   async function act(action: string, data: object = {}) {
     if (!saved) return;
@@ -367,7 +246,7 @@ export function CardWorkspace(
         previous: saved,
         ...data,
       });
-      if (action === "delete") go("Library");
+      if (action === "delete") go("Models");
       else if (
         ["pause-download", "cancel-download", "resume-download"].includes(
           action,
@@ -376,6 +255,10 @@ export function CardWorkspace(
         if (value.jobs) setJobs(value);
         refresh();
       } else if (action === "start-download") refresh();
+      else if (action === "remove-download") {
+        setCatalog(value);
+        refresh();
+      }
       return value;
     } catch (e) {
       warn(reason(e));
@@ -400,10 +283,8 @@ export function CardWorkspace(
       wait(false);
     }
   }
-  async function deploy(existing?: Worker) {
-    const value = await act("resolve");
-    if (value) go("Deploy", { card: value, worker: existing, cardId });
-  }
+  const deploy = (existing?: Worker) =>
+    go("Deploy", { worker: existing, cardId });
   const jobAct = (action: string) =>
     life?.job &&
     act(action, { id: life.job.key, card: undefined, previous: undefined });
@@ -487,62 +368,53 @@ export function CardWorkspace(
   }
 
   const picker = deployments.length > 1 && worker && (
-    <Field label="Deployment">
-      <select
-        className="in"
-        value={keyOf(worker)}
-        onChange={(e) => setSelection(e.target.value)}
-      >
-        {deployments.map((w) => (
-          <option key={keyOf(w)} value={keyOf(w)}>
-            {w.id} on peer {short(w.node)}, {w.online ? w.state : "offline"}
-          </option>
-        ))}
-      </select>
-    </Field>
+    <select
+      className="in mc-type"
+      aria-label="Deployment"
+      value={keyOf(worker)}
+      onChange={(e) => setSelection(e.target.value)}
+    >
+      {deployments.map((w) => (
+        <option key={keyOf(w)} value={keyOf(w)}>
+          {w.id} on peer {short(w.node)}, {w.online ? w.state : "offline"}
+        </option>
+      ))}
+    </select>
   );
 
+  const back = (
+    <Button variant="ghost" className="mc-back" onClick={() => go("Models")}>
+      <ArrowLeft size={15} />
+      Models
+    </Button>
+  );
   if (!catalog)
     return (
-      <div className="page card-page" ref={page}>
+      <div className="page mc">
+        {back}
         {error ? (
           <p className="bad wrap" role="alert">
             {error}
           </p>
         ) : (
-          <Working>Opening model card</Working>
+          <Working>Opening the model</Working>
         )}
       </div>
     );
   if (!saved || !life)
     return (
-      <div className="page card-page" ref={page}>
-        <Button
-          variant="ghost"
-          className="library-back"
-          onClick={() => go("Library")}
-        >
-          <ArrowLeft size={15} />
-          Model library
-        </Button>
-        <p>This card isn’t in the library any more.</p>
+      <div className="page mc">
+        {back}
+        <p>This model isn’t in the library any more.</p>
       </div>
     );
 
   const draft = edited && edited.id === saved.id ? edited : saved;
-  // The folders of its repository an adapter or draft card can load.
-  const folders =
-    saved.family === "lora"
-      ? (info?.adapter_folders ?? [])
-      : saved.family === "draft"
-        ? [
-            ...(info?.architectures?.length ? [""] : []),
-            ...(info?.model_folders ?? []),
-          ]
-        : [];
-  const loras = catalog.cards.filter((c) => c.family === "lora");
-  const drafts = catalog.cards.filter((c) => c.family === "draft");
-  const targets = catalog.cards.filter((c) => c.family === "llm");
+  const shape = pictureOf(saved, catalog, life, {
+    jobs: jobs?.jobs,
+    bytes: (saved.gguf && info?.gguf_bytes?.[saved.gguf]) || info?.bytes,
+    edit: saved.family === "llm",
+  });
   // Whether the deployed model takes images, from its checkpoint.
   const vision =
     saved.family === "llm" && !!info?.vision && saved.quantization !== "gguf";
@@ -550,292 +422,268 @@ export function CardWorkspace(
     info?.architectures?.join(", ") || info?.model_type,
     info?.context && `${info.context.toLocaleString()}-token context`,
     vision && "reads images",
-    catalog.cached_bytes?.[cardId]
-      ? `${gigabytes(catalog.cached_bytes[cardId])} downloaded`
-      : info?.bytes
-        ? `${gigabytes(info.bytes)} of safetensors`
-        : "",
+    shape.bytes > 0 && gigabytes(shape.bytes),
     info?.gated && "gated on Hugging Face",
   ].filter(Boolean) as string[];
+  const { job } = life;
+  const moving = !!job && ACTIVE.includes(job.state);
+  const stopped = !!job && PARTIAL.includes(job.state) && !life.downloaded;
+  const canDownload =
+    life.pinned && !life.downloaded && !moving && !stopped && !problemOf();
+  function problemOf() {
+    return saved && life?.aux ? unloadable(saved, info) : "";
+  }
+  const ready = life.serving.find((w) => w.chat_capable !== false);
+  const chosen = [
+    ...shape.enc,
+    shape.main,
+    ...shape.dec,
+    ...shape.strips,
+    ...shape.pair,
+    { id: "host", label: "Models that use it", from: [] } as Block,
+  ].find((b) => b.id === picked);
 
   return (
-    <div className="page card-page" ref={page}>
-      <Button
-        variant="ghost"
-        className="library-back"
-        onClick={() => go("Library")}
-      >
-        <ArrowLeft size={15} />
-        Model library
-      </Button>
+    <div className="page mc" data-type={shape.kind}>
+      <header className="stack">
+        {back}
+        <h1 className="hide">{saved.name}</h1>
+        <div className="row mc-head">
+          <div className="grow stack tight">
+            <input
+              className="card-name display"
+              aria-label="Card name"
+              value={draft.name}
+              spellCheck={false}
+              onChange={(e) => patch({ name: e.target.value }, true)}
+              onBlur={commit}
+              onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+            />
+            <div className="card-source">
+              <span className="code wrap">{saved.repo}</span>
+              <span
+                className={
+                  "code" +
+                  (isPinned(saved.revision) ? " muted" : " card-branch")
+                }
+              >
+                {isPinned(saved.revision)
+                  ? shortRevision(saved.revision)
+                  : "follows " + saved.revision}
+              </span>
+              {facts.length > 0 && (
+                <span className="muted">{facts.join(", ")}</span>
+              )}
+            </div>
+          </div>
+          {life.aux ? (
+            <Button variant="primary" onClick={() => pick("host")}>
+              {life.attachedTo.length ? "Show its models" : "Attach to a model"}
+            </Button>
+          ) : ready ? (
+            <Button
+              variant="primary"
+              onClick={() => go("Chat", { worker: ready })}
+            >
+              Try it
+            </Button>
+          ) : life.serving.length ? (
+            <Button variant="primary" onClick={() => show("api")}>
+              Show API
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              disabled={busy || life.broken.length > 0}
+              onClick={() => deploy()}
+            >
+              Deploy
+            </Button>
+          )}
+          {canDownload && (
+            <Button
+              disabled={busy || !!jobs?.active}
+              title={jobs?.active ? "Another download is running" : undefined}
+              onClick={() => act("start-download")}
+            >
+              Download
+            </Button>
+          )}
+          <Menu
+            open={menu}
+            set={setMenu}
+            className="below end mc-menu"
+            label="More actions"
+            button={
+              <Button
+                className="lt-btn-icon"
+                aria-label="More actions"
+                aria-expanded={menu}
+                onClick={() => setMenu(!menu)}
+              >
+                <Ellipsis size={16} />
+              </Button>
+            }
+          >
+            <button
+              type="button"
+              className="chat-choice"
+              onClick={() => {
+                setMenu(false);
+                navigator.clipboard
+                  .writeText(`https://huggingface.co/${saved.repo}`)
+                  .then(() => notify("Link copied"));
+              }}
+            >
+              <Link size={15} />
+              Copy Hugging Face link
+            </button>
+            {!life.aux && life.serving.length > 0 && (
+              <button
+                type="button"
+                className="chat-choice"
+                disabled={busy}
+                onClick={() => deploy()}
+              >
+                <Copy size={15} />
+                Run another copy
+              </button>
+            )}
+            <button
+              type="button"
+              className="chat-choice"
+              disabled={busy || life.attachedTo.length > 0}
+              onClick={() => {
+                setMenu(false);
+                confirmDelete(true);
+              }}
+            >
+              <Trash2 size={15} />
+              <span className="chat-choice-text">
+                Delete from the library
+                {life.attachedTo.length > 0 && (
+                  <span className="muted">
+                    Detach it from {list(life.attachedTo.map((c) => c.name))}{" "}
+                    first.
+                  </span>
+                )}
+              </span>
+            </button>
+          </Menu>
+        </div>
+        {hub?.error && hub.source === source && (
+          <p className="muted">
+            Couldn’t read it from Hugging Face: {hub.error.replace(/\.$/, "")}.
+          </p>
+        )}
+        <p className="card-saved" role="status" aria-live="polite">
+          {unsaved ? (
+            <span className="warn">Not saved. {unsaved}</span>
+          ) : (
+            notice
+          )}
+        </p>
+      </header>
       {error && (
-        <div className="bad wrap card-alert" role="alert">
+        <div className="bad wrap" role="alert">
           {error}
         </div>
       )}
+      <Notices
+        card={saved}
+        life={life}
+        info={info}
+        problem={problemOf()}
+        busy={busy}
+        blocked={!!jobs?.active && jobs.active !== job?.key}
+        pick={pick}
+        pin={() => pin(life.unpinned)}
+        logs={(w) => {
+          setSelection(keyOf(w));
+          show("logs");
+        }}
+        change={deploy}
+        jobAct={jobAct}
+        cancel={() => confirmCancel(true)}
+      />
 
-      <header className="card-hero">
-        <div className="card-title">
-          <div className="card-kicker">
-            <label className="card-family">
-              <select
-                aria-label="Model family"
-                value={draft.family}
-                onChange={(e) =>
-                  patch({
-                    family: e.target.value,
-                    quantization: "auto",
-                    implementation: "auto",
-                  })
-                }
-              >
-                {Object.entries(catalog.families).map(([key, label]) => (
-                  <option key={key} value={key}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown size={14} aria-hidden="true" />
-            </label>
-            {info?.task && <span className="muted">{words(info.task)}</span>}
-          </div>
-          <input
-            className="card-name display"
-            aria-label="Card name"
-            value={draft.name}
-            spellCheck={false}
-            onChange={(e) => patch({ name: e.target.value }, true)}
-            onBlur={commit}
-            onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-          />
-          <div className="card-source">
-            <span className="code wrap">{saved.repo}</span>
-            <span
-              className={
-                "code" + (isPinned(saved.revision) ? " muted" : " card-branch")
-              }
-            >
-              {isPinned(saved.revision)
-                ? shortRevision(saved.revision)
-                : "follows " + saved.revision}
+      <section className="stack wide" aria-label="Files">
+        <div className="group-head">
+          <h2 className="title">Files</h2>
+          {!chosen && (
+            <span className="muted">
+              Pick a part to see what it does or change its file.
             </span>
-            <Copy
-              ghost
-              text={`https://huggingface.co/${saved.repo}`}
-              label="Copy link"
-            />
-          </div>
-          {facts.length > 0 && (
-            <p className="muted card-facts-line">
-              {capitalize(facts.join(", "))}.
-            </p>
           )}
-          {hub?.error && hub.source === source && (
-            <p className="muted card-facts-line">
-              Couldn’t read it from Hugging Face: {hub.error.replace(/\.$/, "")}
-              .
-            </p>
-          )}
-          <p className="card-saved" role="status" aria-live="polite">
-            {unsaved ? (
-              <span className="warn">Not saved. {unsaved}</span>
-            ) : (
-              notice
-            )}
-          </p>
         </div>
-        <Plate
-          life={life}
-          card={saved}
-          info={info}
-          busy={busy}
-          deploy={() => deploy()}
-          download={() => act("start-download")}
-          pin={() => pin(life.unpinned)}
-          tryIt={(w) => go("Chat", { worker: w })}
-          jump={jump}
-          pause={() => jobAct("pause-download")}
-          resume={() => jobAct("resume-download")}
-          cancel={() => confirmCancel(true)}
-          blocked={!!jobs?.active && jobs.active !== life.job?.key}
-          open={(c) => go("Card", { cardId: c.id })}
-        />
-      </header>
-
-      <div className="card-body">
-        <nav className="card-rail" aria-label="Card sections">
-          {sections.map(([key, label, badge]) => (
-            <a
-              key={key}
-              href={"#card-" + key}
-              aria-current={current === key ? "true" : undefined}
-              onClick={(e) => {
-                e.preventDefault();
-                jump(key);
-              }}
-            >
-              {label}
-              {badge && <span className="card-rail-badge">{badge}</span>}
-            </a>
-          ))}
-        </nav>
-
-        <div className="card-sections">
-          <CardSection
-            id="checkpoints"
-            title="Checkpoints"
-            note={
-              life.aux
-                ? "Download it to this peer now, or let the cards it’s attached to download it when they deploy."
-                : "The model downloads with this card. Attached adapters and drafts download from their own cards, or when the model deploys. Pinned commits make each peer get the same weights."
-            }
-          >
-            <ul className="checkpoints">
-              {life.parts.map((p) => (
-                <CheckpointRow
-                  key={p.key}
-                  part={p}
-                  aux={life.aux}
-                  busy={busy}
-                  job={
-                    p.card && !p.own
-                      ? jobs?.jobs.find(
-                          (j) =>
-                            j.card_id === p.card!.id &&
-                            !["cancelled", "completed"].includes(j.state),
-                        )
-                      : undefined
-                  }
-                  download={
-                    p.card && !p.own ? () => downloadPart(p.card!) : undefined
-                  }
-                  blocked={!!jobs?.active}
-                  pin={() => pin([p])}
-                  open={(c) => go("Card", { cardId: c.id })}
-                  change={(repo, revision) =>
-                    p.key === "tokenizer"
-                      ? patch({ tokenizer: { repo, revision } })
-                      : patch({ repo, revision })
-                  }
-                  remove={() =>
-                    patch(
-                      p.role === "Draft"
-                        ? { draft: "" }
-                        : {
-                            adapters: (draft.adapters ?? []).filter(
-                              (id) => id !== p.missing,
-                            ),
-                            default_adapter:
-                              draft.default_adapter === p.missing
-                                ? ""
-                                : draft.default_adapter,
-                          },
-                    )
-                  }
-                />
-              ))}
-            </ul>
-            {life.aux &&
-              (folders.length > 1 ||
-                (folders.length > 0 &&
-                  !folders.includes(draft.folder ?? ""))) && (
-                <div style={{ maxWidth: 360 }}>
-                  <FolderField card={draft} patch={patch} choices={folders} />
-                </div>
-              )}
-            {weights?.data?.revision &&
-              worker &&
-              weights.data.revision !== saved.revision &&
-              isPinned(saved.revision) && (
-                <p className="warn">
-                  {worker.id} runs commit {shortRevision(weights.data.revision)}
-                  . Deploy again to use the card’s commit.
-                </p>
-              )}
-          </CardSection>
-
-          {sections.some((s) => s[0] === "settings") && (
-            <CardSection
-              id="settings"
-              title={
-                draft.family === "draft"
-                  ? "Draft settings"
-                  : draft.family === "diffusion-media"
-                    ? "Output"
-                    : "Weights"
-              }
-            >
-              {draft.family === "draft" ? (
-                <DraftFields card={draft} patch={patch} />
-              ) : draft.family === "diffusion-media" ? (
-                <MediaFields card={draft} patch={patch} />
-              ) : (
-                <WeightFields
-                  card={draft}
-                  patch={patch}
-                  commit={commit}
-                  info={info}
-                />
-              )}
-            </CardSection>
-          )}
-
-          {sections.some((s) => s[0] === "adapters") && (
-            <CardSection
-              id="adapters"
-              title="Adapters"
-              note="LoRA cards that load with this model. Requests pick one with model:adapter."
-            >
-              {loras.length ? (
-                <AdapterFields
-                  key={savedKey}
-                  card={draft}
-                  patch={patch}
-                  commit={commit}
-                  loras={loras}
-                />
-              ) : (
-                <EmptyNote
-                  text="There are no LoRA cards in the library yet."
-                  action="Add a LoRA adapter"
-                  onClick={() => go("Library", { add: true, family: "lora" })}
-                />
-              )}
-              {worker?.online &&
-                JSON.stringify(worker.card?.adapters ?? []) !==
-                  JSON.stringify(saved.adapters ?? []) && (
-                  <p className="warn">
-                    {worker.id} loads{" "}
-                    {worker.card?.adapters?.length
-                      ? worker.card.adapters.join(", ")
-                      : "no adapters"}
-                    . Deploy again to load these.
-                  </p>
+        <div className="flow-set">
+          <Flow
+            shape={shape}
+            picked={picked}
+            pick={(id) => pick(id === picked ? "" : id)}
+          />
+          {chosen && (
+            <div className="flow-panel" key={chosen.id}>
+              <PartPanel
+                block={chosen}
+                shape={shape}
+                card={draft}
+                life={life}
+                info={info}
+                catalog={catalog}
+                patch={patch}
+                commit={commit}
+                savedKey={savedKey}
+                source={(p) => (
+                  <SourceRow
+                    key={p.key}
+                    part={p}
+                    busy={busy}
+                    blocked={!!jobs?.active}
+                    job={
+                      p.own
+                        ? undefined
+                        : jobs?.jobs.find(
+                            (j) =>
+                              j.card_id === p.card?.id &&
+                              !["cancelled", "completed"].includes(j.state),
+                          )
+                    }
+                    pin={() => pin([p])}
+                    download={
+                      p.card && !p.own ? () => downloadPart(p.card!) : undefined
+                    }
+                    open={(c) => go("Card", { cardId: c.id })}
+                    change={(repo, revision) =>
+                      p.key === "tokenizer"
+                        ? patch({ tokenizer: { repo, revision } })
+                        : patch({ repo, revision })
+                    }
+                    erase={() => confirmRemove(p)}
+                    remove={() =>
+                      patch(
+                        p.role === "Draft"
+                          ? { draft: "" }
+                          : {
+                              adapters: (draft.adapters ?? []).filter(
+                                (id) => id !== p.missing,
+                              ),
+                              default_adapter:
+                                draft.default_adapter === p.missing
+                                  ? ""
+                                  : draft.default_adapter,
+                            },
+                      )
+                    }
+                  />
                 )}
-            </CardSection>
-          )}
-
-          {sections.some((s) => s[0] === "speculation") && (
-            <CardSection
-              id="speculation"
-              title="Speculation"
-              note="A draft model proposes tokens for this one to verify, which can speed up generation."
-            >
-              {drafts.length || info?.drafts?.length || draft.builtin_draft ? (
-                <SpeculationFields
-                  card={draft}
-                  patch={patch}
-                  drafts={drafts}
-                  builtins={info?.drafts ?? []}
-                />
-              ) : (
-                <EmptyNote
-                  text="There are no draft cards in the library yet."
-                  action="Add a draft model"
-                  onClick={() => go("Library", { add: true, family: "draft" })}
-                />
-              )}
-              {(worker?.card?.draft || worker?.card?.builtin_draft) &&
+                find={(family) => go("Models", { add: true, family })}
+                attach={attach}
+                open={(c) => go("Card", { cardId: c.id })}
+                busy={busy}
+              />
+              {["draft", "mtp"].includes(chosen.id) &&
+                (worker?.card?.draft || worker?.card?.builtin_draft) &&
                 (speculation?.data?.rate != null ? (
                   <dl className="card-facts">
                     <Fact label="Draft tokens accepted">
@@ -851,252 +699,119 @@ export function CardWorkspace(
                     decoding.
                   </p>
                 ))}
-            </CardSection>
+            </div>
           )}
-
-          {life.aux ? (
-            <CardSection
-              id="used"
-              title="Used by"
-              note={
-                saved.family === "draft"
-                  ? "Language and vision-language cards that speculate with this draft."
-                  : "Language and vision-language cards that load this adapter."
-              }
-            >
-              {life.attachedTo.length > 0 && (
-                <ul className="checkpoints">
-                  {life.attachedTo.map((c) => (
-                    <li key={c.id} className="checkpoint">
-                      <span className="checkpoint-mark done">
-                        <Check size={13} />
-                      </span>
-                      <div className="checkpoint-what">
-                        <button
-                          type="button"
-                          className="link"
-                          onClick={() => go("Card", { cardId: c.id })}
-                        >
-                          {c.name}
-                        </button>
-                        <span className="code muted wrap">{c.repo}</span>
-                      </div>
-                      <span />
-                      <div className="checkpoint-act">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          disabled={busy}
-                          onClick={() => attach(c, false)}
-                        >
-                          Detach
-                        </Button>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              <Attach
-                targets={targets.filter((c) => !life.attachedTo.includes(c))}
-                draft={saved.family === "draft"}
-                busy={busy}
-                catalog={catalog}
-                attach={(c) => attach(c, true)}
-              />
-            </CardSection>
-          ) : (
-            <CardSection
-              id="deployments"
-              title="Deployments"
-              action={
-                <Button
-                  disabled={busy || life.broken.length > 0}
-                  onClick={() => deploy()}
-                >
-                  Deploy
-                </Button>
-              }
-            >
-              {!deployments.length && (
-                <p className="muted">
-                  Not deployed. Deploy picks a peer and GPUs, and checks that
-                  the model fits.
-                </p>
-              )}
-              {deployments.map((w) => (
-                <div key={keyOf(w)} className="deployment">
-                  <WorkerRow w={w} app={app} />
-                  <dl className="card-facts">
-                    <Fact label="Runtime">
-                      {w.image ||
-                        [
-                          w.engine === "omni" ? "SGLang Omni" : "SGLang",
-                          w.sglang_version,
-                          w.runtime,
-                        ]
-                          .filter(Boolean)
-                          .join(" ")}
-                    </Fact>
-                    <Fact label="GPUs">
-                      {w.gpus.length ? gpuList(w.gpus) : "None"}
-                    </Fact>
-                    <Fact label="Context">
-                      {number(w.tuning?.context_length, " tokens")}
-                    </Fact>
-                    <Fact label="Requests at once">{number(w.capacity)}</Fact>
-                  </dl>
-                  {w.managed && !w.members && w.online && (
-                    <div>
-                      <Button
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => deploy(w)}
-                      >
-                        Change settings
-                      </Button>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </CardSection>
+        </div>
+        {weights?.data?.revision &&
+          worker &&
+          weights.data.revision !== saved.revision &&
+          isPinned(saved.revision) && (
+            <p className="warn">
+              {worker.id} runs commit {shortRevision(weights.data.revision)}.
+              Deploy again to use the card’s commit.
+            </p>
           )}
-
-          {sections.some((s) => s[0] === "performance") && worker && (
-            <CardSection id="performance" title="Performance" action={picker}>
-              <dl className="card-facts">
-                <Fact label="Status">
-                  {worker.online ? (
-                    <State value={worker.state} />
-                  ) : (
-                    "Peer offline"
-                  )}
-                </Fact>
-                <Fact label="Active requests">
-                  {worker.online && worker.chat_capable !== false
-                    ? `${worker.active} of ${worker.capacity}`
-                    : "Not measured"}
-                </Fact>
-                <Fact label="GPU use">
-                  {(worker.online
-                    ? (
-                        peers.find((p) => p.id === worker.node)?.hardware
-                          ?.gpus ?? []
-                      )
-                        .filter((g: { index: number }) =>
-                          worker.gpus.includes(g.index),
-                        )
-                        .map(
-                          (g: { index: number; util: number }) =>
-                            `GPU ${g.index} at ${number(g.util, "%")}`,
-                        )
-                        .join(", ")
-                    : "") || "Not measured"}
-                </Fact>
-                <Fact label="Memory peak">
-                  {worker.performance?.peak_mib
-                    ? size(worker.performance.peak_mib * 1024 ** 2)
-                    : "Not measured"}
-                </Fact>
-              </dl>
-              <h3 className="heading">Requests through the gateway</h3>
-              <PerformanceTable worker={worker} />
-              <Benchmark
-                worker={worker}
-                cardId={cardId}
-                stored={performance?.data?.benchmark}
-                warn={warn}
-              />
-            </CardSection>
+        {worker?.online &&
+          !life.aux &&
+          JSON.stringify(worker.card?.adapters ?? []) !==
+            JSON.stringify(saved.adapters ?? []) && (
+            <p className="warn">
+              {worker.id} loads{" "}
+              {worker.card?.adapters?.length
+                ? worker.card.adapters.join(", ")
+                : "no adapters"}
+              . Deploy again to load these.
+            </p>
           )}
+      </section>
 
-          {sections.some((s) => s[0] === "logs") && worker && (
-            <CardSection id="logs" title="Logs" action={picker}>
-              {!worker.online ? (
-                <p className="muted">Peer {short(worker.node)} is offline.</p>
-              ) : logs?.error ? (
-                <p className="bad" role="alert">
-                  {logs.error}
-                </p>
-              ) : !logs ? (
-                <Working>Reading the worker log</Working>
-              ) : (
-                <>
-                  {logs.data?.deployment_error && (
-                    <p className="bad wrap">{logs.data.deployment_error}</p>
-                  )}
-                  {logs.data?.failed_startup && (
-                    <Log
-                      title="Last failed launch"
-                      text={logs.data.failed_startup}
-                    />
-                  )}
-                  {logs.data?.startup && (
-                    <Log title="Worker log" text={logs.data.startup} />
-                  )}
-                  {!logs.data?.startup && !logs.data?.failed_startup && (
-                    <p className="muted">This deployment has no worker log.</p>
-                  )}
-                  <h3 className="heading">Recent failed requests</h3>
-                  {logs.data?.errors?.length ? (
-                    <ul className="stack">
-                      {[...logs.data.errors].reverse().map((event, i) => (
-                        <li key={event.at + "-" + i} className="numeric">
-                          {time(event.at)}{" "}
-                          {event.http_status
-                            ? `HTTP ${event.http_status}`
-                            : "Generation failed"}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="muted">None since this worker started.</p>
-                  )}
-                </>
-              )}
-            </CardSection>
-          )}
-
-          {sections.some((s) => s[0] === "api") && (
-            <CardSection id="api" title="API" action={picker}>
-              <CardAPI
-                card={saved}
-                worker={worker}
-                port={status.options.port}
-                vision={vision}
-              />
-            </CardSection>
-          )}
-
-          <CardSection id="card" title="Card">
+      {!life.aux &&
+        (worker ? (
+          <Performance
+            key={keyOf(worker)}
+            worker={worker}
+            peer={peers.find((p) => p.id === worker.node)}
+            kind={shape.kind}
+            picker={picker}
+          />
+        ) : (
+          <section className="stack" aria-label="Performance">
+            <h2 className="title">Performance</h2>
+            <p className="muted">
+              Nothing measured yet. After its first run, its speed and memory
+              show here, and Deploy uses the memory it really took in place of
+              an estimate.
+            </p>
+          </section>
+        ))}
+      {!life.aux && (
+        <Deployments
+          app={app}
+          workers={deployments}
+          busy={busy || life.broken.length > 0}
+          deploy={deploy}
+        />
+      )}
+      <section className="folds" aria-label="More about this model">
+        {!life.aux && worker && worker.managed && (
+          <Fold id="benchmark" title="Benchmark" open={open} set={setOpen}>
+            <Benchmark worker={worker} cardId={cardId} warn={warn} />
+          </Fold>
+        )}
+        {!life.aux && worker && (
+          <Fold id="logs" title="Logs" open={open} set={setOpen}>
+            {picker}
+            <Logs worker={worker} cardId={cardId} />
+          </Fold>
+        )}
+        {!life.aux && (
+          <Fold id="api" title="API" open={open} set={setOpen}>
+            <CardAPI
+              card={saved}
+              worker={worker}
+              port={status.options.port}
+              vision={vision}
+            />
+          </Fold>
+        )}
+        <Fold id="card" title="Card" open={open} set={setOpen}>
+          <div className="two">
+            <Field label="Model family">
+              <select
+                className="in"
+                value={draft.family}
+                onChange={(e) =>
+                  patch({
+                    family: e.target.value,
+                    quantization: "auto",
+                    implementation: "auto",
+                  })
+                }
+              >
+                {Object.entries(catalog.families).map(([key, label]) => (
+                  <option key={key} value={key}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </Field>
             <dl className="card-facts">
               <Fact label="Card ID">
                 <span className="code">{saved.id}</span>
               </Fact>
-              <Fact label="Family">{catalog.families[saved.family]}</Fact>
+              {info?.task && (
+                <Fact label="Task on Hugging Face">{words(info.task)}</Fact>
+              )}
             </dl>
-            <div className="row">
-              <Button
-                variant="ghost"
-                disabled={busy || life.attachedTo.length > 0}
-                onClick={() => confirmDelete(true)}
-              >
-                Delete card
-              </Button>
-              <span className="muted">
-                {life.attachedTo.length
-                  ? `Detach it from ${life.attachedTo.map((c) => c.name).join(", ")} first.`
-                  : "Downloaded weights stay on this peer until you remove them in the library."}
-              </span>
-            </div>
-          </CardSection>
-        </div>
-      </div>
+          </div>
+        </Fold>
+      </section>
 
       {deleting && (
         <Confirm
           title={`Delete ${saved.name}?`}
-          keep="Keep card"
-          action="Delete card"
+          keep="Keep model"
+          action="Delete model"
           onClose={() => confirmDelete(false)}
           onConfirm={() => {
             confirmDelete(false);
@@ -1104,11 +819,32 @@ export function CardWorkspace(
           }}
         >
           {deployments.length
-            ? "Running workers keep serving, but you can’t change their settings from this card again."
-            : "You can add it again from Hugging Face later."}
+            ? "Running workers keep serving, but you can’t change their settings from here again. "
+            : "You can add it again from Hugging Face later. "}
+          Downloaded files stay on this machine until you remove them under
+          Disk.
         </Confirm>
       )}
-      {cancelling && life.job && (
+      {removing?.stored && (
+        <Confirm
+          title="Remove downloaded weights?"
+          keep="Keep weights"
+          action="Remove weights"
+          onClose={() => confirmRemove(undefined)}
+          onConfirm={() => {
+            act("remove-download", {
+              id: removing.stored!.key,
+              card: undefined,
+              previous: undefined,
+            });
+            confirmRemove(undefined);
+          }}
+        >
+          Models that use these files download them again before they deploy on
+          this peer. Workers already running keep their copy.
+        </Confirm>
+      )}
+      {cancelling && job && (
         <Confirm
           title="Cancel this download?"
           keep="Keep downloading"
@@ -1127,375 +863,209 @@ export function CardWorkspace(
   );
 }
 
-const capitalize = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
-
-function sectionsOf(card: ModelCard, life: Life): [Key, string, string?][] {
-  const list: [Key, string, string?][] = [];
-  const pinned = life.parts.filter(
-    (p) => !p.missing && isPinned(p.revision),
-  ).length;
-  list.push([
-    "checkpoints",
-    "Checkpoints",
-    life.parts.length > 1 || !life.pinned
-      ? `${pinned}/${life.parts.length}`
-      : undefined,
-  ]);
-  if (!SPECIAL.includes(card.family) && card.family !== "lora")
-    list.push([
-      "settings",
-      card.family === "draft"
-        ? "Draft settings"
-        : card.family === "diffusion-media"
-          ? "Output"
-          : "Weights",
-    ]);
-  if (card.family === "llm")
-    list.push([
-      "adapters",
-      "Adapters",
-      card.adapters?.length ? String(card.adapters.length) : undefined,
-    ]);
-  if (card.family === "llm") list.push(["speculation", "Speculation"]);
-  if (life.aux)
-    list.push([
-      "used",
-      "Used by",
-      life.attachedTo.length ? String(life.attachedTo.length) : undefined,
-    ]);
-  else {
-    list.push([
-      "deployments",
-      "Deployments",
-      life.deployments.length ? String(life.deployments.length) : undefined,
-    ]);
-    if (life.deployments.length) {
-      list.push(["performance", "Performance"]);
-      list.push(["logs", "Logs"]);
-    }
-    list.push(["api", "API"]);
-  }
-  list.push(["card", "Card"]);
-  return list;
-}
-
-function CardSection({
+function Fold({
   id,
   title,
-  note,
-  action,
+  open,
+  set,
   children,
 }: {
-  id: Key;
+  id: string;
   title: string;
-  note?: string;
-  action?: ReactNode;
+  open: ReadonlySet<string>;
+  set: (open: ReadonlySet<string>) => void;
   children: ReactNode;
 }) {
+  const shown = open.has(id);
   return (
-    <section
-      className="card-section"
-      id={"card-" + id}
-      aria-labelledby={"card-" + id + "-h"}
+    <details
+      id={"fold-" + id}
+      open={shown}
+      onToggle={(e) => {
+        if (e.currentTarget.open === shown) return;
+        const next = new Set(open);
+        if (shown) next.delete(id);
+        else next.add(id);
+        set(next);
+      }}
     >
-      <div className="card-section-head">
-        <div className="stack tight grow">
-          <h2 className="title" id={"card-" + id + "-h"}>
-            {title}
-          </h2>
-          {note && <p className="muted">{note}</p>}
-        </div>
-        {action}
-      </div>
-      {children}
-    </section>
+      <summary>{title}</summary>
+      {shown && <div className="stack wide fold-body">{children}</div>}
+    </details>
   );
 }
 
-function Fact({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div>
-      <dt>{label}</dt>
-      <dd className="wrap">{children}</dd>
-    </div>
-  );
-}
-
-function EmptyNote({
-  text,
-  action,
-  onClick,
-}: {
-  text: string;
-  action: string;
-  onClick: () => void;
-}) {
-  return (
-    <div className="row">
-      <span className="muted">{text}</span>
-      <Button size="sm" onClick={onClick}>
-        {action}
-      </Button>
-    </div>
-  );
-}
-
-/** The card's state in a sentence, its stages, and the next thing to do. */
-function Plate({
-  life,
+/** What needs doing before this model can be used as it's set up. */
+function Notices({
   card,
+  life,
   info,
+  problem,
   busy,
   blocked,
-  deploy,
-  download,
+  pick,
   pin,
-  tryIt,
-  jump,
-  pause,
-  resume,
+  logs,
+  change,
+  jobAct,
   cancel,
-  open,
 }: {
-  life: Life;
   card: ModelCard;
+  life: Life;
   info?: HubInfo;
+  problem: string;
   busy: boolean;
   blocked: boolean;
-  deploy: () => void;
-  download: () => void;
+  pick: (part: string) => void;
   pin: () => void;
-  tryIt: (w: Worker) => void;
-  jump: (key: Key) => void;
-  pause: () => void;
-  resume: () => void;
+  logs: (w: Worker) => void;
+  change: (w: Worker) => void;
+  jobAct: (action: string) => void;
   cancel: () => void;
-  open: (c: ModelCard) => void;
 }) {
-  const job = life.job;
-  const problem = life.aux ? unloadable(card, info) : "";
-  const names = (ws: Worker[]) => [...new Set(ws.map((w) => w.id))].join(", ");
-  const peerCount = (ws: Worker[]) =>
-    plural(new Set(ws.map((w) => w.node)).size, "peer");
-  const btn = (
-    label: string,
-    onClick: () => void,
-    primary = false,
-    disabled = false,
-  ) => (
-    <Button
-      variant={primary ? "primary" : "secondary"}
-      disabled={busy || disabled}
-      onClick={onClick}
-    >
-      {label}
-    </Button>
+  const { job } = life;
+  const rows: ReactNode[] = [];
+  const add = (
+    key: string,
+    title: string,
+    text: ReactNode,
+    actions?: ReactNode,
+    Icon: LucideIcon = TriangleAlert,
+    bad = Icon === TriangleAlert,
+  ) =>
+    rows.push(
+      <div
+        key={key}
+        className={bad ? "fail" : "fail quiet"}
+        role={bad ? "status" : undefined}
+      >
+        <Icon size={18} aria-hidden="true" />
+        <div className="stack tight grow">
+          <p className="heading">{title}</p>
+          <div className="wrap muted">{text}</div>
+        </div>
+        {actions && <div className="row">{actions}</div>}
+      </div>,
+    );
+  for (const p of life.broken)
+    add(
+      p.key,
+      "Missing a part",
+      <>
+        It names the {p.role.toLowerCase()}{" "}
+        <span className="code">{p.missing}</span>, which isn’t in the library.
+        Remove it, or add it again.
+      </>,
+      <Button onClick={() => pick(p.role === "Draft" ? "draft" : "adapter")}>
+        Show it
+      </Button>,
+    );
+  // When one part of a split model fails, the others stop and say which one it was.
+  const failed = life.failed.filter(
+    (w) =>
+      !blames(w) ||
+      !life.failed.some((o) => o.group_id === w.group_id && !blames(o)),
   );
-  const commit =
-    life.unpinned.length === 1 && life.unpinned[0].key === "target" && info
-      ? shortRevision(info.revision)
-      : "";
-  const pinLabel = commit
-    ? "Pin to " + commit
-    : life.unpinned.length > 1
-      ? "Pin every checkpoint"
-      : "Pin";
-  let head: string;
-  let text: ReactNode;
-  let actions: ReactNode;
-  // A download in progress, or one that stopped before it finished.
-  let progress: [string, ReactNode, ReactNode] | undefined;
+  if (!life.aux)
+    for (const w of failed)
+      add(
+        "failed-" + keyOf(w),
+        w.state === "failed"
+          ? fellOn(w)
+          : "It isn’t answering on " + short(w.node),
+        w.error || `${w.id} stopped unexpectedly.`,
+        <>
+          <Button onClick={() => logs(w)}>Show logs</Button>
+          {w.managed && (!w.members || !holds(w)) && (
+            <Button onClick={() => change(w)}>Change settings</Button>
+          )}
+        </>,
+      );
+  if (problem) add("problem", "SGLang can’t load it", problem);
+  if (life.unpinned.length) {
+    const one = life.unpinned.length === 1 ? life.unpinned[0] : undefined;
+    const commit =
+      one?.key === "target" && info ? shortRevision(info.revision) : "";
+    add(
+      "pin",
+      "Not pinned",
+      one ? (
+        <>
+          <span className="code">{one.repo}</span> follows{" "}
+          <span className="code">{one.revision}</span>, so two downloads can get
+          different weights.
+          {commit && ` Its newest commit is ${commit}.`}
+        </>
+      ) : (
+        `${life.unpinned.length} of its files follow a branch or tag, so two downloads can get different weights.`
+      ),
+      <Button disabled={busy} onClick={pin}>
+        {commit
+          ? "Pin to " + commit
+          : life.unpinned.length > 1
+            ? "Pin every file"
+            : "Pin"}
+      </Button>,
+      Pin,
+    );
+  }
   if (job && ACTIVE.includes(job.state))
-    progress = [
+    add(
+      "job",
       JOB_WORDS[job.state],
       job.total
-        ? `${gigabytes(job.bytes) || "0 KB"} of ${gigabytes(job.total)} on this peer.`
-        : "Reading the checkpoint list from Hugging Face.",
+        ? `${gigabytes(job.bytes) || "0 GB"} of ${gigabytes(job.total)} on this machine.`
+        : "Reading the file list from Hugging Face.",
       <>
-        {["starting", "downloading"].includes(job.state) &&
-          btn("Pause", pause, true)}
+        {["starting", "downloading"].includes(job.state) && (
+          <Button disabled={busy} onClick={() => jobAct("pause-download")}>
+            Pause
+          </Button>
+        )}
         {job.state !== "cancelling" && (
           <Button variant="ghost" disabled={busy} onClick={cancel}>
             Cancel
           </Button>
         )}
       </>,
-    ];
+      Download,
+    );
   else if (job && PARTIAL.includes(job.state) && !life.downloaded)
-    progress = [
+    add(
+      "job",
       "Download " + JOB_WORDS[job.state].toLowerCase(),
-      job.error
-        ? job.error
-        : `${gigabytes(job.bytes) || "Nothing"} of ${gigabytes(job.total) || "its weights"} is on this peer. Resume to fetch the rest.`,
+      job.error ||
+        `${gigabytes(job.bytes) || "Nothing"} of ${gigabytes(job.total) || "its weights"} is on this machine. Resume to fetch the rest.`,
       <>
-        {btn("Resume", resume, true, blocked)}
+        <Button
+          disabled={busy || blocked}
+          onClick={() => jobAct("resume-download")}
+        >
+          Resume
+        </Button>
         <Button variant="ghost" disabled={busy} onClick={cancel}>
           Cancel
         </Button>
       </>,
-    ];
-
-  if (life.broken.length) {
-    const p = life.broken[0];
-    head = "Missing a part";
-    text = (
-      <>
-        It names the {p.role.toLowerCase()} card{" "}
-        <span className="code">{p.missing}</span>, which isn’t in the library.
-        Remove it, or add that card again.
-      </>
+      Download,
+      job.state === "failed",
     );
-    actions = btn("Show checkpoints", () => jump("checkpoints"), true);
-  } else if (life.aux) {
-    const used = life.serving;
-    if (!life.pinned) {
-      head = "Not pinned";
-      text = (
-        <>
-          It follows <span className="code">{card.revision}</span>, so the
-          weights can change between deployments. Pin it to the commit that
-          branch points to now.
-        </>
-      );
-      actions = btn(pinLabel, pin, true);
-    } else if (problem) {
-      head = "SGLang can’t load it";
-      text = problem;
-      actions = life.attachedTo.length
-        ? btn("Detach from cards", () => jump("used"), true)
-        : null;
-    } else if (progress) {
-      [head, text, actions] = progress;
-    } else if (used.length) {
-      head = "Loaded";
-      text = `${names(used)} ${used.length === 1 ? "loads" : "load"} it on ${peerCount(used)}.`;
-      actions = null;
-    } else if (life.attachedTo.length) {
-      head = "Attached";
-      text = `${life.attachedTo.map((c) => c.name).join(", ")} ${life.attachedTo.length === 1 ? "loads" : "load"} it once deployed.`;
-      actions = (
-        <>
-          {btn(
-            "Open " + life.attachedTo[0].name,
-            () => open(life.attachedTo[0]),
-            true,
-          )}
-          {!life.downloaded &&
-            btn("Download to this peer", download, false, blocked)}
-        </>
-      );
-    } else {
-      head = "Not attached";
-      text =
-        card.family === "draft"
-          ? "Pick a language or vision-language card to speculate with it."
-          : "Pick a language or vision-language card to load it.";
-      actions = (
-        <>
-          {btn("Attach to a model", () => jump("used"), true)}
-          {!life.downloaded &&
-            btn("Download to this peer", download, false, blocked)}
-        </>
-      );
-    }
-  } else if (life.serving.length) {
-    const ready = life.serving.find((w) => w.chat_capable !== false);
-    head = "Serving";
-    text = (
-      <>
-        Apps call it as <span className="code">{names(life.serving)}</span> on{" "}
-        {peerCount(life.serving)}.
-      </>
-    );
-    actions = (
-      <>
-        {ready
-          ? btn("Try it", () => tryIt(ready), true)
-          : btn("Show API", () => jump("api"), true)}
-        {btn("Deploy another", deploy)}
-      </>
-    );
-  } else if (life.starting.length) {
-    head = "Starting";
-    text = `${names(life.starting)} is starting on peer ${short(life.starting[0].node)}.`;
-    actions = btn("Show deployment", () => jump("deployments"), true);
-  } else if (life.failed.length) {
-    const w = life.failed[0];
-    head = "Deployment failed";
-    text = w.error || `${w.id} stopped on peer ${short(w.node)}.`;
-    actions = (
-      <>
-        {btn("Show logs", () => jump("logs"), true)}
-        {btn("Deploy", deploy)}
-      </>
-    );
-  } else if (progress) {
-    [head, text, actions] = progress;
-  } else if (life.downloaded) {
-    head = "Downloaded";
-    const waiting = life.waiting;
-    text = waiting.length
-      ? `The model is on this peer. ${waiting
-          .map((p) => p.card?.name ?? p.repo)
-          .join(
-            " and ",
-          )} ${waiting.length === 1 ? "isn’t" : "aren’t"}, so deploying here downloads ${waiting.length === 1 ? "it" : "them"} first, or download ${waiting.length === 1 ? "it" : "each"} under Checkpoints.`
-      : "Every checkpoint is on this peer, so deploying here starts without a download.";
-    actions = btn("Deploy", deploy, true);
-  } else if (life.pinned) {
-    head = "Pinned";
-    const amount =
-      card.quantization !== "gguf" &&
-      info?.bytes &&
-      life.parts.filter((p) => p.own).length === 1
-        ? gigabytes(info.bytes)
-        : "its weights";
-    text = `Download ${amount} to this peer now, or deploy and let the peer you choose download them.`;
-    actions = (
-      <>
-        {btn("Deploy", deploy, true)}
-        {btn("Download to this peer", download, false, blocked)}
-      </>
-    );
-  } else {
-    head = "Not pinned";
-    const p = life.unpinned[0];
-    text =
-      life.unpinned.length === 1 ? (
-        <>
-          <span className="code">{p.repo}</span> follows{" "}
-          <span className="code">{p.revision}</span>, so two downloads can get
-          different weights. Pin it
-          {commit
-            ? ` to ${commit}, the commit ${p.revision} points to now,`
-            : ""}{" "}
-          to download in advance.
-        </>
-      ) : (
-        `${life.unpinned.length} checkpoints follow a branch or tag, so two downloads can get different weights. Pin them to download in advance.`
-      );
-    actions = (
-      <>
-        {btn(pinLabel, pin, true)}
-        {btn("Deploy", deploy)}
-      </>
+  else if (life.downloaded && life.waiting.length && !life.aux) {
+    const names = life.waiting.map((p) => p.card?.name ?? p.repo);
+    add(
+      "waiting",
+      `${list(names)} ${names.length === 1 ? "isn’t" : "aren’t"} on this machine`,
+      `${card.name} is, so deploying here downloads only ${names.length === 1 ? "that" : "those"} first.`,
+      undefined,
+      Download,
     );
   }
-  return (
-    <section className="plate" aria-labelledby="plate-head">
-      <h2 className="title" id="plate-head">
-        {head}
-      </h2>
-      <Track life={life} size="lg" />
-      <p className="plate-text">{text}</p>
-      {actions && <div className="row plate-actions">{actions}</div>}
-    </section>
-  );
+  return rows.length ? <div className="stack">{rows}</div> : null;
 }
 
-function CheckpointRow({
+/** Where a part's file comes from, and whether it's here. */
+function SourceRow({
   part,
-  aux,
   busy,
   job,
   download,
@@ -1503,10 +1073,10 @@ function CheckpointRow({
   pin,
   open,
   change,
+  erase,
   remove,
 }: {
   part: Checkpoint;
-  aux: boolean;
   busy: boolean;
   // A download of this adapter or draft, from its own card.
   job?: Job;
@@ -1515,30 +1085,23 @@ function CheckpointRow({
   pin: () => void;
   open: (c: ModelCard) => void;
   change: (repo: string, revision: string) => void;
+  // Deletes the downloaded files, or takes a missing part off the card.
+  erase: () => void;
   remove: () => void;
 }) {
   const [editing, edit] = useState(false);
   const pinned = isPinned(part.revision);
   if (part.missing)
     return (
-      <li className="checkpoint checkpoint-bad">
-        <span className="checkpoint-mark bad">!</span>
-        <div className="checkpoint-what">
-          <strong>{part.role}</strong>
-          <span className="bad">
-            The card <span className="code">{part.missing}</span> isn’t in the
-            library.
-          </span>
-        </div>
-        <span />
-        <div className="checkpoint-act">
-          <Button size="sm" disabled={busy} onClick={remove}>
-            Remove
-          </Button>
-        </div>
-      </li>
+      <div className="source">
+        <span className="bad grow">
+          <span className="code">{part.missing}</span> isn’t in the library.
+        </span>
+        <Button size="sm" disabled={busy} onClick={remove}>
+          Remove
+        </Button>
+      </div>
     );
-  const state = part.stored ? "done" : pinned ? "pinned" : "";
   const moving = !!job && ACTIVE.includes(job.state);
   const status = part.stored
     ? `Downloaded, ${gigabytes(part.stored.bytes)}`
@@ -1549,42 +1112,32 @@ function CheckpointRow({
         ? `Download ${JOB_WORDS[job.state].toLowerCase()}` +
           (job.error ? `: ${job.error.replace(/\.$/, "")}` : "")
         : pinned
-          ? "Pinned, not downloaded"
+          ? "Not downloaded"
           : `Follows ${part.revision}`;
-  const failed = job?.state === "failed";
   return (
-    <li className={"checkpoint" + (editing ? " checkpoint-open" : "")}>
-      <span className={"checkpoint-mark " + state} aria-hidden="true">
-        {part.stored ? <Check size={13} /> : pinned ? <i /> : null}
-      </span>
-      <div className="checkpoint-what">
-        <strong>
-          {part.role}
-          {part.card && part.card.name !== part.repo && (
-            <>
-              {" "}
-              <button
-                type="button"
-                className="link"
-                onClick={() => open(part.card!)}
-              >
-                {part.card.name}
-              </button>
-            </>
+    <div className="source">
+      <div className="stack tight grow">
+        {part.card && <span className="strong">{part.card.name}</span>}
+        <span className="code wrap">
+          {part.repo}{" "}
+          {pinned && (
+            <span className="muted" title={part.revision}>
+              {shortRevision(part.revision)}
+            </span>
           )}
-        </strong>
-        <span className="code wrap">{part.repo}</span>
-        <span className={failed ? "bad" : pinned ? "muted" : "warn"}>
+        </span>
+        <span
+          className={
+            job?.state === "failed" ? "bad" : pinned ? "muted" : "warn"
+          }
+        >
           {status}
           {part.selection.gguf && (
             <span className="code">, {ggufName(part.selection.gguf)}</span>
           )}
         </span>
       </div>
-      <span className="code muted checkpoint-rev" title={part.revision}>
-        {shortRevision(part.revision)}
-      </span>
-      <div className="checkpoint-act">
+      <div className="row">
         {!pinned && (
           <Button size="sm" disabled={busy} onClick={pin}>
             Pin
@@ -1595,9 +1148,14 @@ function CheckpointRow({
             Download
           </Button>
         )}
+        {part.stored && (
+          <Button size="sm" variant="ghost" disabled={busy} onClick={erase}>
+            Remove from disk
+          </Button>
+        )}
         {part.card ? (
           <Button size="sm" variant="ghost" onClick={() => open(part.card!)}>
-            Open card
+            Open
           </Button>
         ) : (
           <Button
@@ -1606,7 +1164,7 @@ function CheckpointRow({
             aria-expanded={editing}
             onClick={() => edit(!editing)}
           >
-            Change
+            Change source
           </Button>
         )}
       </div>
@@ -1621,7 +1179,7 @@ function CheckpointRow({
           cancel={() => edit(false)}
         />
       )}
-    </li>
+    </div>
   );
 }
 
@@ -1656,7 +1214,7 @@ function SourceEditor({
   }
   return (
     <form
-      className="checkpoint-edit"
+      className="source-edit"
       onSubmit={(e) => {
         e.preventDefault();
         save(repo.trim(), revision.trim());
@@ -1719,201 +1277,226 @@ function SourceEditor({
   );
 }
 
-function Attach({
-  targets,
-  draft,
+function Deployments({
+  app,
+  workers,
   busy,
-  catalog,
-  attach,
+  deploy,
 }: {
-  targets: ModelCard[];
-  draft: boolean;
+  app: App;
+  workers: Worker[];
   busy: boolean;
-  catalog: Catalog;
-  attach: (c: ModelCard) => void;
+  // Without it, this model can't be deployed from here.
+  deploy?: (existing?: Worker) => void;
 }) {
-  const [choice, pick] = useState("");
-  const target = targets.find((c) => c.id === choice);
-  const name = (id?: string) =>
-    catalog.cards.find((c) => c.id === id)?.name ?? id;
-  if (!targets.length)
-    return (
-      <p className="muted">
-        {draft
-          ? "Every language and vision-language card already uses it, or there are none yet."
-          : "Every language and vision-language card already loads it, or there are none yet."}
-      </p>
-    );
-  return (
-    <div className="row">
-      <select
-        className="in card-attach"
-        aria-label="Card to attach to"
-        value={choice}
-        onChange={(e) => pick(e.target.value)}
-      >
-        <option value="">Choose a card</option>
-        {targets.map((c) => (
-          <option key={c.id} value={c.id}>
-            {c.name}
-            {draft && c.draft ? ` (replaces ${name(c.draft)})` : ""}
-          </option>
-        ))}
-      </select>
-      <Button
-        disabled={busy || !target}
-        onClick={() => target && attach(target)}
-      >
-        Attach
-      </Button>
-    </div>
+  // A split model is one deployment, shown by the machine that leads it.
+  const shown = workers.filter(
+    (w) =>
+      !w.members ||
+      w.rank === 0 ||
+      !workers.some((o) => o.group_id === w.group_id && o.rank === 0),
   );
-}
-
-function Benchmark({
-  worker,
-  cardId,
-  stored,
-  warn,
-}: {
-  worker: Worker;
-  cardId: string;
-  stored?: Sample;
-  warn: (text: string) => void;
-}) {
-  const [run, setRun] = useState<{ key: string; sample: Sample }>();
-  const [testing, setTesting] = useState(false);
-  const key = keyOf(worker) + "/" + (worker.instance ?? "");
-  const sample =
-    run?.key === key && run.sample.revision === worker.revision
-      ? run.sample
-      : stored;
-  const able =
-    worker.online &&
-    worker.state === "ready" &&
-    worker.chat_capable !== false &&
-    worker.managed;
-  async function start() {
-    setTesting(true);
-    warn("");
-    try {
-      const result = await call("worker-benchmark", {
-        node: worker.node,
-        id: worker.id,
-        card_id: cardId,
-      });
-      setRun({ key, sample: result });
-    } catch (e) {
-      warn(reason(e));
-    } finally {
-      setTesting(false);
-    }
-  }
   return (
-    <div className="stack">
-      <div className="card-section-head">
-        <div className="stack tight grow">
-          <h3 className="heading">Text benchmark</h3>
-          <p className="muted">
-            One fixed prompt with up to 128 output tokens. Run it again to
-            compare commits under similar load.
-          </p>
+    <section
+      className="stack wide"
+      id="deployments"
+      aria-labelledby="deployments-h"
+    >
+      <div className="group-head">
+        <h2 className="title" id="deployments-h">
+          Deployments
+        </h2>
+        {deploy && (
+          <Button
+            size="sm"
+            className="push"
+            disabled={busy}
+            onClick={() => deploy()}
+          >
+            {workers.length ? "Run another copy" : "Deploy"}
+          </Button>
+        )}
+      </div>
+      {!workers.length && <p className="muted">Not running anywhere.</p>}
+      {shown.map((w) => (
+        <div key={keyOf(w)} className="deployment">
+          <WorkerRow w={w} app={app} />
+          <dl className="card-facts">
+            <Fact label="Runtime">
+              {w.image ||
+                [
+                  w.engine === "omni" ? "SGLang Omni" : "SGLang",
+                  w.sglang_version,
+                  w.runtime,
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+            </Fact>
+            <Fact label="GPUs">{w.gpus.length ? gpuList(w.gpus) : "None"}</Fact>
+            <Fact label="Context">
+              {number(w.tuning?.context_length, " tokens")}
+            </Fact>
+            <Fact label="Requests at once">{number(w.capacity)}</Fact>
+          </dl>
+          {deploy && w.managed && !w.members && w.online && (
+            <div>
+              <Button size="sm" disabled={busy} onClick={() => deploy(w)}>
+                Change settings
+              </Button>
+            </div>
+          )}
         </div>
-        <Button disabled={testing || !able} onClick={start}>
-          {testing ? "Running benchmark…" : "Run benchmark"}
-        </Button>
-      </div>
-      {sample && (
-        <dl className="card-facts">
-          <Fact label="Recorded">
-            {sample.at ? time(sample.at) : "Just now"}
-          </Fact>
-          <Fact label="Result">{sample.status}</Fact>
-          <Fact label="Commit">
-            <span className="code">{shortRevision(sample.revision)}</span>
-          </Fact>
-          <Fact label="Latency">{number(sample.elapsed_ms, " ms")}</Fact>
-          <Fact label="Time to first text">
-            {number(sample.first_text_ms, " ms")}
-          </Fact>
-          <Fact label="Generated tokens">{number(sample.output_tokens)}</Fact>
-          <Fact label="Output rate">
-            {number(sample.tokens_per_second, " tok/s")}
-          </Fact>
-        </dl>
-      )}
-      {sample?.save_failed && (
-        <p className="warn">This result couldn’t be saved to disk.</p>
-      )}
-    </div>
+      ))}
+    </section>
   );
 }
 
-function Log({ title, text }: { title: string; text: string }) {
-  return (
-    <div className="stack tight">
-      <div className="row">
-        <h3 className="heading grow">{title}</h3>
-        <Copy text={text} label="Copy log" />
-      </div>
-      <pre className="card-code card-log" tabIndex={0}>
-        {text}
-      </pre>
-    </div>
-  );
-}
-
-type Bucket = {
-  samples: number;
-  ttft_ms?: number;
-  elapsed_ms?: number;
-  output_tokens_per_second?: number;
-};
-const concurrency: Record<string, string> = {
-  "1": "1 at once",
-  "2_4": "2 to 4 at once",
-  "5_plus": "5 or more at once",
-};
-function PerformanceTable({ worker }: { worker: Worker }) {
-  const rows = Object.entries<Bucket>(worker.performance?.buckets ?? {}).filter(
-    ([, row]) => row.samples > 0,
-  );
-  if (!rows.length)
-    return (
-      <p className="muted">No requests have finished on this deployment yet.</p>
+/** A built-in model, or a worker whose card isn't in the library. */
+function LoosePage(app: App & { preset: Preset }) {
+  const { go, peers, status, preset } = app;
+  const { profile } = preset;
+  const built = profile ? PROFILES[profile] : undefined;
+  const workers = peers
+    .flatMap((p) => p.workers)
+    .filter((w) =>
+      profile ? w.profile === profile : w.id === preset.worker?.id,
     );
+  const [selection, setSelection] = useState("");
+  const [picked, pick] = useState("");
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
+  const [error, warn] = useState("");
+  const worker =
+    workers.find((w) => keyOf(w) === selection) ??
+    workers.find((w) => w.online && w.state === "ready") ??
+    workers.find((w) => w.online) ??
+    workers[0];
+  const card: ModelCard = worker?.card ?? {
+    id: worker?.id ?? profile ?? "",
+    name: built?.name ?? preset.worker?.id ?? "",
+    family: worker?.family ?? "llm",
+    repo: "",
+    revision: "",
+    quantization: "auto",
+    implementation: "auto",
+  };
+  const shape = shapeOf(card, {
+    bytes: (built?.gib ?? 0) * 1024 ** 3,
+    state: workers.length ? "have" : "get",
+  });
+  const ready = workers.find(
+    (w) => w.online && w.state === "ready" && w.chat_capable !== false,
+  );
+  const deploy = built
+    ? (existing?: Worker) => go("Deploy", { profile, worker: existing })
+    : undefined;
+  const picker = workers.length > 1 && worker && (
+    <select
+      className="in mc-type"
+      aria-label="Deployment"
+      value={keyOf(worker)}
+      onChange={(e) => setSelection(e.target.value)}
+    >
+      {workers.map((w) => (
+        <option key={keyOf(w)} value={keyOf(w)}>
+          {w.id} on peer {short(w.node)}, {w.online ? w.state : "offline"}
+        </option>
+      ))}
+    </select>
+  );
   return (
-    <div className="card-table">
-      <table>
-        <thead>
-          <tr>
-            <th>Workload</th>
-            <th>Samples</th>
-            <th>Latency</th>
-            <th>First text</th>
-            <th>Output rate</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map(([bucket, row]) => {
-            const [length, ...load] = bucket.split("_");
-            return (
-              <tr key={bucket}>
-                <td>
-                  {length === "short" ? "Short" : "Long"},{" "}
-                  {concurrency[load.join("_")]}
-                </td>
-                <td className="numeric">{row.samples}</td>
-                <td className="numeric">{number(row.elapsed_ms, " ms")}</td>
-                <td className="numeric">{number(row.ttft_ms, " ms")}</td>
-                <td className="numeric">
-                  {number(row.output_tokens_per_second, " tok/s")}
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+    <div className="page mc" data-type={kindOf(card.family)}>
+      <header className="stack">
+        <Button
+          variant="ghost"
+          className="mc-back"
+          onClick={() => go("Models")}
+        >
+          <ArrowLeft size={15} />
+          Models
+        </Button>
+        <div className="row mc-head">
+          <div className="grow stack tight">
+            <h1 className="display">{card.name}</h1>
+            <p className="muted wrap mc-sub">
+              {built
+                ? `${built.about}. Built in, about ${built.gib} GiB.`
+                : worker?.external
+                  ? `An external server at ${worker.url}.`
+                  : worker?.fake
+                    ? "A simulated model, for trying the app without a GPU."
+                    : worker
+                      ? `${card.repo || worker.id}. Its card isn’t in the library, so its settings can’t be changed here.`
+                      : "It isn’t running any more."}
+            </p>
+          </div>
+          {ready && (
+            <Button
+              variant="primary"
+              onClick={() => go("Chat", { worker: ready })}
+            >
+              Try it
+            </Button>
+          )}
+          {deploy && !ready && (
+            <Button variant="primary" onClick={() => deploy()}>
+              Deploy
+            </Button>
+          )}
+        </div>
+      </header>
+      {error && (
+        <div className="bad wrap" role="alert">
+          {error}
+        </div>
+      )}
+      <section className="stack wide" aria-label="Files">
+        <h2 className="title">Files</h2>
+        <div className="flow-set">
+          <Flow
+            shape={shape}
+            picked={picked}
+            pick={(id) => pick(id === picked ? "" : id)}
+          />
+          {picked && (
+            <div className="flow-panel">
+              <h3 className="heading">{shape.main.label}</h3>
+              <p className="muted flow-about">
+                {built
+                  ? "MindCluster chooses this model’s files, so there’s nothing to pick. Add it from Hugging Face to choose its weights, draft or adapters."
+                  : "MindCluster doesn’t manage this model’s files."}
+              </p>
+            </div>
+          )}
+        </div>
+      </section>
+      {worker && (
+        <Performance
+          key={keyOf(worker)}
+          worker={worker}
+          peer={peers.find((p) => p.id === worker.node)}
+          kind={shape.kind}
+          picker={picker}
+        />
+      )}
+      <Deployments app={app} workers={workers} busy={false} deploy={deploy} />
+      {worker && (
+        <section className="folds" aria-label="More about this model">
+          {worker.managed && worker.card && (
+            <Fold id="benchmark" title="Benchmark" open={open} set={setOpen}>
+              <Benchmark worker={worker} cardId={card.id} warn={warn} />
+            </Fold>
+          )}
+          {worker.managed && (
+            <Fold id="logs" title="Logs" open={open} set={setOpen}>
+              {picker}
+              <Logs worker={worker} cardId={worker.card?.id ?? ""} />
+            </Fold>
+          )}
+          <Fold id="api" title="API" open={open} set={setOpen}>
+            <CardAPI card={card} worker={worker} port={status.options.port} />
+          </Fold>
+        </section>
+      )}
     </div>
   );
 }

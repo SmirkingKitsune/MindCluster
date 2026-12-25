@@ -1,14 +1,17 @@
-import { useState } from "react";
+// The cluster at a glance: its machines and what holds each GPU's memory, how busy it
+// is, and the first deployment when there is nothing yet.
+import { useEffect, useMemo, useState } from "react";
 import { Check } from "lucide-react";
 import {
   PROFILES,
+  call,
   capital,
   count,
   gib,
-  lastSeen,
   list,
   plural,
   short,
+  shown,
   sum,
   word,
   type App,
@@ -16,14 +19,18 @@ import {
   type Peer,
   type Worker,
 } from "./data";
+import { Spark, useHistory, type Sample } from "./charts";
+import { KINDS, kindOf } from "./flow-model";
+import type { Catalog } from "./lifecycle";
+import { Meter, holding } from "./memory-bar";
+import { NodeMap, barWidth, chip } from "./nodemap";
 import { Button, Setup, State } from "./ui";
-
-const COLUMN = 424;
-const TILE = 85;
 
 const BECOMING: Record<string, string> = {
   provisioning: "is being set up",
+  waiting: "is waiting for another machine",
   updating: "is being updated",
+  loading: "is loading",
   starting: "is starting",
 };
 
@@ -31,7 +38,7 @@ function headline({ peers, online, workers }: App) {
   const ready = new Set(
     workers.filter((w) => w.state === "ready").map((w) => w.id),
   ).size;
-  const coming = workers.find((w) => BECOMING[w.state]);
+  const coming = workers.find((w) => BECOMING[shown(w)]);
   const where =
     peers.length === 1
       ? "This machine is online"
@@ -43,282 +50,353 @@ function headline({ peers, online, workers }: App) {
     (ready
       ? `, and ${word(ready)} model${ready === 1 ? " is" : "s are"} taking requests.`
       : coming
-        ? `, and ${coming.id} ${BECOMING[coming.state]}.`
+        ? `, and ${coming.id} ${BECOMING[shown(coming)]}.`
         : ", but no model is taking requests.")
   );
 }
 
-function Activity({ w }: { w: Worker }) {
-  return (
-    <div className="between">
-      <span className="heading cut">{w.id}</span>
-      {w.online ? (
-        <State value={w.state} />
-      ) : (
-        <span className="muted">Unreachable</span>
-      )}
-    </div>
-  );
-}
+const typeOf = (w: Worker) => kindOf(w.card?.family ?? w.family);
 
-function Tile({
+/** A GPU on the map, what holds it, and how much of its memory is in use. */
+function Gpu({
   card,
   peer,
-  height,
+  peers,
+  catalog,
   go,
 }: {
   card: Card;
   peer: Peer;
-  height: number;
+  peers: Peer[];
+  catalog?: Catalog;
   go: App["go"];
 }) {
   const { worker, total, free, index } = card;
-  const used = total ? (total - free) / total : 0;
-  const fill = <span className="fill" style={{ height: used * 100 + "%" }} />;
-  if (!peer.online)
-    return (
-      <div className="gpu gone" style={{ height: TILE }}>
-        <div className="ingpu">
-          {worker ? <Activity w={worker} /> : <span>Unreachable</span>}
-          <div className="between numeric">
-            <span>GPU {index}</span>
-            {total > 0 && <span>{gib(total)} GiB</span>}
-          </div>
-        </div>
-      </div>
-    );
-  if (!worker)
-    return (
-      <button
-        className="gpu free"
-        style={{ height }}
-        aria-label={`Deploy a model to GPU ${index} on ${short(peer.id)}`}
-        onClick={() => go("Deploy", { node: peer.id, gpus: [index] })}
-      >
-        {fill}
-        <span className="ingpu">
-          <span className="between">
-            <span>{used < 0.1 ? "Free" : "No model"}</span>
-            <span style={{ textDecoration: "underline" }}>Deploy here</span>
+  const name = (
+    <span className="muted">
+      GPU {index}
+      <span className="chip">, {chip(card.name)}</span>
+    </span>
+  );
+  const open = (w: Worker) =>
+    catalog?.cards.some((c) => c.id === w.card?.id)
+      ? go("Card", { cardId: w.card!.id })
+      : !w.card && w.profile in PROFILES
+        ? go("Card", { profile: w.profile })
+        : go("Card", { worker: w });
+  return (
+    <div className="node-gpu">
+      <div className="node-row">
+        {worker ? (
+          <>
+            <span className="strong cut">{worker.id}</span>
+            {peer.online ? (
+              <State value={shown(worker)} />
+            ) : (
+              <span className="muted">Unreachable</span>
+            )}
+          </>
+        ) : (
+          <span className="strong">
+            {!peer.online
+              ? "Unreachable"
+              : total && (total - free) / total >= 0.1
+                ? "No model"
+                : "Free"}
           </span>
-          <span className="between numeric muted">
-            <span>GPU {index}</span>
-            {total > 0 && <span>{gib(free)} GiB free</span>}
+        )}
+        {name}
+        {peer.online &&
+          (worker ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="push"
+              aria-label={"Open " + worker.id}
+              onClick={() => open(worker)}
+            >
+              Open
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              className="push"
+              aria-label={`Deploy a model to GPU ${index} on ${short(peer.id)}`}
+              onClick={() => go("Models", { node: peer.id, gpus: [index] })}
+            >
+              Deploy here
+            </Button>
+          ))}
+      </div>
+      {worker?.state === "provisioning" && peer.online && (
+        <Setup w={worker} local={peer.local} />
+      )}
+      {total > 0 && (
+        <span className="node-meter">
+          <Meter
+            segments={peer.online ? holding(card, peer, catalog) : []}
+            total={total * 1024 ** 2}
+            kind={worker && typeOf(worker)}
+            tall
+            width={barWidth(peers, total)}
+          />
+          <span className="numeric muted">
+            {peer.online
+              ? `${Math.round((total - free) / 1024)} of ${Math.round(total / 1024)} GiB`
+              : `${Math.round(total / 1024)} GiB`}
           </span>
         </span>
-      </button>
-    );
-  return (
-    <div className="gpu" style={{ height }}>
-      {fill}
-      <div className="ingpu">
-        <div className="stack tight">
-          <Activity w={worker} />
-          {worker.state === "provisioning" && (
-            <Setup w={worker} local={peer.local} />
-          )}
-        </div>
-        <div className="between numeric muted">
-          <span>
-            GPU {index}
-            {worker.state === "ready" && `, ${worker.active} active`}
-          </span>
-          {total > 0 && (
-            <span>
-              {gib(total - free)} of {gib(total)} GiB
-            </span>
-          )}
-        </div>
-      </div>
+      )}
     </div>
   );
 }
 
-function cardNames(cards: Card[]) {
-  const names = new Map<string, number>();
-  for (const c of cards) names.set(c.name, (names.get(c.name) || 0) + 1);
-  return [...names].map(([name, n]) => (n > 1 ? `${n} × ${name}` : name));
-}
-
-function Column({ peer, scale, app }: { peer: Peer; scale: number; app: App }) {
-  const { status, online, go } = app;
-  const { metrics = {}, hardware = {} } = peer;
-  const waiting = (peer.pending || 0) + (peer.behind || 0);
+/** What the map says under a machine's GPUs: servers tied to none of them, and where
+ * its requests go while it's away. */
+function Rest({ peer, online }: { peer: Peer; online: Peer[] }) {
   // Simulated and external workers are not tied to a GPU this daemon manages.
   const loose = peer.workers.filter((w) => !w.gpus.length);
-  const role = [
-    peer.local && "This machine",
-    peer.id === status.coordinator && peer.online && "coordinator",
-  ].filter(Boolean);
-  const moved = peer.workers
-    .filter((w) =>
-      online.some((p) =>
-        p.workers.some((o) => o.id === w.id && o.state === "ready"),
-      ),
-    )
-    .map((w) => {
-      const there = online.filter((p) =>
-        p.workers.some((o) => o.id === w.id && o.state === "ready"),
-      );
-      return `Requests for ${w.id} go to ${list(there.map((p) => short(p.id)))} for now.`;
-    });
+  const moved = peer.online
+    ? []
+    : peer.workers.flatMap((w) => {
+        const there = online.filter((p) =>
+          p.workers.some((o) => o.id === w.id && o.state === "ready"),
+        );
+        return there.length
+          ? [
+              `Requests for ${w.id} go to ${list(there.map((p) => short(p.id)))} for now.`,
+            ]
+          : [];
+      });
   return (
-    <section
-      aria-label={"Peer " + short(peer.id)}
-      className="stack"
-      style={{ gap: "var(--space-3)" }}
-    >
-      <div>
-        <h2 className="code strong">{short(peer.id)}</h2>
-        {peer.online ? (
-          <div className="muted">
-            {[
-              ...(role.length ? [capital(role.join(", "))] : []),
-              ...cardNames(peer.cards),
-            ].join(". ") || "No GPU"}
-          </div>
-        ) : (
-          <div className="warn">Offline, {lastSeen(peer.last_seen)}</div>
-        )}
-      </div>
-      {peer.cards.map((card) => (
-        <Tile
-          key={card.index}
-          card={card}
-          peer={peer}
-          height={Math.max(TILE, card.total * scale)}
-          go={go}
-        />
-      ))}
+    <>
       {loose.map((w) => (
-        <div
-          key={w.id}
-          className={peer.online ? "gpu" : "gpu gone"}
-          style={{ height: TILE }}
-        >
-          <div className="ingpu">
-            <Activity w={w} />
-            <div className="between numeric muted">
-              <span>{w.external ? "External server" : "Simulated"}</span>
-              <span>{w.active} active</span>
-            </div>
-          </div>
+        <div key={w.id} className="node-row node-loose">
+          <span className="strong cut">{w.id}</span>
+          {peer.online ? (
+            <State value={shown(w)} />
+          ) : (
+            <span className="muted">Unreachable</span>
+          )}
+          <span className="muted push">
+            {w.external ? "External server" : "Simulated"},{" "}
+            <span className="numeric">{w.active} active</span>
+          </span>
         </div>
       ))}
-      {peer.online && !peer.cards.length && (
-        <p className="muted">
-          No NVIDIA GPU found. This peer can still take requests and pass them
-          on.
-        </p>
-      )}
       {!peer.online && (
         <p className="muted">
           {[...moved, "Saved changes sync when this peer returns."].join(" ")}
         </p>
       )}
-      {peer.metrics && (
-        <details>
-          <summary className="muted">Peer details</summary>
-          <dl className="facts">
-            <dt>Requests handled</dt>
-            <dd className="numeric">{count(metrics.requests)}</dd>
-            <dt>Reused from cache</dt>
-            <dd className="numeric">{count(metrics.cached_tokens)} tok</dd>
-            <dt>Mean first token</dt>
-            <dd className="numeric">
-              {metrics.ttft_ms ? count(metrics.ttft_ms) + " ms" : "No data"}
-            </dd>
-            {peer.online && peer.extraction_backlog != null && (
-              <>
-                <dt>Memory extraction</dt>
-                <dd className="numeric">
-                  {count(peer.extraction_backlog)} pending
-                  {peer.extraction_active != null &&
-                    ` · ${count(peer.extraction_active)} active`}
-                </dd>
-              </>
-            )}
-            <dt>CUDA toolkit</dt>
-            <dd className="numeric">{hardware.native?.cuda || "Not ready"}</dd>
-            {peer.online && waiting > 0 && (
-              <>
-                <dt>Waiting to sync</dt>
-                <dd className="numeric">{plural(waiting, "change")}</dd>
-              </>
-            )}
-          </dl>
-        </details>
-      )}
-    </section>
+    </>
   );
 }
 
+function Details({ peer }: { peer: Peer }) {
+  const { metrics, hardware = {} } = peer;
+  const waiting = (peer.pending || 0) + (peer.behind || 0);
+  if (!metrics) return null;
+  return (
+    <details>
+      <summary>
+        <span className="code">{short(peer.id)}</span> details
+      </summary>
+      <dl className="facts">
+        <dt>Requests handled</dt>
+        <dd className="numeric">{count(metrics.requests)}</dd>
+        <dt>Reused from cache</dt>
+        <dd className="numeric">{count(metrics.cached_tokens)} tok</dd>
+        <dt>Mean first token</dt>
+        <dd className="numeric">
+          {metrics.ttft_ms ? count(metrics.ttft_ms) + " ms" : "No data"}
+        </dd>
+        {peer.online && peer.extraction_backlog != null && (
+          <>
+            <dt>Memory extraction</dt>
+            <dd className="numeric">
+              {count(peer.extraction_backlog)} pending
+              {peer.extraction_active != null &&
+                `, ${count(peer.extraction_active)} active`}
+            </dd>
+          </>
+        )}
+        <dt>CUDA toolkit</dt>
+        <dd className="numeric">{hardware.native?.cuda || "Not ready"}</dd>
+        {peer.online && waiting > 0 && (
+          <>
+            <dt>Waiting to sync</dt>
+            <dd className="numeric">{plural(waiting, "change")}</dd>
+          </>
+        )}
+      </dl>
+    </details>
+  );
+}
+
+const MINUTE = 60000;
+/** The last hour of all machines together, minute by minute. */
+function together(history: Record<string, Sample[]>) {
+  const minutes = new Map<number, Sample[][]>();
+  for (const points of Object.values(history)) {
+    const mine = new Map<number, Sample[]>();
+    for (const p of points) {
+      const at = Math.floor(p.at / MINUTE);
+      mine.set(at, [...(mine.get(at) ?? []), p]);
+    }
+    for (const [at, found] of mine)
+      minutes.set(at, [...(minutes.get(at) ?? []), found]);
+  }
+  const times = [...minutes.keys()].sort((a, b) => a - b);
+  if (!times.length) return { active: [], output: [], first: [], handled: [] };
+  // What each machine averaged in the minute, added up.
+  const total = (at: number, value: (p: Sample) => number | undefined) =>
+    sum(minutes.get(at) ?? [], (points) => {
+      const known = points.map(value).filter((v) => v !== undefined);
+      return known.length ? sum(known, (v) => v) / known.length : 0;
+    });
+  const range = Array.from(
+    { length: times[times.length - 1] - times[0] + 1 },
+    (_, i) => times[0] + i,
+  );
+  const lines = (value: (p: Sample) => number | undefined) =>
+    range.map((at) => (minutes.has(at) ? total(at, value) : null));
+  let handled = 0;
+  return {
+    active: lines((p) => p.active),
+    output: lines((p) => p.tokens_per_second),
+    first: range.map((at) => {
+      const timed = (minutes.get(at) ?? []).flat().filter((p) => p.ttft_ms);
+      return timed.length ? sum(timed, (p) => p.ttft_ms!) / timed.length : null;
+    }),
+    handled: range.map(
+      (at) =>
+        (handled += minutes.has(at)
+          ? total(at, (p) => p.requests_per_second) * 60
+          : 0),
+    ),
+  };
+}
+
 export function Cluster(app: App) {
-  const { peers, online, workers, go } = app;
+  const { peers, online, workers, go, status } = app;
+  const [catalog, setCatalog] = useState<Catalog>();
+  useEffect(() => {
+    // It only helps to open a model's page, so the map does without it.
+    call("cards")
+      .then(setCatalog)
+      .catch(() => {});
+  }, []);
+  const history = useHistory(
+    online.map((p) => p.id),
+    60,
+  );
+  const hour = useMemo(() => together(history ?? {}), [history]);
   if (peers.length === 1 && !peers[0].workers.length)
     return <FirstRun {...app} />;
-  // Scale so that the largest peer fills a column, without letting one small
-  // GPU stretch to the full height.
-  const largest = Math.max(
-    96 * 1024,
-    ...peers.map((p) => sum(p.cards, (c) => c.total)),
-  );
   const ready = workers.filter((w) => w.state === "ready");
   const total = (key: string) => sum(online, (p) => p.metrics?.[key]);
   const timed = online.filter((p) => p.metrics?.ttft_ms > 0);
   const first =
     sum(timed, (p) => p.metrics.ttft_ms * p.metrics.requests) /
     sum(timed, (p) => p.metrics.requests);
-  const stats: [string, string, string][] = [
+  const figures: [string, string, string, (number | null)[]][] = [
     [
       "Active requests",
       count(sum(ready, (w) => w.active)),
       "of " + count(sum(ready, (w) => w.capacity)),
+      hour.active,
     ],
-    ["Average output", total("tokens_per_second").toFixed(1), "tok/s"],
-    ["Mean first token", first ? count(first) : "–", first ? "ms" : ""],
-    ["Requests handled", count(total("requests")), ""],
+    [
+      "Average output",
+      total("tokens_per_second").toFixed(1),
+      "tok/s",
+      hour.output,
+    ],
+    [
+      "Mean first token",
+      first ? count(first) : "–",
+      first ? "ms" : "",
+      hour.first,
+    ],
+    ["Requests handled", count(total("requests")), "", hour.handled],
   ];
+  const kinds = new Set(
+    peers.flatMap((p) =>
+      p.cards.flatMap((c) => (c.worker ? typeOf(c.worker) : [])),
+    ),
+  );
   return (
-    <div className="page">
-      <div className="row">
+    <div className="page mc">
+      <header className="row mc-head">
         <div className="stack tight grow">
-          <h1 className="title">Cluster</h1>
-          <p className="prose muted">{headline(app)}</p>
+          <h1 className="display">Cluster</h1>
+          <p className="muted">{headline(app)}</p>
         </div>
         <Button onClick={() => go("Intelligence")}>Cluster intelligence</Button>
         <Button onClick={() => go("Settings")}>Pair peer</Button>
-        <Button variant="primary" onClick={() => go("Deploy")}>
-          Deploy model
+        <Button variant="primary" onClick={() => go("Models")}>
+          Deploy a model
         </Button>
-      </div>
-      <div className="stack wide">
-        <div className={peers.length === 1 ? "peers one" : "peers"}>
-          {peers.map((peer) => (
-            <Column
-              key={peer.id}
+      </header>
+      <section className="stack wide" aria-label="Machines">
+        <NodeMap
+          peers={peers}
+          coordinator={status.coordinator}
+          gpu={(card, peer) => (
+            <Gpu
+              card={card}
               peer={peer}
-              scale={COLUMN / largest}
-              app={app}
+              peers={peers}
+              catalog={catalog}
+              go={go}
             />
-          ))}
-        </div>
-        {peers.some((p) => p.online && p.cards.length > 0) && (
-          <p className="muted">
-            A taller block has more memory. Shading shows how much is in use.
-          </p>
+          )}
+          more={(peer) => <Rest peer={peer} online={online} />}
+        />
+        {online.some((p) => p.cards.length > 0) && (
+          <div className="legend">
+            {KINDS.filter((k) => kinds.has(k.id)).map((k) => (
+              <span key={k.id}>
+                <i className="seg solid" data-type={k.id} />
+                {k.label}
+              </span>
+            ))}
+            <span>
+              <i className="seg other" />
+              Other programs
+            </span>
+            <span>
+              <i className="seg none" />
+              Free
+            </span>
+            {peers.flatMap((p) => p.cards).length > 1 && (
+              <span className="muted">
+                A longer bar is a GPU with more memory.
+              </span>
+            )}
+          </div>
         )}
-      </div>
-      <dl className="stats">
-        {stats.map(([label, value, unit]) => (
+      </section>
+      <dl className="figures">
+        {figures.map(([label, value, unit, values]) => (
           <div key={label}>
-            <dt className="label muted">{label}</dt>
+            <dt className="muted">{label}</dt>
             <dd>
-              {value} {unit && <span className="numeric muted">{unit}</span>}
+              <span className="figure">{value}</span>
+              {unit && <span className="muted">{unit}</span>}
             </dd>
+            <Spark values={values} />
           </div>
         ))}
       </dl>
+      {peers.some((p) => p.metrics) && (
+        <section className="folds" aria-label="Machine details">
+          {peers.map((p) => (
+            <Details key={p.id} peer={p} />
+          ))}
+        </section>
+      )}
     </div>
   );
 }
@@ -327,6 +405,8 @@ export function Cluster(app: App) {
 export function toolkitFix(error = "") {
   if (error.startsWith("CUDA Toolkit missing"))
     return "CUDA toolkit not found. Install CUDA 13, or set CUDA_HOME to the folder that holds nvcc and cuda.h and restart the daemon.";
+  if (error.startsWith("CUDA Toolkit incomplete"))
+    return "Part of the CUDA toolkit is missing. Install the full CUDA 13 toolkit, not only its compiler.";
   if (error.includes("CUDA 13"))
     return "This machine has a different CUDA version. Install the CUDA 13 toolkit.";
   if (error.includes("C++ compiler"))
@@ -457,7 +537,11 @@ function FirstRun({ run, go, peers, status }: App) {
           >
             Deploy {PROFILES[profile].name}
           </Button>
-          <Button variant="ghost" size="lg" onClick={() => go("Deploy")}>
+          <Button
+            variant="ghost"
+            size="lg"
+            onClick={() => go("Deploy", { profile })}
+          >
             More options
           </Button>
           <Button variant="ghost" size="lg" onClick={() => go("Intelligence")}>

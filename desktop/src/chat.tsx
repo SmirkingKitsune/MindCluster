@@ -30,9 +30,9 @@ import {
 } from "./data";
 import { readsImages, workerFamily } from "./families";
 import { STUDIOS, drives } from "./studios";
-import { Button, Working } from "./ui";
+import { Button, Menu, Working } from "./ui";
 import { Planned, StudioHead, brief } from "./studio-kit";
-import { Composer, Menu, type ModelRow, type Tool } from "./chat-composer";
+import { Composer, type ModelRow, type Tool } from "./chat-composer";
 import { dataUrl, readFile, smaller, tooMany } from "./chat-files";
 import { History } from "./chat-history";
 import {
@@ -282,7 +282,11 @@ export function ChatStudio({
     : chat.kind === "private"
       ? "Private chat"
       : "New chat";
-  const focus = () => requestAnimationFrame(() => box.current?.focus());
+  // A frame later, by when a panel may have opened and taken the focus.
+  const focus = () =>
+    requestAnimationFrame(() => {
+      if (!document.activeElement?.closest(".chat-pop")) box.current?.focus();
+    });
 
   function begin(next: Open) {
     for (const turn of since)
@@ -920,7 +924,7 @@ export function ChatStudio({
             </p>
             {!model && (
               <div>
-                <Button variant="primary" onClick={() => go("Deploy")}>
+                <Button variant="primary" onClick={() => go("Models")}>
                   Deploy model
                 </Button>
               </div>
@@ -1027,8 +1031,8 @@ export function ChatStudio({
             effort={effort}
             setEffort={setEffort}
             listener={listener}
-            deployListener={() => go("Library", { family: "audio/transcribe" })}
-            deploy={() => go("Deploy")}
+            deployListener={() => go("Models", { family: "audio/transcribe" })}
+            deploy={() => go("Models")}
             place={place}
             note={filesNote || unread}
             busy={busy}

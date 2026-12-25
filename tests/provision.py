@@ -1,10 +1,12 @@
 """Exercise native selection, recovery and the CLI with no model download."""
 
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -52,6 +54,12 @@ native.server_log(base).write_text(
     "ValueError: insufficient KV memory\n\nReceived sigquit from a child process.\n"
 )
 assert native.last_error(base) == "ValueError: insufficient KV memory"
+native.server_log(base).write_text(
+    "Traceback (most recent call last):\n"
+    "subprocess.CalledProcessError: Command '['gcc', 'driver.c']' returned 1.\n"
+    "[2026-12-24 14:44:34] Received sigquit from a child process.\n"
+)
+assert native.last_error(base).startswith("subprocess.CalledProcessError: Command")
 spark = dict(
     oss, environment={"arch": "aarch64", "version": "1.0.0", "path": "runtimes/test"}
 )
@@ -63,8 +71,19 @@ with patch.object(native, "detect"), patch.object(native, "run") as compile_kern
     command, env, _ = compile_kernel.call_args.args
     assert command[0] == base / "runtimes/test/bin/python"
     assert env["CUDA_VISIBLE_DEVICES"] == "0"
-    assert env["MAX_JOBS"] == "4"
+    assert env["MAX_JOBS"] == native.compile_jobs(4)
     compile(command[-1], "<kernel preparation>", "exec")
+    # A card with 4-bit experts needs the same kernel.
+    native.prepare_kernels(base, dict(spark, profile="card"))
+    compile_kernel.assert_called_once()
+    native.prepare_kernels(base, dict(spark, profile="card"), True)
+    assert compile_kernel.call_count == 2
+for free, limit, jobs in [(120, 4, "4"), (26, 20, "3"), (26, 2, "2"), (3, 4, "1")]:
+    text = f"MemTotal: 1 kB\nMemAvailable:   {free << 20} kB\n"
+    with patch.object(native.Path, "read_text", return_value=text):
+        assert native.compile_jobs(limit) == jobs
+with patch.object(native.Path, "read_text", side_effect=OSError):
+    assert native.compile_jobs(4) == "1"
 # SGLang moves FlashInfer's cache when it is imported, and the server imports it
 # first. The build must do the same, or the server compiles the kernel again.
 kernels = base / "runtimes/kernels"
@@ -103,6 +122,85 @@ for chosen in (None, str(base / "shared")):
             os.environ["FLASHINFER_WORKSPACE_BASE"] = chosen
         native.prepare_kernels(base, built)
     assert record.read_text() == "121 " + (chosen or "sglang-cache"), record.read_text()
+# A toolkit without curand.h would start a model that fails on its first request.
+toolkit = base / "toolkit"
+for part in ("bin/nvcc", "bin/c++", "include/cuda.h"):
+    (toolkit / part).parent.mkdir(parents=True, exist_ok=True)
+    (toolkit / part).write_text("#!/bin/sh\necho 'release 13.1'\n")
+    (toolkit / part).chmod(0o755)
+found = {"CUDA_HOME": str(toolkit), "PATH": os.environ["PATH"]}
+try:
+    native.detect(dict(found))
+except RuntimeError as exc:
+    assert str(exc).startswith("CUDA Toolkit incomplete: curand.h"), exc
+else:
+    raise AssertionError("An incomplete toolkit should be refused")
+(toolkit / "include/curand.h").touch()
+assert native.detect(dict(found)) == "13.1"
+
+# Debian and Ubuntu leave pip out of Python. uv's wheel is then fetched directly, and
+# used only if it matches its recorded hash.
+packed = io.BytesIO()
+with zipfile.ZipFile(packed, "w") as archive:
+    archive.writestr(f"uv-{native.UV_VERSION}.data/scripts/uv", "#!/bin/sh\necho uv\n")
+packed = packed.getvalue()
+digest = hashlib.sha256(packed).hexdigest()
+
+
+def pypi(url, timeout):
+    if url.endswith("/json"):
+        files = [
+            {"url": "https://files.example/other", "digests": {"sha256": "0" * 64}},
+            {"url": "https://files.example/uv", "digests": {"sha256": listed}},
+        ]
+        return io.BytesIO(json.dumps({"urls": files}).encode())
+    assert url == "https://files.example/uv"
+    return io.BytesIO(served)
+
+
+def bootstrap(folder):
+    with (
+        patch.object(native.shutil, "which", return_value=None),
+        patch.object(native.importlib.util, "find_spec", return_value=None),
+        patch.object(native.platform, "machine", return_value="x86_64"),
+        patch.dict(native.UV_WHEELS, {"x86_64": digest}),
+        patch.object(native.urllib.request, "urlopen", side_effect=pypi) as fetched,
+    ):
+        found = Path(native.find_uv(base / folder, {}))
+        assert native.find_uv(base / folder, {}) == str(found)
+        assert fetched.call_count == 2, "a second launch reuses the first download"
+        return found
+
+
+listed, served = digest, packed
+found = bootstrap("no-pip")
+assert found.read_text().endswith("echo uv\n") and os.access(found, os.X_OK)
+for listed, served, expected in (
+    (digest, packed + b"x", "doesn't match its recorded hash"),
+    ("1" * 64, packed, "Couldn't download uv"),
+):
+    try:
+        bootstrap("refused")
+    except RuntimeError as exc:
+        assert expected in str(exc) and "Install uv on PATH" in str(exc), exc
+    else:
+        raise AssertionError("An unexpected uv download should be refused")
+    assert not list((base / "refused/runtimes").iterdir())
+
+# Docker counts only if this account can use it.
+for failure, works in (
+    (None, True),
+    (subprocess.CalledProcessError(1, "docker"), False),
+    (subprocess.TimeoutExpired("docker", 3), False),
+):
+    with (
+        patch.object(worker.shutil, "which", return_value="/usr/bin/docker"),
+        patch.object(worker, "command", side_effect=failure, return_value="29.0"),
+    ):
+        assert worker.docker_works() is works
+with patch.object(worker.shutil, "which", return_value=None):
+    assert worker.docker_works() is False
+
 with (
     patch.object(native, "detect", return_value="13.0"),
     patch.object(native, "probe") as probe,
@@ -396,7 +494,8 @@ fixture(
 
 (base / "bin").mkdir()
 (base / "include").mkdir()
-(base / "include/cuda.h").touch()
+for header in ("cuda.h", "curand.h"):
+    (base / "include" / header).touch()
 for name, output in [("nvidia-smi", "0, Test, 123, 123, 0"), ("nvcc", "release 13.0")]:
     binary = base / "bin" / name
     binary.write_text("#!/bin/sh\necho '" + output + "'\n")

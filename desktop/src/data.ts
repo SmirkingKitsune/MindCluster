@@ -27,7 +27,6 @@ export type View =
   | "Cluster"
   | "Intelligence"
   | "Models"
-  | "Library"
   | "Card"
   | "Chat"
   | "Agents"
@@ -70,12 +69,15 @@ export type Preset = {
   node?: string;
   gpus?: number[];
   worker?: Worker;
-  card?: ModelCard;
+  // Models shows these: a type, a family, or a studio branch such as "audio/speak".
   family?: string;
+  // A model's page or Deploy, for a card or a built-in model.
   cardId?: string;
-  cardTab?: "Deployment";
-  downloads?: boolean;
-  // Library opens Add a model.
+  profile?: string;
+  // A model's page opens on this part of the diagram, or at its deployments.
+  part?: string;
+  deployments?: boolean;
+  // Models opens Add a model.
   add?: boolean;
   // A studio opens on this branch.
   branch?: string;
@@ -156,7 +158,11 @@ export const PROFILES: Record<
 };
 export const STATES: Record<string, [label: string, dot: string]> = {
   provisioning: ["Provisioning", "loading"],
+  // Its part of a split model is ready to load, and another machine's isn't yet.
+  waiting: ["Waiting", "loading"],
   updating: ["Updating", "loading"],
+  // Only from `shown`: the daemon says a part of a split model is updating.
+  loading: ["Loading", "loading"],
   starting: ["Starting", "loading"],
   ready: ["Ready", "ready"],
   draining: ["Draining", "idle"],
@@ -169,7 +175,14 @@ export const STATES: Record<string, [label: string, dot: string]> = {
 // The same states the daemon ignores when it reserves GPUs and ports.
 export const holds = (w: Worker) =>
   !["stopped", "failed", "staged"].includes(w.state);
+export const shown = (w: Worker): string =>
+  w.members && w.state === "updating" ? "loading" : w.state;
 export const short = (id = "") => id.slice(0, 8);
+// When a part of a split model fails, the others stop and only say which one it was.
+export const blames = (w: Worker) =>
+  /^(The part on|Another part) /.test(w.error ?? "");
+export const fellOn = (w: Worker) =>
+  (w.ran ? "It stopped on " : "It didn’t start on ") + short(w.node);
 export const size = (bytes: number) =>
   bytes === 0
     ? "0 bytes"

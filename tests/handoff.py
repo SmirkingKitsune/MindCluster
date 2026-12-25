@@ -137,3 +137,28 @@ wait(lambda: ready(leader, (follower,), leader), timeout=DELAY / 1000)
 assert first.ended is None, "the first turn ended before the leader restarted"
 second = Turn(leader, key, cid, "second")
 check(first, second)
+for n in (leader, follower):
+    n.stop()
+
+
+# 3. The next holder reads the last one's writes even when many other changes came
+# before them, whichever of the two leads.
+options["fake_delay_ms"] = 0
+leader, follower = sorted([Node(**options), Node(**options)], key=lambda n: n.id)
+follower.admin("pair", leader.admin("invite"))
+wait(lambda: ready(leader, (follower,), leader) and ready(follower, (leader,), leader))
+key = follower.key
+for one, other in ((follower, leader), (leader, follower)):
+    cid = one.call("/v1/conversations", {}, key=key)["id"]
+    wait(lambda: other.call("/v1/conversations/" + cid, key=key))
+    backlog(one)
+    for node, text in ((one, LONG), (other, "second")):
+        reply = node.call(
+            "/v1/responses",
+            {"model": "test-model", "conversation": cid, "input": text},
+            key=key,
+        )
+    tokens = reply["usage"]["input_tokens"]
+    assert tokens > len(LONG) / 4, (
+        f"the next turn missed the last one ({tokens} input tokens)"
+    )

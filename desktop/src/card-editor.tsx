@@ -1,7 +1,7 @@
 // A model card's settings, shared by Add a model and the card page. On the card
 // page every change saves as it's made: choices at once, text when you leave
 // the field. `typing` marks a keystroke that waits for `commit`.
-import { useState } from "react";
+import { useId, useState } from "react";
 import { type ModelCard } from "./data";
 import { Field } from "./ui";
 import {
@@ -9,9 +9,12 @@ import {
   defaultGguf,
   draftKinds,
   ggufName,
+  gigabytes,
   type BuiltinDraft,
   type HubInfo,
+  type Stored,
 } from "./lifecycle";
+import { ggufQuality } from "./flow-model";
 
 export type Patch = (changes: Partial<ModelCard>, typing?: boolean) => void;
 type Props = { card: ModelCard; patch: Patch; commit?: () => void };
@@ -38,12 +41,29 @@ export function WeightFields({
   patch,
   commit,
   info,
-}: Props & { info?: HubInfo }) {
+  stored = [],
+  best,
+}: Props & {
+  info?: HubInfo;
+  // The files on this machine.
+  stored?: Stored[];
+  // The GGUF file to suggest.
+  best?: string;
+}) {
   const gguf = info?.gguf ?? [];
   const parts = info?.gguf_parts ?? {};
   const ggufDrafts = info?.gguf_drafts ?? [];
-  const label = (file: string) =>
-    parts[file] ? `${ggufName(file)}, in ${parts[file]} files` : file;
+  const group = useId();
+  // The card's own file is listed even when the repository no longer has it.
+  const files =
+    card.gguf && !gguf.includes(card.gguf) ? [card.gguf, ...gguf] : gguf;
+  const here = (file: string) =>
+    stored.some(
+      (s) =>
+        s.repo === card.repo &&
+        s.revision === card.revision &&
+        s.selection?.gguf === file,
+    );
   return (
     <div className="stack">
       <div className="two">
@@ -99,54 +119,73 @@ export function WeightFields({
         )}
       </div>
       {card.quantization === "gguf" && (
-        <div className="two">
-          <Field label="GGUF file">
-            {gguf.length ? (
-              <select
-                className="in code"
-                value={card.gguf ?? ""}
-                onChange={(e) => patch({ gguf: e.target.value })}
-              >
-                {!card.gguf && <option value="">Choose a file</option>}
-                {card.gguf && !gguf.includes(card.gguf) && (
-                  <option value={card.gguf}>{card.gguf}</option>
-                )}
-                {gguf.map((file) => (
-                  <option key={file} value={file}>
-                    {label(file)}
-                  </option>
-                ))}
-              </select>
-            ) : (
+        <>
+          {gguf.length > 0 && (
+            <fieldset className="opts" aria-label="GGUF file">
+              {files.map((file) => (
+                <label className="opt" key={file}>
+                  <input
+                    type="radio"
+                    name={group}
+                    checked={card.gguf === file}
+                    onChange={() => patch({ gguf: file })}
+                  />
+                  <span className="opt-text">
+                    <span className="strong">
+                      {ggufQuality(file) || ggufName(file)}
+                      {file === best && <span className="tag">Best fit</span>}
+                    </span>
+                    <span className="muted wrap">
+                      {[
+                        ggufQuality(file) && ggufName(file),
+                        parts[file] && `in ${parts[file]} files`,
+                        here(file) && "downloaded",
+                        !gguf.includes(file) && "not in the repository",
+                      ]
+                        .filter(Boolean)
+                        .join(", ")}
+                    </span>
+                  </span>
+                  <span className="numeric">
+                    {gigabytes(info?.gguf_bytes?.[file])}
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+          )}
+          <div className="two">
+            {!gguf.length && (
+              <Field label="GGUF file">
+                <input
+                  className="in code"
+                  placeholder="model-Q4_K_M.gguf"
+                  value={card.gguf ?? ""}
+                  onChange={(e) => patch({ gguf: e.target.value.trim() }, true)}
+                  {...leave(commit)}
+                />
+              </Field>
+            )}
+            <Field label="Tokenizer repository">
               <input
                 className="in code"
-                placeholder="model-Q4_K_M.gguf"
-                value={card.gguf ?? ""}
-                onChange={(e) => patch({ gguf: e.target.value.trim() }, true)}
+                placeholder="owner/model"
+                value={card.tokenizer?.repo ?? ""}
+                onChange={(e) =>
+                  patch(
+                    {
+                      tokenizer: {
+                        revision: card.tokenizer?.revision ?? "main",
+                        repo: e.target.value.trim(),
+                      },
+                    },
+                    true,
+                  )
+                }
                 {...leave(commit)}
               />
-            )}
-          </Field>
-          <Field label="Tokenizer repository">
-            <input
-              className="in code"
-              placeholder="owner/model"
-              value={card.tokenizer?.repo ?? ""}
-              onChange={(e) =>
-                patch(
-                  {
-                    tokenizer: {
-                      revision: card.tokenizer?.revision ?? "main",
-                      repo: e.target.value.trim(),
-                    },
-                  },
-                  true,
-                )
-              }
-              {...leave(commit)}
-            />
-          </Field>
-        </div>
+            </Field>
+          </div>
+        </>
       )}
       {card.quantization === "gguf" && ggufDrafts.length > 0 && (
         <p className="muted">

@@ -4,10 +4,12 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <netinet/in.h>
 #include <openssl/evp.h>
 #include <poll.h>
 #include <regex>
 #include <spawn.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 // glibc 2.34 can close every descriptor from a number up in a spawned process.
@@ -60,6 +62,20 @@ bool share_memory(const J &hw, const J &a, const J &b) {
                 return true;
     return false;
 }
+// Whether a server could listen on this port now.
+bool bindable(int port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return true;
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(uint16_t(port));
+    bool free = port < 65536 && bind(fd, (sockaddr *)&address, sizeof address) == 0;
+    close(fd);
+    return free;
+}
 string benchmark_key(const J &w) {
     return sha(J{{"card", w.at("card")},
                  {"gpus", w.at("gpus")},
@@ -75,7 +91,7 @@ string benchmark_key(const J &w) {
 } // namespace
 // A helper job's file holds its request, which can include a worker's key, then its result.
 // The file is removed however the job ends.
-J Runtime::invoke(const string &cmd, J spec) {
+J Runtime::invoke(const string &cmd, J spec, const string &job) {
     auto input = c.dir / ("job-" + random_id());
     struct Remove {
         fs::path path;
@@ -98,7 +114,9 @@ J Runtime::invoke(const string &cmd, J spec) {
         {
             std::lock_guard k(kids_mu);
             kids.insert(pid);
-            if (exiting)
+            if (!job.empty())
+                helpers[job] = pid;
+            if (exiting || halted.contains(job))
                 kill(pid, SIGTERM);
         }
         // Wait without reaping first, so the pid cannot be reused while it is listed.
@@ -108,6 +126,7 @@ J Runtime::invoke(const string &cmd, J spec) {
         {
             std::lock_guard k(kids_mu);
             kids.erase(pid);
+            helpers.erase(job);
         }
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
         }
@@ -301,6 +320,31 @@ void Runtime::confirm_member(const string &id, const string &group) {
     if (workers.contains(id) && workers.at(id).value("group_id", "") == group)
         activity[id].group_ready = true;
 }
+// The helper of a job unwinds as it does when the daemon exits: a server it started is
+// stopped, and a partial download is kept. The caller holds `mu`.
+void Runtime::halt(const string &id, const string &state, const string &why) {
+    std::lock_guard k(kids_mu);
+    // Stopping takes a while, and by then the other parts of the model have stopped too.
+    if (state == "stopped" || !halted.contains(id))
+        halted[id] = {state, why};
+    if (auto helper = helpers.find(id); helper != helpers.end())
+        kill(helper->second, SIGTERM);
+}
+void Runtime::abandon(const string &id, const string &group, const string &why) {
+    std::lock_guard l(mu);
+    if (!workers.contains(id) || workers.at(id).value("group_id", "") != group)
+        return;
+    if (auto job = jobs.find(id); job != jobs.end()) {
+        if (job->second != "stop")
+            halt(id, "failed", why);
+        return;
+    }
+    if (workers.at(id)["state"] != "waiting")
+        return;
+    workers.at(id)["state"] = "failed";
+    workers.at(id)["error"] = why;
+    persist();
+}
 void Runtime::probe() {
     J view;
     {
@@ -334,6 +378,14 @@ void Runtime::probe() {
             return std::nullopt;
         return members.at(id).get<bool>();
     };
+    // Marks a worker whose process is gone. A part of a split model has its own reason, and
+    // was only loading until the first part was ready.
+    auto exited = [&](J &w, const string &fallback) {
+        string id = w.at("id"), why = reply.value("reasons", J::object()).value(id, "");
+        w["ran"] = w["state"] == "member" ? activity[id].group_ready : w["state"] != "starting";
+        w["state"] = "failed";
+        w["error"] = why.empty() ? fallback : why;
+    };
     try {
         require(reply.contains("hardware"), "No hardware sample");
         auto stats = reply.at("hardware");
@@ -366,7 +418,7 @@ void Runtime::probe() {
             if (w["state"] == "member" && alive(id) == false) {
                 std::lock_guard l(mu);
                 if (workers.contains(id) && workers.at(id)["state"] == "member")
-                    workers.at(id)["state"] = "failed";
+                    exited(workers.at(id), "SGLang exited");
             }
             continue;
         }
@@ -376,11 +428,11 @@ void Runtime::probe() {
         if (w.value("runtime", "") == "native") {
             if (alive(id) == false) {
                 std::lock_guard l(mu);
-                if (workers.contains(id) && workers.at(id)["state"] == state) {
-                    workers[id]["state"] = "failed";
-                    workers[id]["error"] =
-                        "Native process unavailable. Start or redeploy the worker.";
-                }
+                if (workers.contains(id) && workers.at(id)["state"] == state)
+                    exited(workers.at(id),
+                           w.contains("members")
+                               ? "SGLang exited"
+                               : "Native process unavailable. Start or redeploy the worker.");
                 continue;
             }
             // SGLang's /health queues a one-token generation. During a long
@@ -428,6 +480,8 @@ J Runtime::status() {
             {"workers", view},
             {"busy", !jobs.empty() || reserved_until > now()},
             {"gateway", true},
+            // The parts of a split model wait here until every machine can load its own.
+            {"joint_start", true},
             {"hardware_sample_at", sampled_at},
             {"inference_totals",
              {{"started_at", started_at},
@@ -435,15 +489,41 @@ J Runtime::status() {
               {"failures", failures},
               {"tokens", output_tokens},
               {"first_samples", first_samples},
-              {"first_total_ms", first_total}}}};
+              {"first_total_ms", first_total},
+              {"models", served}}}};
 }
 J Runtime::history() {
+    // The checkpoints downloaded here, by the names of their folders, and the ones in
+    // deployments, by the names they would have.
+    J stored = J::array();
+    std::error_code e;
+    for (auto &entry : fs::directory_iterator(c.dir / "models", e))
+        try {
+            for (auto &key : J::parse(read_file(entry.path() / "checkpoints.json")))
+                stored.push_back(key);
+        } catch (const std::exception &) {
+            // A built-in model, or a deployment from before this record.
+        }
+    for (auto &entry : fs::directory_iterator(c.dir / "hub", e))
+        if (fs::exists(entry.path() / "manifest.json", e))
+            stored.push_back(entry.path().filename().string());
     std::lock_guard l(mu);
-    return performance.report();
+    auto report = performance.report();
+    report["stored"] = stored;
+    return report;
 }
 J Runtime::plan(const J &peers, const J &request) {
     std::lock_guard l(mu);
     return performance.plan(peers, request);
+}
+J Runtime::card_plan(const J &peers, const J &request) {
+    J query = request;
+    query["peers"] = peers;
+    query["local"] = c.id;
+    auto plan = catalog("card-plan", query);
+    std::lock_guard l(mu);
+    performance.measured(plan, peers, request, c.id);
+    return plan;
 }
 void Runtime::observe(const J &worker, bool large, bool success, double elapsed, double first,
                       int output, int bytes, int input, int cached, int status) {
@@ -460,6 +540,24 @@ void Runtime::observe(const J &worker, bool large, bool success, double elapsed,
     }
     if (worker.value("fake", false))
         return;
+    auto &own = served[worker.at("id").get<string>()];
+    if (own.is_null())
+        own = {{"requests", 0},
+               {"failures", 0},
+               {"tokens", 0},
+               {"first_samples", 0},
+               {"first_total_ms", 0.}};
+    auto count = [&](const char *name, auto n) { own[name] = own[name].get<decltype(n)>() + n; };
+    count("requests", int64_t(1));
+    if (!success)
+        count("failures", int64_t(1));
+    else {
+        count("tokens", int64_t(output));
+        if (first >= 0) {
+            count("first_samples", int64_t(1));
+            count("first_total_ms", first);
+        }
+    }
     if (!success && worker.contains("card")) {
         auto &a = activity.at(worker.at("id").get<string>());
         if (worker.at("instance") == a.instance) {
@@ -634,14 +732,25 @@ J Runtime::change(J spec) {
     // request needs.
     J card;
     if (cmd == "deploy" && spec.value("profile", "") == "card") {
-        require(!spec.value("import", false) && spec.value("nodes", 1) == 1,
-                "Deploy a card from Hugging Face on a single peer");
+        require(!spec.value("import", false), "Deploy a card from Hugging Face");
         card = invoke("validate-card", spec.at("card"));
+        string family = card.at("family");
+        require(spec.value("nodes", 1) == 1 ||
+                    !(family == "omni" || family == "tts" || family == "asr" || family == "audio" ||
+                      family == "diffusion-media"),
+                "Voice, music, omni, image and video models run on one machine");
     }
     std::lock_guard l(mu);
     // Taking a worker out of service doesn't wait for another worker's job, which can
     // take hours while it downloads.
     bool beside = cmd == "abort" || ((cmd == "stop" || cmd == "drain") && !jobs.contains(id));
+    // The parts of a split model can be told to stop while they are being set up, because
+    // each one holds its machine until the slowest is done.
+    if (cmd == "stop" && jobs.contains(id) && workers.at(id).contains("members")) {
+        if (jobs.at(id) != "stop")
+            halt(id, "stopped", "");
+        return workers.at(id);
+    }
     require(jobs.empty() || beside, "Runtime job in progress", "busy", 409);
     string group = spec.value("group_id", "");
     if (reserved_until > now())
@@ -669,6 +778,14 @@ J Runtime::change(J spec) {
                 for (auto &other : w.value("gpus", J::array()))
                     require(g != other, "GPU reserved", "busy", 409);
             require(w.value("port", 0) != spec.value("port", 30000), "Port reserved", "busy", 409);
+        }
+        // SGLang's parts find each other at this port, and it takes the next few too.
+        string meet = spec.value("rendezvous", "");
+        if (auto colon = meet.rfind(':'); colon != string::npos) {
+            int first = std::stoi(meet.substr(colon + 1));
+            for (int port = first; port < first + 8; port++)
+                require(bindable(port), "Port " + std::to_string(port) + " is in use",
+                        "meeting_port", 409);
         }
         reservation = group;
         reserved_until = now() + 60000;
@@ -778,10 +895,14 @@ J Runtime::change(J spec) {
         require(!spec.contains("fake") && !spec.contains("external"), "Invalid deployment options");
     } else {
         require(!prev.empty(), "Unknown model");
+        // Every machine is ready to load its part of this split model.
+        if (cmd == "start" && prev["state"] == "waiting" && group == prev.value("group_id", ""))
+            cmd = "load";
         if (cmd == "start")
             require(prev["state"] == "stopped" || prev["state"] == "failed",
                     "Worker already running", "busy", 409);
-        require(cmd == "stop" || cmd == "start" || cmd == "rollback", "Invalid lifecycle action");
+        require(cmd == "stop" || cmd == "start" || cmd == "load" || cmd == "rollback",
+                "Invalid lifecycle action");
         spec = prev;
         spec["state"] = "updating";
         // A worker deployed before keys existed gets one when it next starts.
@@ -805,41 +926,67 @@ J Runtime::change(J spec) {
                 share_memory(hw, workers.at(other), prev))
                 sample.before = -1;
     auto &a = activity[id];
-    bool unloaded = prev.empty() || prev["state"] == "stopped" || prev["state"] == "failed";
+    bool unloaded = prev.empty() || prev["state"] == "stopped" || prev["state"] == "failed" ||
+                    prev["state"] == "waiting";
+    bool launches = cmd == "deploy" || cmd == "start" || cmd == "load";
     int free = Performance::available(hw, spec);
-    if (unloaded && (cmd == "deploy" || cmd == "start")) {
+    if (unloaded && launches) {
         int need = performance.required(Performance::identity(hw, spec));
         require(!need || free < 0 || free >= need, "Insufficient memory for this deployment",
                 "insufficient_memory", 409);
     }
     a = Activity{};
-    if (unloaded && (cmd == "deploy" || cmd == "start")) {
+    if (unloaded && launches) {
         a.before = free;
         a.launched = now();
     }
     missed_health.erase(id);
     spec.erase("error");
+    spec.erase("ran");
     workers[id] = spec;
     persist();
-    jobs.insert(id);
+    jobs[id] = cmd;
     // The checks above need a measurement. Without one the helper makes an estimate, once
     // the worker this replaces has stopped and the checkpoint's size is known.
-    bool first = (cmd == "deploy" || cmd == "start") &&
-                 !performance.required(Performance::identity(hw, spec));
+    bool first = launches && !performance.required(Performance::identity(hw, spec));
+    // Other machines go by the state of this part, so a failure can't bring back the
+    // stopped deployment it was replacing.
+    bool part = spec.value("nodes", 1) > 1 && launches;
     // A finished helper for this worker has left the lock, so replacing it joins at once.
-    tasks[id] = std::jthread([this, spec, cmd, id, prev, first] {
+    tasks[id] = std::jthread([this, spec, cmd, id, prev, first, part] {
         J result;
         try {
             J job = spec;
             if (first)
                 job["first_launch"] = true;
-            result = invoke(cmd, std::move(job));
+            result = invoke(cmd, std::move(job), id);
         } catch (const std::exception &e) {
-            result = prev.empty() ? spec : prev;
+            bool own = prev.empty() || part;
+            result = own ? spec : prev;
             result["error"] = e.what();
-            result["state"] = prev.empty() ? "failed" : prev.value("state", "failed");
+            result["state"] = own ? "failed" : prev.value("state", "failed");
         }
-        std::lock_guard g(mu);
+        std::unique_lock g(mu);
+        auto told = [&] {
+            std::lock_guard k(kids_mu);
+            return halted.contains(id);
+        };
+        if (told()) {
+            // It may have finished before it heard, with its server running.
+            g.unlock();
+            try {
+                invoke("stop", result);
+            } catch (const std::exception &) {
+            }
+            g.lock();
+            std::lock_guard k(kids_mu);
+            auto [state, why] = halted.at(id);
+            halted.erase(id);
+            result = spec;
+            result["state"] = state;
+            if (!why.empty())
+                result["error"] = why;
+        }
         workers[id] = result;
         activity[id].last = now();
         if (result.contains("error"))

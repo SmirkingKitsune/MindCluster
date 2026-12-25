@@ -9,12 +9,17 @@ the server has no such option, so the same check is added to every app uvicorn
 serves in this process. Either way, paths under /health, /ready, /liveness and
 /metrics stay open, so the daemon's probes need no key, and neither does the
 liveness check SGLang Diffusion makes on itself before its warmup.
+
+The server runs in a child process. See keep() for why.
 """
 
+import ctypes
 import hmac
 import os
 import runpy
+import signal
 import sys
+import time
 
 OPEN = ("/health", "/ready", "/liveness", "/metrics")
 
@@ -61,6 +66,120 @@ def install(key):
     uvicorn.config.Config.load = guarded
 
 
+def children():
+    """The process IDs and command lines of this process's children."""
+    found = []
+    for name in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{name}/stat", "rb") as stat:
+                parent = int(stat.read().rsplit(b")", 1)[1].split()[1])
+            if parent == os.getpid():
+                with open(f"/proc/{name}/cmdline", "rb") as command:
+                    found.append((int(name), command.read()))
+        except OSError:
+            pass
+    return found
+
+
+def end_children(patience=5):
+    """Ends every process the server left behind, and waits until they are gone.
+
+    Python's resource trackers exit by themselves once the others have, after
+    removing the shared memory those left. They get a few seconds for that."""
+    deadline = time.monotonic() + patience
+    while True:
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            return
+        for pid, command in children():
+            if (
+                b"multiprocessing.resource_tracker" not in command
+                or time.monotonic() > deadline
+            ):
+                os.kill(pid, signal.SIGKILL)
+        time.sleep(0.05)
+
+
+def memory_kills():
+    """How many processes Linux has ended because memory ran out: those of this
+    server's systemd unit if it says, or else the whole machine's."""
+    sources = ["/proc/vmstat"]
+    try:
+        with open("/proc/self/cgroup") as groups:
+            for line in groups:
+                if line.startswith("0::"):
+                    unit = line[3:].strip()
+                    sources.insert(0, f"/sys/fs/cgroup{unit}/memory.events")
+    except OSError:
+        pass
+    for source in sources:
+        try:
+            with open(source) as counts:
+                for line in counts:
+                    name, _, count = line.partition(" ")
+                    if name == "oom_kill":
+                        return int(count)
+        except (OSError, ValueError):
+            continue
+    return 0
+
+
+def record(code, starved):
+    """Notes in the server's log how it ended, if it didn't exit by itself.
+    native.last_error() reads this line."""
+    if code >= 0 and not starved:
+        return
+    how = signal.Signals(-code).name if code < 0 else f"code {code}"
+    when = time.strftime("%Y-%m-%d %H:%M:%S")
+    memory = ", out of memory" if starved else ""
+    print(f"[{when}] MindCluster: server ended ({how}){memory}", file=sys.stderr)
+
+
+def keep():
+    """Runs the rest of this program in a child process, and returns only there.
+
+    SGLang's schedulers are processes of their own, and one that is still starting
+    doesn't notice that its server has ended. The process that adopts orphans, such
+    as the user's systemd, then becomes its parent. A scheduler that fails sends its
+    parent SIGQUIT, and systemd ends the whole desktop session when it gets that.
+    So this process adopts them, ignores the signal, and ends them once the server
+    has exited. They don't keep their GPU memory either."""
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    if prctl(36, 1, 0, 0, 0):  # PR_SET_CHILD_SUBREAPER
+        problem = os.strerror(ctypes.get_errno())
+        sys.exit(f"Can't look after the server's processes: {problem}")
+    keeper, before = os.getpid(), memory_kills()
+    passed_on = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, (*passed_on, signal.SIGQUIT))
+    server = os.fork()
+    if not server:
+        # The server ends with this process, even if that is killed.
+        prctl(1, int(signal.SIGKILL), 0, 0, 0)  # PR_SET_PDEATHSIG
+        if os.getppid() != keeper:
+            os._exit(1)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        return
+    signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+    for number in passed_on:
+        signal.signal(number, lambda number, frame: os.kill(server, number))
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    while True:
+        # The server's number stays its own until it is reaped, so a signal passed
+        # on can't reach another process.
+        ended = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT).si_pid
+        if ended == server:
+            break
+        os.waitpid(ended, 0)
+    for number in passed_on:
+        signal.signal(number, signal.SIG_IGN)
+    code = os.waitstatus_to_exitcode(os.waitpid(server, 0)[1])
+    end_children()
+    record(code, memory_kills() > before)
+    sys.exit(code if code >= 0 else 128 - code)
+
+
 def main(argv):
     if len(argv) < 2 or argv[0] not in ("api-key", "guard"):
         sys.exit(__doc__)
@@ -87,4 +206,7 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    # In a container this is the first process, and the others end with it.
+    if os.getpid() != 1:
+        keep()
     main(sys.argv[1:])

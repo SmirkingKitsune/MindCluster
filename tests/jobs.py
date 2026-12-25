@@ -136,6 +136,37 @@ sleeper = pulling.read_text().strip()
 node.stop()
 wait(lambda: not Path(f"/proc/{sleeper}").exists(), timeout=8)
 
+# A split model's parts can be stopped while they download, on every machine. The real
+# helper stops the download it is running.
+pulling.unlink()
+lead, second = Node(), Node()
+second.admin("pair", lead.admin("invite"))
+seen = lambda: lead.admin("status")["peers"]
+wait(lambda: all(seen()[n.id]["hardware"].get("gpus") for n in (lead, second)))
+shared = dict(
+    profile="qwen3",
+    runtime="docker",
+    image="lmsysorg/sglang@sha256:" + "a" * 64,
+    revision="b" * 40,
+    gpus=[0],
+    port=port(),
+    id="split",
+    members=[lead.id, second.id],
+)
+lead.admin("group", dict(shared, action="deploy"))
+parts = lambda: [
+    n.admin("status")["peers"][n.id]["workers"]["split"] for n in (lead, second)
+]
+wait(lambda: pulling.exists() and pulling.read_text().strip())
+sleeper = pulling.read_text().strip()
+assert {p["state"] for p in parts()} == {"provisioning"}
+lead.admin("group", dict(shared, action="stop"))
+wait(lambda: {p["state"] for p in parts()} == {"stopped"})
+assert not any("error" in p for p in parts()), parts()
+wait(lambda: not Path(f"/proc/{sleeper}").exists(), timeout=8)
+lead.stop()
+second.stop()
+
 # A launch learns the memory it uses from the drop in free memory on its GPUs.
 # Stopping a worker that shares them during the launch frees memory there, so that
 # launch's reading is discarded. A stop on other GPUs leaves it alone.

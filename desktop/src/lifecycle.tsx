@@ -11,6 +11,7 @@ import {
   type ModelCard,
   type Worker,
 } from "./data";
+import type { Layout } from "./flow-model";
 
 export type Selection = {
   repo: string;
@@ -26,6 +27,8 @@ export type Stored = {
   revision: string;
   bytes: number;
   selection?: Selection;
+  // When a deployment last took these files, in ms.
+  used?: number;
 };
 export type Starter = Pick<
   ModelCard,
@@ -37,6 +40,8 @@ export type Catalog = {
   cache: Record<string, boolean>;
   cached_bytes?: Record<string, number>;
   downloads: Stored[];
+  // What each card's own files hold, by card ID, once it's known.
+  layouts?: Record<string, Layout>;
   examples: Starter[];
   authenticated: boolean;
 };
@@ -69,6 +74,10 @@ export type HubInfo = {
   gguf_parts?: Record<string, number>;
   // Drafts kept as GGUF files for llama.cpp, which SGLang 1.0 can't load.
   gguf_drafts?: { file: string; algorithm: string; parts: number }[];
+  // Vision encoders for llama.cpp, which SGLang doesn't load.
+  gguf_projectors?: { file: string; bytes: number }[];
+  // The size of each file in `gguf`, all its parts counted.
+  gguf_bytes?: Record<string, number>;
   downloads?: number;
   likes?: number;
   library?: string;
@@ -136,11 +145,12 @@ const DRAFT_KINDS: Record<string, string> = {
   EAGLE3: "EAGLE-3",
 };
 
+export const draftKind = (algorithm = "") =>
+  DRAFT_KINDS[algorithm] ?? algorithm;
+
 /** The kinds of draft among GGUF drafts, in words: "DFlash and MTP". */
 export function draftKinds(drafts: { algorithm: string }[]) {
-  const kinds = [
-    ...new Set(drafts.map((d) => DRAFT_KINDS[d.algorithm] ?? d.algorithm)),
-  ];
+  const kinds = [...new Set(drafts.map((d) => draftKind(d.algorithm)))];
   return kinds.length > 1
     ? `${kinds.slice(0, -1).join(", ")} and ${kinds[kinds.length - 1]}`
     : (kinds[0] ?? "");
@@ -363,99 +373,11 @@ export function lifeOf(
     deployments,
     serving: online.filter((w) => w.state === "ready"),
     starting: online.filter((w) =>
-      ["provisioning", "starting", "member"].includes(w.state),
+      ["provisioning", "waiting", "starting", "member"].includes(w.state),
     ),
     failed: online.filter((w) => ["failed", "unhealthy"].includes(w.state)),
     job,
   };
-}
-
-export const stageWords = (aux: boolean) =>
-  aux ? ["Pinned", "Attached", "Serving"] : ["Pinned", "Downloaded", "Serving"];
-
-/** How far each stage is, from 0 to 1. A download in progress fills part of one. */
-export function stages(life: Life): number[] {
-  const job = life.job;
-  const partial =
-    job && job.total > 0 && [...ACTIVE, ...PARTIAL].includes(job.state)
-      ? Math.min(0.97, job.bytes / job.total)
-      : 0;
-  const own = life.parts.filter((p) => p.own);
-  const pins = own.filter((p) => isPinned(p.revision)).length;
-  return [
-    life.pinned ? 1 : own.length > 1 ? pins / own.length : 0,
-    life.aux ? (life.attachedTo.length ? 1 : 0) : life.downloaded ? 1 : partial,
-    life.serving.length ? 1 : 0,
-  ];
-}
-
-/** The library's one-line summary of a card. */
-export function summary(life: Life, card: ModelCard): string {
-  const job = life.job;
-  if (life.broken.length)
-    return "Missing " + life.broken.map((p) => p.missing).join(", ");
-  if (life.serving.length)
-    return life.aux
-      ? "Loaded by " + unique(life.serving.map((w) => w.id)).join(", ")
-      : "Serving as " + unique(life.serving.map((w) => w.id)).join(", ");
-  if (life.failed.length)
-    return "Failed on " + plural(life.failed.length, "peer");
-  if (life.starting.length) return "Starting";
-  if (job && ACTIVE.includes(job.state))
-    return job.total
-      ? `${JOB_WORDS[job.state]} ${Math.floor((100 * job.bytes) / job.total)}%`
-      : JOB_WORDS[job.state];
-  if (job && PARTIAL.includes(job.state)) return JOB_WORDS[job.state];
-  if (life.aux) {
-    const where = life.attachedTo.length
-      ? "Attached to " + life.attachedTo.map((c) => c.name).join(", ")
-      : life.pinned
-        ? "Pinned, not attached"
-        : "Not pinned";
-    return life.downloaded ? where + ", downloaded" : where;
-  }
-  if (life.downloaded) return "Downloaded";
-  if (life.pinned) return "Pinned";
-  if (!isPinned(card.revision)) return "Follows " + card.revision;
-  const roles = [...new Set(life.unpinned.map((p) => p.role))];
-  return roles.join(" and ") + " not pinned";
-}
-
-const unique = (items: string[]) => [...new Set(items)];
-
-/** The three-stage track. Large on a card page, small in a library row. */
-export function Track({
-  life,
-  size = "sm",
-}: {
-  life: Life;
-  size?: "sm" | "lg";
-}) {
-  const words = stageWords(life.aux);
-  const fill = stages(life);
-  return (
-    <ol
-      className={"track track-" + size}
-      aria-label={words
-        .map(
-          (w, i) =>
-            w +
-            (fill[i] >= 1 ? ": yes" : fill[i] > 0 ? ": in progress" : ": no"),
-        )
-        .join(", ")}
-    >
-      {words.map((word, i) => (
-        <li
-          key={word}
-          className={fill[i] >= 1 ? "done" : fill[i] > 0 ? "part" : ""}
-          style={{ ["--fill" as string]: fill[i] }}
-        >
-          <i />
-          {size === "lg" && <span>{word}</span>}
-        </li>
-      ))}
-    </ol>
-  );
 }
 
 /** A family guessed from what the Hub says about a repository, with the reason. */

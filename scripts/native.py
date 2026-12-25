@@ -4,6 +4,8 @@ import base64
 import contextlib
 import ctypes
 import hashlib
+import importlib.util
+import io
 import json
 import os
 import platform
@@ -15,10 +17,17 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
+import zipfile
 from pathlib import Path
 
 VERSION = "1.0.0"
 UV_VERSION = "0.13.15"
+# The SHA-256 of that release's wheel on PyPI for each processor, for a Python without pip.
+UV_WHEELS = {
+    "aarch64": "90cdd39dec3db716a6cfcc3b90747c380c47ec5b5996f3c68df472f58ec34e77",
+    "x86_64": "58264a947daa2a6da71cd7d63542c0cb3369e70aec905fa13d936d7c67c93b28",
+}
 REPOSITORY = "https://github.com/sgl-project/sglang.git"
 RELEASES = {"1.0.0": "168f85b3a1d85935da845cef2dd7fdd777329db1"}
 # Each SGLang release resolves its dependencies against the package index as it stood
@@ -161,6 +170,32 @@ def run(args, env, step, timeout=3600):
     return completed.stdout.strip()
 
 
+def fetch_uv(target):
+    """Put uv in target/bin without pip, which Debian and Ubuntu leave out of Python."""
+    advice = "Install uv on PATH or make python3 -m pip available."
+    digest = UV_WHEELS.get(platform.machine())
+    if not digest:
+        raise RuntimeError(f"No uv download is known for this processor. {advice}")
+    try:
+        index = f"https://pypi.org/pypi/uv/{UV_VERSION}/json"
+        with urllib.request.urlopen(index, timeout=30) as reply:
+            files = json.load(reply)["urls"]
+        url = next(f["url"] for f in files if f["digests"]["sha256"] == digest)
+        with urllib.request.urlopen(url, timeout=60) as reply:
+            wheel = reply.read()
+    except (OSError, ValueError, KeyError, StopIteration) as exc:
+        raise RuntimeError(f"Couldn't download uv from PyPI. {advice}") from exc
+    if hashlib.sha256(wheel).hexdigest() != digest:
+        raise RuntimeError(f"The uv download doesn't match its recorded hash. {advice}")
+    program = zipfile.ZipFile(io.BytesIO(wheel)).read(
+        f"uv-{UV_VERSION}.data/scripts/uv"
+    )
+    path = target / "bin/uv"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(program)
+    path.chmod(0o755)
+
+
 def find_uv(base, env):
     installed = shutil.which("uv")
     if installed:
@@ -171,21 +206,24 @@ def find_uv(base, env):
         tools.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=tools.parent) as temp:
             target = Path(temp) / "tool"
-            run(
-                [
-                    sys.executable,
-                    "-m",
-                    "pip",
-                    "install",
-                    "--only-binary=:all:",
-                    "--no-deps",
-                    "--target",
-                    target,
-                    f"uv=={UV_VERSION}",
-                ],
-                env,
-                "uv bootstrap (install uv on PATH or make python3 -m pip available)",
-            )
+            if importlib.util.find_spec("pip"):
+                run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pip",
+                        "install",
+                        "--only-binary=:all:",
+                        "--no-deps",
+                        "--target",
+                        target,
+                        f"uv=={UV_VERSION}",
+                    ],
+                    env,
+                    "uv bootstrap (install uv on PATH or make python3 -m pip available)",
+                )
+            else:
+                fetch_uv(target)
             target.rename(tools)
     return str(uv)
 
@@ -199,6 +237,12 @@ def detect(env):
     if not (root / "include/cuda.h").exists() or not (root / "bin/nvcc").exists():
         raise RuntimeError(
             "CUDA Toolkit missing. Set CUDA_HOME to the toolkit containing nvcc and cuda.h."
+        )
+    # SGLang compiles its sampling against this on the first request, and the server
+    # exits without it. The compiler's own package leaves it out.
+    if not (root / "include/curand.h").exists():
+        raise RuntimeError(
+            "CUDA Toolkit incomplete: curand.h is missing. Install the full CUDA 13 toolkit."
         )
     env["CUDA_HOME"] = str(root)
     env["PATH"] = str(root / "bin") + os.pathsep + env["PATH"]
@@ -481,11 +525,26 @@ def prepare(base, spec):
                 raise
 
 
-def prepare_kernels(base, spec):
-    """Compile the GB10 MoE kernel before loading GPT-OSS into unified RAM."""
+def compile_jobs(limit):
+    """How many kernels to compile at once. FlashInfer otherwise runs one job for each
+    processor core, and a job for its MoE kernel takes about 6.5 GB. On a DGX Spark
+    that is more than all its memory, which the model's weights share."""
+    try:
+        found = re.search(
+            r"^MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M
+        )
+    except OSError:
+        found = None
+    room = int(found[1]) // (8 << 20) if found else 1
+    return str(max(1, min(limit, room)))
+
+
+def prepare_kernels(base, spec, experts=False):
+    """Compile the GB10 MoE kernel before loading a model that uses it into unified
+    RAM: GPT-OSS, or a card with 4-bit `experts`. It takes about 10 minutes."""
     info = spec["environment"]
     if (
-        spec["profile"] != "gpt-oss"
+        not (experts or spec["profile"] == "gpt-oss")
         or info["arch"] != "aarch64"
         or info["version"] != "1.0.0"
     ):
@@ -499,7 +558,7 @@ def prepare_kernels(base, spec):
         CUDA_VISIBLE_DEVICES=",".join(map(str, spec["gpus"])),
         VIRTUAL_ENV=str(root),
         PATH=str(root / "bin") + os.pathsep + env["PATH"],
-        MAX_JOBS="4",
+        MAX_JOBS=compile_jobs(4),
     )
     # Importing SGLang moves FlashInfer's cache into SGLang's own, unless
     # FLASHINFER_WORKSPACE_BASE is set. The server imports it before FlashInfer, so
@@ -517,7 +576,7 @@ if torch.cuda.get_device_capability() == (12, 1):
 """,
         ],
         env,
-        "GPT-OSS FlashInfer preparation",
+        "MoE kernel preparation",
     )
 
 
@@ -560,8 +619,90 @@ def harmony_vocab(folder):
     return directory
 
 
-def last_error(folder):
-    """Prefer the scheduler error over a generic supervisor exit message."""
+def meeting_network(spec):
+    """Settings that keep a split model's traffic on the network its parts meet on.
+
+    SGLang's control messages go through Gloo, which otherwise takes the address this
+    machine's own name resolves to. That can be a VPN's, or 127.0.1.1, which no other
+    machine reaches. NCCL otherwise takes the first interface it finds."""
+    host = spec["rendezvous"].rsplit(":", 1)[0]
+    try:
+        # Connecting a datagram socket sends nothing. It picks the route.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect((host, 9))
+            address = probe.getsockname()[0]
+        listed = subprocess.run(
+            ["ip", "-json", "-4", "address"],
+            check=True,
+            capture_output=True,
+            timeout=10,
+        ).stdout
+        name = next(
+            link["ifname"]
+            for link in json.loads(listed)
+            if any(a.get("local") == address for a in link.get("addr_info", []))
+        )
+    except (OSError, ValueError, StopIteration, subprocess.SubprocessError):
+        return {}
+    if address.startswith("127."):
+        return {}
+    chosen = {
+        "GLOO_SOCKET_IFNAME": name,
+        "NCCL_SOCKET_IFNAME": "=" + name,
+        "NCCL_SOCKET_FAMILY": "AF_INET",
+    }
+    # What the daemon's own environment says comes first.
+    return {key: os.environ.get(key) or value for key, value in chosen.items()}
+
+
+# What Gloo and NCCL say when the process at the other end is gone. Their other errors
+# are about this machine or the network.
+LOST = re.compile(r"gloo/transport.* by peer|remote process exited")
+
+
+def exit_reason(spec, folder, started=True):
+    """Why one part of a split model exited: its own error, or that another part went
+    first. That one says why itself, and the app looks for this wording."""
+    reason = last_error(folder, final=not started)
+    if not LOST.search(reason):
+        return reason
+    others = [m for i, m in enumerate(spec["members"]) if i != spec.get("rank", 0)]
+    which = "The part on " + others[0][:8] if len(others) == 1 else "Another part"
+    return which + (" stopped." if started else " didn’t start.")
+
+
+# What serve.py writes when a server didn't exit by itself.
+ENDED = re.compile(
+    r"\[([-\d]{10} [:\d]{8})\] MindCluster: server ended \((.+?)\)(, out of memory)?$"
+)
+# How SGLang and SGLang-Omni report that a signal ended one of their processes.
+DIED = re.compile(r"\b(?:exit code:?|with code|terminated with) -(\d+)\b")
+# SGLang ends itself with SIGKILL when one of its processes has failed.
+FAILED = re.compile(r"sigquit", re.I)
+# The last line of a traceback, such as "torch.OutOfMemoryError: CUDA out of memory", or
+# what a C++ library says before it aborts.
+RAISED = re.compile(r"[A-Za-z_][\w.]*(?:Error|Exception)(?:: .*)?$|what\(\): +\S")
+STAMP = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
+# An error written longer than this many seconds before the end didn't cause it.
+STALE = 120
+CRASHES = {"SIGABRT", "SIGBUS", "SIGFPE", "SIGILL", "SIGSEGV", "SIGSYS", "SIGTRAP"}
+
+
+def seconds(stamp):
+    return time.mktime(time.strptime(stamp, "%Y-%m-%d %H:%M:%S"))
+
+
+def signal_name(number):
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return f"signal {number}"
+
+
+def last_error(folder, final=True):
+    """Why a server exited, from its log. Running out of memory comes first, then the
+    error SGLang gave, then the signal that ended it. Without any of these, the last
+    line can say what was wrong with a launch, if `final` is set."""
     try:
         with server_log(folder).open("rb") as f:
             f.seek(max(0, f.seek(0, os.SEEK_END) - 16384))
@@ -569,29 +710,49 @@ def last_error(folder):
     except OSError:
         return ""
     lines = [line.strip() for line in lines if line.strip()]
-    for line in reversed(lines):
-        if line.startswith(
-            (
-                "ValueError:",
-                "RuntimeError:",
-                "torch.OutOfMemoryError:",
-                "torch.distributed.DistStoreError:",
-            )
-        ):
-            return line[:400]
-    return lines[-1][:400] if lines else ""
+    error = lost = ended = starved = ""
+    stamp = raised = over = None
+    for line in lines:
+        if found := ENDED.match(line):
+            over, ended, starved = seconds(found[1]), found[2], found[3]
+            continue
+        if found := STAMP.match(line):
+            stamp = seconds(found[1])
+        if found := DIED.search(line):
+            lost = signal_name(int(found[1]))
+        elif RAISED.match(line) and "see the error messages above" not in line:
+            error, raised = line.removeprefix("what():").strip(), stamp
+    # After Linux ends one process of a systemd unit, systemd stops the others.
+    if starved and (not error or ended.startswith("SIG") or lost == "SIGKILL"):
+        return "The system ran out of memory, so Linux ended SGLang."
+    if error and not (over and raised and over - raised > STALE):
+        return error[:400]
+    if not lost and ended.startswith("SIG") and not any(map(FAILED.search, lines)):
+        lost = ended
+    if lost in CRASHES:
+        return f"SGLang crashed ({lost})."
+    if lost:
+        return f"Another program ended SGLang ({lost})."
+    lines = [line for line in lines if not ENDED.match(line)]
+    return lines[-1][:400] if final and lines else ""
+
+
+def process_state(pid):
+    """What /proc says about a process, from its state on, or None without one."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+    except (ProcessLookupError, FileNotFoundError):
+        return None
+
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
 def identity(pid):
-    try:
-        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        if fields[0] != "Z" and int(fields[2]) == pid and int(fields[3]) == pid:
-            return [
-                Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-                fields[19],
-            ]
-    except (ProcessLookupError, FileNotFoundError):
-        pass
+    fields = process_state(pid)
+    if fields and fields[0] != b"Z" and int(fields[2]) == pid and int(fields[3]) == pid:
+        return [boot_id(), fields[19].decode()]
     return None
 
 
@@ -611,8 +772,9 @@ def stop(folder):
             if not running(folder):
                 break
             try:
-                # SGLang's supervisor drains requests and stops its own children.
-                # Terminating its detokenizer first triggers crash handling.
+                # serve.py passes this on to SGLang's supervisor, which drains
+                # requests and stops its own children. Terminating its detokenizer
+                # first triggers crash handling.
                 if sig == signal.SIGTERM:
                     os.kill(pid, sig)
                 else:
@@ -624,7 +786,44 @@ def stop(folder):
                 time.sleep(0.1)
         if running(folder):
             raise RuntimeError("Native process did not exit")
+    if record.is_file():
+        end_session(json.loads(record.read_text()))
     record.unlink(missing_ok=True)
+
+
+def survivors(info):
+    """The processes left in a worker's session after its first one has exited.
+
+    Linux gives that process's number to no other while they remain. If a different
+    process has it now, they are gone, and its session isn't the worker's."""
+    pid, token = info["pid"], info.get("identity")
+    if not token or token[0] != boot_id():
+        return []
+    first = process_state(pid)
+    if first and first[19].decode() != token[1]:
+        return []
+    found = []
+    for name in filter(str.isdigit, os.listdir("/proc")):
+        fields = process_state(name)
+        if fields and fields[0] != b"Z" and int(fields[3]) == pid:
+            found.append(int(name))
+    return found
+
+
+def end_session(info, limit=5):
+    """End what a server left running when it exited.
+
+    serve.py does this itself. A server that an earlier version started, or whose
+    serve.py was killed, can leave a scheduler that holds GPU memory. If it was still
+    starting, it signals its parent when it fails, and by then that is the user's
+    systemd, which ends the desktop session."""
+    deadline = time.monotonic() + limit
+    while survivors(info):
+        if time.monotonic() > deadline:
+            raise RuntimeError("Native process did not exit")
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(info["pid"], signal.SIGKILL)
+        time.sleep(0.05)
 
 
 LORA_ATTENTION = {"q_proj", "k_proj", "v_proj"}
@@ -720,7 +919,7 @@ def scoped(folder, command, env):
     ]
 
 
-def spawn(spec, folder, args):
+def spawn(spec, folder, args, shared=False):
     stopped()
     if running(folder):
         raise RuntimeError("Native worker already running")
@@ -737,6 +936,8 @@ def spawn(spec, folder, args):
         or platform.machine() != spec["environment"]["arch"]
     ):
         raise RuntimeError("Host CUDA or architecture changed. Redeploy the worker.")
+    # The server compiles any kernel it lacks while it starts, with the weights loaded.
+    env.setdefault("MAX_JOBS", compile_jobs(2 if shared else os.cpu_count() or 1))
     if spec.get("profile") == "gpt-oss":
         env["TIKTOKEN_ENCODINGS_BASE"] = str(harmony_vocab(folder))
         if platform.machine() == "aarch64":
@@ -756,6 +957,8 @@ def spawn(spec, folder, args):
         VIRTUAL_ENV=str(root),
         PATH=str(root / "bin") + os.pathsep + env["PATH"],
     )
+    if spec.get("nodes", 1) > 1:
+        env.update(meeting_network(spec))
     # Each launch starts a fresh log.
     server_log(folder).write_bytes(b"")
     command = [root / "bin/python", "-I", "-m", "sglang.launch_server"]

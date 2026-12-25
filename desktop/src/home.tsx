@@ -311,7 +311,7 @@ export function Home({ go, workers }: Pick<App, "go" | "workers">) {
                                 <button
                                   type="button"
                                   className="home-destination"
-                                  onClick={() => go("Library", { family: key })}
+                                  onClick={() => go("Models", { family: key })}
                                 >
                                   Model cards <ArrowUpRight size={15} />
                                 </button>

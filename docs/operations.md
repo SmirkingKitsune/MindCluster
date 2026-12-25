@@ -41,7 +41,7 @@ For local administration, set `MINDCLUSTER_HOME` or pass `--data` to the CLI. Th
 
 The desktop app starts the daemon when it opens, and the daemon keeps running when the window closes, but nothing starts it again after a restart. To run it as a systemd user service instead, turn on **Settings → Start at boot**. The app writes `~/.config/systemd/user/mindclusterd.service` for the default data folder, or `mindclusterd-` and 8 hex digits for any other, enables it, and hands the running daemon over to it. If your account lingers, the service starts when the computer boots, before anyone logs in. Otherwise it starts when you log in. Run `loginctl enable-linger` to let it start at boot. With the service on, the app starts the daemon through systemd, and **Save and restart** restarts the service. Turning the setting off stops the service and removes the unit, and the app starts the daemon again. Deployed models keep running through either switch. A reboot still stops native workers, and the daemon marks them failed until you start them again.
 
-The service doesn't inherit the desktop session's environment. When you turn the setting on, the app copies its `PATH`, its `HF_`, `NCCL_`, `CUDA_`, `UV_` and `PIP_` variables, `LD_LIBRARY_PATH` and its proxy settings to `service.env` in the data folder, with mode 600. That includes a copy of `HF_TOKEN`. Edit that file to change them, then run `systemctl --user restart mindclusterd`. The file stays when you turn the setting off. The daemon's errors go to `desktop-daemon.log` in the data folder, as they do when the app starts it, and its other output goes to `journalctl --user -u mindclusterd`.
+The service doesn't inherit the desktop session's environment. When you turn the setting on, the app copies its `PATH`, its `HF_`, `NCCL_`, `GLOO_`, `CUDA_`, `UV_` and `PIP_` variables, `LD_LIBRARY_PATH` and its proxy settings to `service.env` in the data folder, with mode 600. That includes a copy of `HF_TOKEN`. Edit that file to change them, then run `systemctl --user restart mindclusterd`. The file stays when you turn the setting off. The daemon's errors go to `desktop-daemon.log` in the data folder, as they do when the app starts it, and its other output goes to `journalctl --user -u mindclusterd`.
 
 Under the service, each native worker runs in a systemd scope of its own, named `mindcluster-worker-` followed by its folder name. `systemctl --user list-units 'mindcluster-worker-*'` lists them. Stopping or restarting the service leaves them running. The daemon asks for scopes when `MC_SYSTEMD_SCOPE=user` is in its environment. If systemd can't create one, the worker runs in the service's own group, and `KillMode=process` still leaves it running when the service stops.
 
@@ -142,7 +142,7 @@ Limits replicate to every peer with the key, but each daemon counts only the req
 
 ## Serving models
 
-Use **Models → Deploy model**, or provide equivalent JSON to the local CLI.
+Open a model under **Models** and choose **Deploy**, or provide equivalent JSON to the local CLI.
 
 ```sh
 mindcluster worker '{"action":"deploy","profile":"qwen3","id":"qwen3","gpus":[0],"port":30000}'
@@ -163,9 +163,13 @@ mindcluster worker '{"action":"deploy","id":"qwen3-small","profile":"qwen3-small
 mindcluster status
 ```
 
-Wait for `ready` before sending requests. A new environment can take several minutes to download dependencies and compile GPU kernels. After startup, the daemon tolerates one missed HTTP health reply from a ready worker. Two consecutive missed replies mark it unhealthy. A failed process check or an explicit failing HTTP status takes it out of rotation immediately.
+Wait for `ready` before sending requests. A new environment can take several minutes to download dependencies and compile GPU kernels. A model's first start on a machine may take up to 45 minutes before it counts as failed. Later starts get 15. After startup, the daemon tolerates one missed HTTP health reply from a ready worker. Two consecutive missed replies mark it unhealthy. A failed process check or an explicit failing HTTP status takes it out of rotation immediately.
 
-Native is the default for new deployments. The helper looks for `uv` on PATH. If missing, it uses `python3 -m pip` to put uv 0.13.15 under the daemon's private `runtimes` directory. Install either uv or pip on each host. No global Python environment is modified. **Settings → Diagnostics** lists compiler and toolkit issues for each online peer.
+When a native server exits, its worker shows why: that the system ran out of memory, the error SGLang gave, or the signal that ended it. A crash is shown as `SGLang crashed (SIGSEGV)`, and a server ended from outside MindCluster as `Another program ended SGLang (SIGKILL)`. `models/ID/server.log` in the data directory has the rest.
+
+Before it starts a model, the helper checks every file against its SHA-256. It checks up to eight files at once, using at most half the processor cores, and one at a time on a spinning disk. On a DGX Spark, 167 GB takes about 40 seconds.
+
+Native is the default for new deployments. The helper looks for `uv` on PATH. If missing, it uses `python3 -m pip` to put uv 0.13.15 under the daemon's private `runtimes` directory. Debian and Ubuntu leave pip out of Python, so without pip it downloads the same release from PyPI and checks it against a stored SHA-256. No global Python environment is modified. Install the full CUDA 13 toolkit, not only its compiler: SGLang compiles its sampling code on the first request, which needs `curand.h`, and the helper refuses to deploy without that file. **Settings → Diagnostics** lists compiler and toolkit issues for each online peer.
 
 Each peer selects an environment by architecture, CUDA toolkit version, managed CPython 3.12, SGLang release and install method. The default is SGLang 1.0.0. Staging includes a Responses handler import, version and Python header checks, and a PyTorch GPU visibility check with the selected GPU indices. A failed candidate never receives a ready marker. A successful candidate records package versions in `requirements.txt` and deployment details in `ready.json`. Keep runtime directories in place because their interpreters use absolute paths.
 
@@ -179,7 +183,7 @@ Which packages an install gets:
 
 A prerelease is installed only when a requirement names one, or when a package has no other release. `ready.json`, and the worker's `environment` in status, show the `lock`, the lock file's `lock_sha256`, the `resolved_before`, the packages `left_out` and the `extras` that applied. A peer reuses an environment only if it was installed under the same ones. It replaces an older environment, including one installed from an earlier edition of the lock, at its next deployment, which downloads the packages that changed. The helper uses uv from PATH when there is one. Give every peer the same uv version, or none.
 
-| Deploy model → Installation | CLI value | Behavior |
+| Deploy → More settings → Installation | CLI value | Behavior |
 | --- | --- | --- |
 | Automatic | `auto` | Reuse a validated environment, then prefer a wheel. Try source when uv specifically reports an incompatible or missing SGLang wheel. |
 | Wheel only | `wheel` | Require a binary SGLang distribution. |
@@ -195,7 +199,7 @@ Set `revision` to a full Hugging Face commit for reproducible weights. For gated
 
 ### Optional Docker runtime
 
-Select Docker under **Deploy model → Runtime settings** or set `"runtime":"docker"`. Existing image-based deployments continue to select Docker. Only this path requires Docker Engine and NVIDIA Container Toolkit. The helper resolves image tags to digests. Supply an explicit `image` of the form `lmsysorg/sglang@sha256:…` for reproducibility. Both runtimes use a lower memory fraction on ARM64. Verify actual available memory before loading large checkpoints.
+Select Docker under **Deploy → More settings** or set `"runtime":"docker"`. Existing image-based deployments continue to select Docker. Only this path requires Docker Engine and NVIDIA Container Toolkit. The helper resolves image tags to digests. Supply an explicit `image` of the form `lmsysorg/sglang@sha256:…` for reproducibility. Both runtimes use a lower memory fraction on ARM64. Verify actual available memory before loading large checkpoints.
 
 Submission queues a job. Watch `peers[peer_id].workers[alias].state` and the worker's `error` field. A request can be submitted once rank zero is ready. External servers must expose `/health` and `/v1/responses`. MindCluster only schedules loaded replicas. It does not download arbitrary model names requested by clients.
 
@@ -203,17 +207,33 @@ Submission queues a job. Watch `peers[peer_id].workers[alias].state` and the wor
 
 - To copy weights from another peer, use `mindcluster --timeout 7200000 transfer '{"node":"SOURCE_ID","id":"qwen3"}'` on the destination. Deploy with the same alias and profile plus `"import":true`. The source sends raw bytes, up to 64 MiB per request, and the destination writes them as they arrive. A source running an older version sends base64 chunks of 768 KiB instead, which carry a third more data and are much slower. If a transfer stops partway, the bytes received are kept, and running it again continues from the local file length. Every file is verified against the source manifest at the end. Preserve or move a corrupted partial directory before retrying.
 - To upgrade, submit `worker` with `action` set to `drain`, wait for `active` to reach zero, then deploy the same alias with the new pins. The helper keeps one previous deployment and attempts restoration on launch failure. After successful automatic restoration, the previous worker returns to service with its original environment and a description of the failed upgrade in `error`. Check both `state` and `sglang_version`. Use `mindcluster worker '{"action":"rollback","id":"qwen3-small"}'` to swap the current and previous deployments.
-- Use `stop` to end the native process group or remove the container while retaining the model and runtime. Use `start` to launch it again. Docker manages restarts of active containers. Check `staging`, `previous` and the worker error after an interrupted install. Preserve these directories until recovery is confirmed.
+- Use `stop` to end the native worker with every process it started, or remove the container, while retaining the model and runtime. Use `start` to launch it again. Docker manages restarts of active containers. Check `staging`, `previous` and the worker error after an interrupted install. Preserve these directories until recovery is confirmed.
 - A peer runs one deployment, start or rollback at a time. Another one returns HTTP 409 until it finishes. While it runs, you can still drain or stop the peer's other workers, and a group can release its reservation. A worker stopped while a launch on the same GPUs is in progress frees memory there, so that launch doesn't learn its memory needs from that run.
 - A GPU runs one model at a time. Stop its model before starting another there.
 - On a DGX Spark, where the GPU shares the system's memory, a speech recognition model's attention cache holds 40,960 tokens, and each engine of a voice, music or omni model holds 65,536. Without a limit SGLang-Omni takes most of the free memory. Requests that don't fit wait for others to finish: MiniMax Music 3 makes three full-length songs at a time. Models that size their own cache keep doing so. Restart a model started by MindCluster 0.4.0 or earlier to apply the limit.
-- The first time a model starts on a DGX Spark, nothing has measured the memory it needs. MindCluster estimates it as the size of the weights plus 15% (at least 2 GiB), and 16 GiB for its cache and the rest of the system (32 GiB for a voice, music or omni model, which runs more stages), and holds the model back when that much isn't free. When at least 75% of the memory is free, only weights that can't fit hold it back. Later starts use what was measured.
+- **Requests at once** in Deploy (`"tuning":{"preset":"latency","concurrency":4}` on the CLI) changes that for voice, music, speech recognition and omni models. It sets how many requests the engine takes, and on a DGX Spark it sizes the cache for that many of the longest request the model allows, so fewer requests take less memory. Most requests are shorter, so the cache can be larger than they need. Models that set their own request limit don't offer it. The **Memory efficiency** goal uses a quarter of the usual number.
+- The first time a model starts on a DGX Spark, nothing has measured the memory it needs. MindCluster estimates it as the size of the weights it loads plus 15% (at least 2 GiB), and 16 GiB for its cache and the rest of the system (32 GiB for a voice, music or omni model, which runs more stages), and holds the model back when that much isn't free. When at least 75% of the memory is free, only weights that can't fit hold it back. Later starts use what was measured. Deploy shows the same answer before you launch.
 - Stopping or restarting the daemon ends a deployment in progress, including its downloads, installs and builds, and the worker reports why. Deploy again to continue. Downloaded weights are kept, and a partial file resumes. A download that drops mid-file resumes automatically while each attempt makes progress.
 - To upgrade the daemon, stop it, snapshot the entire data directory, replace the binaries and helper files together, and restart. `mindcluster update` replaces them together (see [Updates](#updates)). Restore the snapshot only with the corresponding daemon build. Do not run duplicate instances of an identity.
 
-### Experimental distributed model
+### Splitting a model across machines
 
-Use the same model revision, native SGLang release and install method across compatible hosts. Docker groups require a shared image digest instead. Peers must have matching GPU types, equal GPU counts assigned per host, and an unrestricted private interconnect for SGLang's native distributed runtime. The first member is rank zero. Use its reachable host and a free TCP port for rendezvous. This SGLang transport runs separately from the authenticated management mesh.
+A model too big for one machine can run on two or more, each holding an equal share. In Deploy, turn on **Split the model across** under the map. When no single machine will do, Deploy turns it on by itself. Splitting is experimental and has these limits:
+
+- The machines need the same architecture and kind of GPU, and each uses the same GPU numbers, all of them free. They also need a private network between them that lets every port through, because SGLang's own traffic runs outside MindCluster's authenticated connection. That traffic stays on the network of the meeting address, and tensors use RDMA between the machines where NCCL finds it.
+- Every machine needs a MindCluster version that starts split models together (0.5.1 or later). Update any that Deploy names.
+- Voice, music, speech recognition, omni, image and video models run on one machine. Other library models and the built-in ones can be split.
+- Each machine downloads its own copy of the whole model. The model, its tokenizer, draft and adapters all use exact commits. Deploy pins them for you. For a built-in model, enter the commit under **More settings**.
+
+The figures in Deploy are for one machine, the one with the least room.
+
+Each machine first installs SGLang, downloads the model and checks it. One that's done shows `waiting` until the others are too, and holds its GPU meanwhile. Then all of them load at once. The first machine shows `ready` and takes the requests, and the others show `member`.
+
+- If a machine can't get its part ready or load it, the others stop too and say which one it was. Fix the cause and choose **Deploy again**. What was downloaded is used again, so loading starts sooner.
+- **Stop** works at any point. While the model is running, it waits for active requests to finish.
+- When a running part fails, or its machine can't be reached for 15 seconds, the other parts drain and stop. Nothing restarts a split model by itself. Deploy it again once every machine is back.
+
+From the command line, pass a document like this to `mindcluster group -`. For a library model, use `"profile": "card"`, the `card` that `mindcluster plan` returns, and its `settings` as `tuning`. Leave `revision` out.
 
 ```json
 {
@@ -225,14 +245,13 @@ Use the same model revision, native SGLang release and install method across com
   "install": "wheel",
   "sglang_version": "1.0.0",
   "revision": "REPLACE_WITH_40_HEX_DIGITS",
-  "rendezvous": "rank-zero.lan:50000",
   "gpus": [0],
   "pp": 1,
   "port": 30000
 }
 ```
 
-Pass the edited document to `mindcluster group -`. Each host grants a short preparation reservation. SGLang owns its GPU collectives and device setup. The helper sets the tensor-parallel width to total GPUs divided by pipeline stages. There is no forced Gloo fallback. The scheduler excludes groups with a missing rank. After a sustained member failure surviving ranks drain and stop. Once all members are healthy, resubmit the deployment to recover. Stop a healthy group with `action: "stop"`, the same ordered members and alias. CPU simulations cover allocation and failure handling. Real NCCL operation requires hardware qualification.
+The first member is rank zero. The machines meet at its address, on the first free port from 28000, 28010 and so on, and SGLang uses the seven ports after it as well. Add `"rendezvous": "rank-zero.lan:50000"`, or **Meeting address** under More settings, to choose another address, for example on a faster network. Each native machine finds the interface it reaches that address through and sets `GLOO_SOCKET_IFNAME`, `NCCL_SOCKET_IFNAME` and `NCCL_SOCKET_FAMILY` for SGLang. If the daemon's environment has any of these, its value is used instead. `pp` is the number of pipeline stages, and the tensor-parallel width is the total number of GPUs divided by it. Docker needs an image given by its digest. Stop with `action: "stop"` and the same `id` and `members`.
 
 ### Two-host NCCL check
 
@@ -257,7 +276,7 @@ python3 tests/nccl_pair.py user@peer --local-if eth0 --remote-if eth0 --transpor
 python3 tests/nccl_pair.py user@peer --local-if eth0 --remote-if eth0 --transport IB
 ```
 
-Start with `Auto` to let NCCL choose the transport and GID. The test pins only the IPv4 bootstrap interfaces in this mode. Check both logs for `Using network IB` and the selected GID before relying on RDMA. Use `Socket` for a TCP baseline and `IB` to require RDMA. To reproduce the bootstrap choice for native workers, set `NCCL_SOCKET_IFNAME='=eth0'` and `NCCL_SOCKET_FAMILY=AF_INET` in each daemon's launch environment, substituting that host's interface. Leave GID selection automatic when it works.
+Start with `Auto` to let NCCL choose the transport and GID. The test pins only the IPv4 bootstrap interfaces in this mode. Check both logs for `Using network IB` and the selected GID before relying on RDMA. Use `Socket` for a TCP baseline and `IB` to require RDMA. A split model picks this interface by itself, from its meeting address. To choose another for native workers, set `NCCL_SOCKET_IFNAME='=eth0'` and `NCCL_SOCKET_FAMILY=AF_INET` in each daemon's launch environment, substituting that host's interface. Leave GID selection automatic when it works.
 
 Use `--identity /path/to/key` for a non-default SSH identity. The runner transfers the binary and NCCL library to a private temporary directory and sends the NCCL bootstrap ID through SSH. The payload uses the requested NCCL transport. For matching adapter names on both hosts, `--hca` accepts a comma-separated list. Pass `--gid-index` only when both hosts have a known matching RoCE GID index. The runner sets a two-minute timeout per process and saves separate rank logs under `build/nccl-test`.
 
@@ -340,8 +359,8 @@ Use two idle, paired GPUs and the same native runtime, model commit, token pool 
 
 1. Start the small validation profile on the first peer only. Wait for `ready`.
 2. Deploy the same alias and revision on the other peer. Wait for both to be ready. Check the per-peer request counts in the results to verify that both replicas served the burst.
-3. Stop both replicas and wait for both stops to finish. Use the distributed deployment example with `profile` set to `qwen3-small`, the small model revision, a new alias and `pp` set to 1. The two GPUs form a tensor-parallel group. Expect `ready` on rank zero and `member` on rank one.
-4. Stop the group and repeat with a new alias, a free rendezvous port and `pp` set to 2. This forms a two-stage pipeline. Verify the worker's local `/server_info` fields `tp_size`, `pp_size` and `nnodes` before each run. Capture `NCCL_DEBUG=INFO` with `NCCL_DEBUG_SUBSYS=INIT,NET` and a separate `NCCL_DEBUG_FILE` per process to check transport selection.
+3. Stop both replicas and wait for both stops to finish. Use the [example for splitting a model](#splitting-a-model-across-machines) with `profile` set to `qwen3-small`, the small model revision, a new alias and `pp` set to 1. The two GPUs form a tensor-parallel group. Expect `ready` on rank zero and `member` on rank one.
+4. Stop the group and repeat with a new alias and `pp` set to 2. This forms a two-stage pipeline. Verify the worker's local `/server_info` fields `tp_size`, `pp_size` and `nnodes` before each run. Capture `NCCL_DEBUG=INFO` with `NCCL_DEBUG_SUBSYS=INIT,NET` and a separate `NCCL_DEBUG_FILE` per process to check transport selection.
 
 Run the following from the first peer after each setup, substituting the current alias, output file, peer SSH name and common bootstrap interface. Set `MINDCLUSTER_HOME` and put the local CLI on PATH. The script needs Python 3 on both peers and a verified SSH host key. For a non-default key add `--identity /path/to/key`.
 
@@ -363,7 +382,13 @@ the hash-checked Harmony vocabulary from the pinned tokenizer for offline use.
 Existing GGUF files are outside the deployment.
 
 On native ARM64 with SGLang 1.0.0, deployment prepares the SM121 FlashInfer MoE
-kernel before loading the model. Allow several minutes for a cold compile.
+kernel before loading the model. Model cards with 4-bit experts use the same kernel
+and get the same preparation: NVFP4 ones, and DeepSeek V4, GPT-OSS and Bailing V3 as
+their makers publish them. Allow several minutes for a cold compile. Each compile
+job takes about 6.5 GB, so at most four run at once, or fewer when less memory is
+free. Kernels compiled during startup, with the weights loaded, use at most two jobs
+where the GPU shares the system's memory. Set `MAX_JOBS` in the daemon's environment
+to choose the number yourself for those.
 Use the same CUDA toolkit path and cache directories on subsequent launches.
 The kernel goes where SGLang loads it from: `~/.cache/sglang/.cache/flashinfer`,
 or under the folder `FLASHINFER_WORKSPACE_BASE` names if the daemon's

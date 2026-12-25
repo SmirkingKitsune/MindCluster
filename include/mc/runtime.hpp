@@ -9,6 +9,7 @@ struct Runtime {
     J status();
     J history();
     J plan(const J &peers, const J &request);
+    J card_plan(const J &peers, const J &request);
     void observe(const J &worker, bool large, bool success, double elapsed, double first = -1,
                  int output = 0, int bytes = 0, int input = 0, int cached = -1, int status = 0);
     J manage(J);
@@ -22,6 +23,9 @@ struct Runtime {
     void transfer(const Client &, const string &);
     void probe();
     void confirm_member(const string &id, const string &group);
+    // Gives up on this machine's part of a split model that isn't running yet, because
+    // another machine can't run its own.
+    void abandon(const string &id, const string &group, const string &why);
     // Leave room for foreground work even when several peers target the same host.
     static int admission_limit(int capacity, bool extraction) {
         return extraction && capacity > 1 ? capacity / 2 : capacity;
@@ -48,18 +52,25 @@ struct Runtime {
     int64_t sampled_at = 0, started_at = now();
     int64_t requests = 0, failures = 0, output_tokens = 0, first_samples = 0;
     double first_total = 0;
+    // The same counts for each worker since this daemon started.
+    J served = J::object();
     std::set<string> missed_health;
     string reservation;
     int64_t reserved_until = 0;
     // Lifecycle helpers by worker. A deploy, start or rollback runs alone. A stop or
     // drain of another worker may run beside it.
     std::map<string, std::jthread> tasks;
-    std::set<string> jobs; // workers whose helper is running now
+    std::map<string, string> jobs; // workers whose helper is running now, and its action
     std::mutex download_mu;
     string active_download;
     std::jthread download_task;
     std::mutex kids_mu;
     std::set<pid_t> kids; // helper processes running now
+    // The helper of each lifecycle job, and the jobs told to stop: the state each worker
+    // is left in, and why.
+    std::map<string, pid_t> helpers;
+    std::map<string, std::pair<string, string>> halted;
+    void halt(const string &id, const string &state, const string &why);
     // The long-lived helper that answers the monitor's checks. Only the monitor thread
     // uses it, and the helper stops when that thread exits.
     struct Monitor {
@@ -69,7 +80,7 @@ struct Runtime {
     } helper;
     J ask_monitor(const J &request, int timeout_ms);
     void close_monitor(bool force);
-    J invoke(const string &, J);
+    J invoke(const string &, J, const string &job = {});
     J change(J);
     void persist();
 };

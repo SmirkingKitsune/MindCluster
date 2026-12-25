@@ -513,7 +513,8 @@ assert "doesn't match SHA256SUMS" in refused(script, "verify", str(sums_path))
 
 
 # The version before last can't go while a program still runs from it.
-sleeper = previous / "resources/bin/sleeper"
+# Its name stays "sleep", because some systems' coreutils is one program that goes by it.
+sleeper = previous / "resources/bin/sleep"
 shutil.copy2(shutil.which("sleep"), sleeper)
 busy = subprocess.Popen([sleeper, "60"])
 try:

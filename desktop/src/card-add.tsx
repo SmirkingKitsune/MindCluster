@@ -1,14 +1,24 @@
 // Add a model: find a repository on Hugging Face (or paste one, or start from a
 // tested card), check what it is, and make its card.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ArrowLeft, Search } from "lucide-react";
-import { call, plural, reason, type ModelCard } from "./data";
+import {
+  ArrowLeft,
+  CircleCheck,
+  LoaderCircle,
+  Search,
+  TriangleAlert,
+} from "lucide-react";
+import { call, omniFamily, plural, reason, type ModelCard } from "./data";
+import { Flow, pictureOf, useLayout } from "./flow";
+import { ggufQuality, kindOf, type Block } from "./flow-model";
+import { memory } from "./memory-bar";
+import { PartPanel } from "./part-panel";
+import { needs, spotName, usePlan } from "./placement";
 import { Button, Field, Working } from "./ui";
 import {
   FAMILY_SHORT,
   auxiliary,
   baseModels,
-  builtinName,
   compact,
   defaultGguf,
   gigabytes,
@@ -16,19 +26,15 @@ import {
   inputs,
   inspectRepo,
   isPinned,
+  lifeOf,
   relative,
   shortRevision,
+  unloadable,
+  useJobs,
   type Catalog,
   type HubInfo,
   type Starter,
 } from "./lifecycle";
-import {
-  DraftFields,
-  FolderField,
-  MediaFields,
-  WeightFields,
-} from "./card-editor";
-
 type Hit = {
   repo: string;
   task?: string;
@@ -119,10 +125,6 @@ function defaultFolder(family: string, info?: HubInfo) {
   }
   return undefined;
 }
-// "Draft in…" becomes "draft in…"; "MTP" and "DSpark" keep their capitals.
-const lowerFirst = (s: string) =>
-  /^[A-Z][a-z]/.test(s) ? s[0].toLowerCase() + s.slice(1) : s;
-
 export function AddModel({
   catalog,
   family,
@@ -215,22 +217,19 @@ export function AddModel({
         ),
     );
   return (
-    <div className="page library add">
-      <header className="library-head">
-        <div className="stack tight grow">
-          <Button variant="ghost" className="library-back" onClick={back}>
-            <ArrowLeft size={15} />
-            Model library
-          </Button>
-          <h1 className="display">Add a model</h1>
-          <p className="muted">
-            Search Hugging Face, paste a repository, or start from a tested
-            card.
-          </p>
-        </div>
+    <div className="page mc add">
+      <header className="stack">
+        <Button variant="ghost" className="mc-back" onClick={back}>
+          <ArrowLeft size={15} />
+          Models
+        </Button>
+        <h1 className="display">Add a model</h1>
+        <p className="muted">
+          Search Hugging Face, paste a repository, or start from a tested card.
+        </p>
       </header>
       <form className="add-search" onSubmit={search} role="search">
-        <label className="library-search add-search-field">
+        <label className="mc-search add-search-field">
           <Search size={16} aria-hidden="true" />
           <input
             aria-label="Search Hugging Face"
@@ -427,7 +426,7 @@ function identifier(name: string, taken: Set<string>) {
 
 function Review({
   choice,
-  catalog,
+  catalog: listed,
   back,
   backLabel,
   created,
@@ -438,7 +437,7 @@ function Review({
   backLabel: string;
   created: (card: ModelCard) => void;
 }) {
-  const taken = new Set(catalog.cards.map((c) => c.id));
+  const taken = new Set(listed.cards.map((c) => c.id));
   const [repo, setRepo] = useState(choice.repo);
   const [typed, typeRepo] = useState(choice.repo);
   const [info, setInfo] = useState<HubInfo>();
@@ -447,7 +446,10 @@ function Review({
   const [formError, setFormError] = useState("");
   const [saveError, setSaveError] = useState("");
   const [saving, setSaving] = useState(false);
+  // In the library, though its download couldn't start.
+  const [added, setAdded] = useState<ModelCard>();
   const [pin, setPin] = useState(true);
+  const [part, pick] = useState("main");
   // Fields the person changed are kept when the repository's details arrive.
   const touched = useRef(new Set<string>()).current;
   const starter = choice.starter;
@@ -547,42 +549,166 @@ function Review({
         ? "Enter the tokenizer repository."
         : "";
   const branch = !isPinned(card.revision);
-  const adapterFolders = info?.adapter_folders ?? [];
-  const draftFolders = info?.model_folders ?? [];
-  // A repository SGLang can't load as the card's family.
-  const unloadable =
-    card.family === "lora" && info && !adapterFolders.length
-      ? `${repo} has no adapter_config.json, so SGLang can’t load it as a LoRA adapter. SGLang loads PEFT adapters: an adapter_config.json beside the adapter’s weights. Weights meant to be merged into a model with the repository’s own scripts won’t load.`
-      : "";
-  const builtin =
-    card.family === "llm" && card.quantization !== "gguf"
-      ? info?.drafts?.[0]
-      : undefined;
+  const aux = auxiliary(card.family);
+  const { jobs } = useJobs();
+  // The card as it would be saved.
+  const next: ModelCard = {
+    ...card,
+    name: card.name.trim(),
+    revision: pin && branch && info ? info.revision : card.revision,
+  };
+  if (next.family === "draft") next.algorithm ??= "EAGLE3";
+  const problem = unloadable(next, info);
+  const catalog = useLayout(info && !incomplete ? next : undefined, listed)!;
+  const layout = catalog.layouts?.[next.id];
+  // What it downloads: its own files, not the drafts and adapters of other cards.
+  const bytes =
+    (layout?.parts.reduce((n, p) => n + (p.bytes ?? 0), 0) ||
+      (next.gguf ? info?.gguf_bytes?.[next.gguf] : info?.bytes)) ??
+    0;
+  const life = lifeOf(next, catalog, []);
+  const shape = pictureOf(next, catalog, life, {
+    bytes,
+    edit: true,
+    state: life.downloaded ? "have" : "get",
+  });
+  const blocks = [
+    shape.main,
+    ...shape.enc,
+    ...shape.dec,
+    ...shape.strips,
+    ...shape.pair,
+  ];
+  const block: Block =
+    blocks.find((b) => b.id === part) ??
+    (part === "host" && aux
+      ? { id: "host", label: "Attach to a model", from: [] }
+      : shape.main);
 
-  async function add() {
+  const attached = [...(next.adapters ?? []), next.draft].filter(Boolean);
+  const {
+    plan,
+    pending,
+    error: planError,
+  } = usePlan(
+    info && !aux && !incomplete && !problem
+      ? {
+          card: {
+            ...next,
+            parts: Object.fromEntries(
+              listed.cards
+                .filter((c) => attached.includes(c.id))
+                .map((c) => [c.id, c]),
+            ),
+          },
+          alias: next.id,
+          preset: "latency",
+          runtime: "native",
+          install: "auto",
+          sglang_version: omniFamily(card.family) ? "0.3.0" : "1.0.0",
+        }
+      : undefined,
+  );
+  const spots = (plan?.candidates ?? []).filter((c) => !c.errors.length);
+  const roomiest = [...spots].sort((a, b) => b.available - a.available)[0];
+  // The largest quantized file that leaves room for everything else it needs. The
+  // estimate grows with the file by a little more than its size.
+  const limit =
+    roomiest && roomiest.loaded + (roomiest.available - needs(roomiest)) / 1.15;
+  const size = (file: string) => info?.gguf_bytes?.[file] ?? 0;
+  const best = (info?.gguf ?? [])
+    .filter((f) => /^I?Q/.test(ggufQuality(f)) && size(f) > 0)
+    .filter((f) => limit !== undefined && size(f) <= limit)
+    .sort((a, b) => size(b) - size(a))[0];
+
+  const free = jobs?.free ?? 0;
+  const cramped = !!jobs && bytes > free;
+  const elsewhere = !!jobs?.active;
+  const fetchable = isPinned(next.revision) && !life.downloaded;
+  const verdict = (): { tone: string; title: string; text: string } => {
+    const disk = !jobs
+      ? ""
+      : life.downloaded
+        ? "Its files are already on this machine."
+        : cramped
+          ? `This machine has ${gigabytes(free)} of disk space free, which is too little for ${gigabytes(bytes)}.`
+          : elsewhere
+            ? "Another download is running. You can start this one from its page afterwards."
+            : `Downloads to this machine, which has ${gigabytes(free)} free.`;
+    if (incomplete)
+      return { tone: "maybe", title: incomplete, text: "Then you can add it." };
+    if (problem)
+      return { tone: "bad", title: "SGLang can’t load it", text: problem };
+    if (aux)
+      return {
+        tone: "ok",
+        title: "Attach it to a text model after adding it",
+        text: disk,
+      };
+    if (planError)
+      return {
+        tone: "maybe",
+        title: "Couldn’t estimate its memory",
+        text: planError,
+      };
+    if (!plan || pending)
+      return {
+        tone: "wait",
+        title: "Checking where it fits",
+        text: "Reading the model’s files and each machine’s free memory.",
+      };
+    const to = plan.recommendation;
+    if (to)
+      return {
+        tone: to.fits === "yes" ? "ok" : "maybe",
+        title: `${to.fits === "yes" ? "Fits" : "May fit"} on ${spotName(to)} with ${memory(needs(to))}, ${to.measured ? "measured" : "an estimate"}`,
+        text: disk,
+      };
+    if (roomiest)
+      return {
+        tone: "bad",
+        title: "Too big for the memory that’s free now",
+        text: `It needs about ${memory(needs(roomiest))}, and ${memory(roomiest.available)} is free on ${spotName(roomiest)}. ${disk}`,
+      };
+    const busy = plan.candidates[0];
+    return {
+      tone: "maybe",
+      title: busy ? "No GPU is free for it now" : "No machine has a GPU for it",
+      text: `${busy ? `It needs about ${memory(needs(busy))}. ` : ""}${disk}`,
+    };
+  };
+  const now = verdict();
+
+  async function add(download: boolean) {
     setSaving(true);
     setSaveError("");
     try {
-      let next: ModelCard = { ...card, name: card.name.trim() };
-      if (pin && branch && info) next.revision = info.revision;
+      let saved = next;
       if (
         pin &&
-        next.quantization === "gguf" &&
-        next.tokenizer?.repo &&
-        !isPinned(next.tokenizer.revision)
+        saved.quantization === "gguf" &&
+        saved.tokenizer?.repo &&
+        !isPinned(saved.tokenizer.revision)
       ) {
         const t = await inspectRepo(
-          next.tokenizer.repo,
-          next.tokenizer.revision,
+          saved.tokenizer.repo,
+          saved.tokenizer.revision,
         );
-        next = {
-          ...next,
-          tokenizer: { ...next.tokenizer, revision: t.revision },
+        saved = {
+          ...saved,
+          tokenizer: { ...saved.tokenizer, revision: t.revision },
         };
       }
-      if (next.family === "draft") next.algorithm ??= "EAGLE3";
-      await call("cards", { action: "save", id: next.id, card: next });
-      created(next);
+      await call("cards", { action: "save", id: saved.id, card: saved });
+      if (download) {
+        setAdded(saved);
+        await call("cards", {
+          action: "start-download",
+          id: saved.id,
+          card: saved,
+        });
+      }
+      created(saved);
     } catch (e) {
       setSaveError(reason(e));
     } finally {
@@ -590,7 +716,6 @@ function Review({
     }
   }
 
-  const [owner, ...rest] = repo.split("/");
   const facts: [string, string][] = info
     ? [
         ["Task", words(info.task) || "Not listed"],
@@ -634,28 +759,36 @@ function Review({
     : [];
   const bases = baseModels(info?.tags).filter((b) => b !== repo);
 
+  const blocked = !!idProblem || !!incomplete || !!problem || saving || !!added;
+  const Icon =
+    now.tone === "ok"
+      ? CircleCheck
+      : now.tone === "wait"
+        ? LoaderCircle
+        : TriangleAlert;
   return (
-    <div className="page library add">
-      <header className="library-head">
-        <div className="stack tight grow">
-          <Button variant="ghost" className="library-back" onClick={back}>
-            <ArrowLeft size={15} />
-            {backLabel}
-          </Button>
-          {repo ? (
-            <h1 className="display wrap add-repo">
-              <span className="muted">{owner}/</span>
-              {rest.join("/")}
-            </h1>
-          ) : (
-            <h1 className="display">New card</h1>
-          )}
-          {starter && (
-            <p className="muted">
-              A tested card, pinned to commit {shortRevision(starter.revision)}.
-            </p>
-          )}
-        </div>
+    <div
+      className={"page mc add" + (repo && !looking ? " deploy" : "")}
+      data-type={kindOf(card.family)}
+    >
+      <header className="stack">
+        <Button variant="ghost" className="mc-back" onClick={back}>
+          <ArrowLeft size={15} />
+          {backLabel}
+        </Button>
+        <h1 className="display wrap">
+          {card.name.trim() || repo || "New card"}
+        </h1>
+        {repo && (
+          <p className="muted wrap mc-sub">
+            <span className="code">{repo}</span>
+            {starter
+              ? `, a tested card pinned to commit ${shortRevision(starter.revision)}`
+              : info?.gated
+                ? ", gated: accept its terms on Hugging Face"
+                : ""}
+          </p>
+        )}
       </header>
 
       {!choice.repo && (
@@ -670,7 +803,7 @@ function Review({
             if (found) setRepo(found);
           }}
         >
-          <label className="library-search add-search-field">
+          <label className="mc-search add-search-field">
             <input
               aria-label="Hugging Face repository"
               placeholder="owner/model"
@@ -706,213 +839,236 @@ function Review({
         </div>
       )}
 
-      {info && (
-        <dl className="card-facts add-facts">
-          {facts.map(([label, value]) => (
-            <div key={label}>
-              <dt>{label}</dt>
-              <dd className="wrap">{value}</dd>
-            </div>
-          ))}
-          {bases.length > 0 && (
-            <div>
-              <dt>Based on</dt>
-              <dd className="code wrap">{bases.join(", ")}</dd>
-            </div>
-          )}
-        </dl>
-      )}
-
       {repo && !looking && (
-        <fieldset className="add-form" disabled={saving}>
-          <div className="add-row">
-            <Field label="Family">
-              <select
-                className="in"
-                value={card.family}
-                onChange={(e) =>
-                  patch({
-                    family: e.target.value,
-                    quantization: "auto",
-                    implementation: "auto",
-                    folder: defaultFolder(e.target.value, info),
-                    builtin_draft: undefined,
-                  })
+        <>
+          <fieldset className="flow-set" disabled={saving || !!added}>
+            <Flow shape={shape} picked={block.id} pick={pick} />
+            <div className="flow-panel stack wide">
+              <PartPanel
+                block={block}
+                shape={shape}
+                card={card}
+                life={life}
+                info={info}
+                catalog={catalog}
+                patch={patch}
+                commit={() => {}}
+                savedKey=""
+                source={(p) =>
+                  p.key === "tokenizer" && (
+                    <div key={p.key} style={{ maxWidth: 360 }}>
+                      <Field label="Tokenizer repository">
+                        <input
+                          className="in code"
+                          placeholder="owner/model"
+                          value={card.tokenizer?.repo ?? ""}
+                          onChange={(e) =>
+                            patch({
+                              tokenizer: {
+                                revision: card.tokenizer?.revision ?? "main",
+                                repo: e.target.value.trim(),
+                              },
+                            })
+                          }
+                        />
+                      </Field>
+                    </div>
+                  )
                 }
-              >
-                {Object.entries(catalog.families).map(([key, label]) => (
-                  <option key={key} value={key}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <p className="muted add-hint">
-              {card.family === guess.family
-                ? guess.reason
-                : `Changed from ${catalog.families[guess.family]}.`}
-            </p>
-          </div>
-          <div className="add-row">
-            <Field label="Name">
+                best={best}
+              />
+              {block.id === "main" && (
+                <Revision
+                  revision={card.revision}
+                  info={info}
+                  pin={pin}
+                  set={setPin}
+                />
+              )}
+            </div>
+          </fieldset>
+
+          <fieldset className="two" disabled={saving || !!added}>
+            <Field label="Name in your library">
               <input
                 className="in"
                 value={card.name}
                 onChange={(e) => patch({ name: e.target.value })}
               />
             </Field>
-            <Field label="Card ID">
-              <input
-                className="in code"
-                value={card.id}
-                aria-invalid={!!idProblem}
-                onChange={(e) => patch({ id: e.target.value.trim() })}
-              />
-            </Field>
-          </div>
-          <p className={idProblem ? "bad" : "muted add-hint"}>
-            {idProblem ||
-              "The card ID can’t change later. Deployments name the model separately."}
-          </p>
+            <div className="stack tight">
+              <Field label="Type">
+                <select
+                  className="in"
+                  value={card.family}
+                  onChange={(e) =>
+                    patch({
+                      family: e.target.value,
+                      quantization: "auto",
+                      implementation: "auto",
+                      folder: defaultFolder(e.target.value, info),
+                      builtin_draft: undefined,
+                      draft: undefined,
+                      adapters: undefined,
+                      default_adapter: undefined,
+                    })
+                  }
+                >
+                  {Object.entries(catalog.families).map(([key, label]) => (
+                    <option key={key} value={key}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <span className="how-note muted">
+                {card.family === guess.family
+                  ? guess.reason
+                  : `Changed from ${catalog.families[guess.family]}.`}
+              </span>
+            </div>
+          </fieldset>
 
-          <div className="add-revision" role="radiogroup" aria-label="Revision">
-            {branch && !info ? (
-              <p className="muted">
-                Follows <span className="code">{card.revision}</span>. Pin it
-                from the card once Hugging Face can be reached.
-              </p>
-            ) : branch && info ? (
-              <>
-                <label className="pick">
+          <section className="folds" aria-label="More about this model">
+            <details open={idProblem ? true : undefined}>
+              <summary>Card ID</summary>
+              <div className="stack tight fold-body" style={{ maxWidth: 360 }}>
+                <Field label="Card ID">
                   <input
-                    type="radio"
-                    name="revision"
-                    checked={pin}
-                    onChange={() => setPin(true)}
+                    className="in code"
+                    value={card.id}
+                    disabled={saving || !!added}
+                    aria-invalid={!!idProblem}
+                    onChange={(e) => patch({ id: e.target.value.trim() })}
                   />
-                  <span className="stack tight">
-                    <strong>
-                      Pin to commit{" "}
-                      <span className="code">
-                        {shortRevision(info.revision)}
-                      </span>
-                    </strong>
-                    <span className="muted">
-                      What {card.revision} points to now. Every peer gets the
-                      same weights, and you can download in advance.
-                    </span>
-                  </span>
-                </label>
-                <label className="pick">
-                  <input
-                    type="radio"
-                    name="revision"
-                    checked={!pin}
-                    onChange={() => setPin(false)}
-                  />
-                  <span className="stack tight">
-                    <strong>
-                      Follow <span className="code">{card.revision}</span>
-                    </strong>
-                    <span className="muted">
-                      Each deployment gets its latest commit. You can pin it
-                      later from the card.
-                    </span>
-                  </span>
-                </label>
-              </>
-            ) : (
-              <p className="muted">
-                Pinned to commit{" "}
-                <span className="code">{shortRevision(card.revision)}</span>.
-              </p>
-            )}
-          </div>
-
-          {!auxiliary(card.family) && !SPECIAL.includes(card.family) && (
-            <WeightFields card={card} patch={patch} info={info} />
-          )}
-          {card.family === "diffusion-media" && (
-            <MediaFields card={card} patch={patch} />
-          )}
-          {card.family === "draft" && <DraftFields card={card} patch={patch} />}
-          {card.family === "lora" &&
-            (adapterFolders.length > 1 ||
-              (adapterFolders.length === 1 && adapterFolders[0] !== "")) && (
-              <div className="add-row">
-                <FolderField
-                  card={card}
-                  patch={patch}
-                  choices={adapterFolders}
-                />
-                <p className="muted add-hint">
-                  The repository holds{" "}
-                  {adapterFolders.length > 1
-                    ? `${adapterFolders.length} adapters. Choose the one this card loads.`
-                    : "its adapter in a folder."}
+                </Field>
+                <p className={idProblem ? "bad" : "how-note muted"}>
+                  {idProblem ||
+                    "It can’t change later. Deployments name the model separately."}
                 </p>
               </div>
+            </details>
+            {info && (
+              <details>
+                <summary>About the repository</summary>
+                <dl className="card-facts fold-body">
+                  {facts.map(([label, value]) => (
+                    <div key={label}>
+                      <dt>{label}</dt>
+                      <dd className="wrap">{value}</dd>
+                    </div>
+                  ))}
+                  {bases.length > 0 && (
+                    <div>
+                      <dt>Based on</dt>
+                      <dd className="code wrap">{bases.join(", ")}</dd>
+                    </div>
+                  )}
+                </dl>
+              </details>
             )}
-          {card.family === "draft" && draftFolders.length > 0 && (
-            <div className="add-row">
-              <FolderField
-                card={card}
-                patch={patch}
-                choices={
-                  info?.architectures?.length
-                    ? ["", ...draftFolders]
-                    : draftFolders
-                }
-              />
-              <p className="muted add-hint">
-                Folders in the repository with a checkpoint of their own.
-              </p>
-            </div>
-          )}
-          {builtin && (
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={!!card.builtin_draft}
-                onChange={(e) =>
-                  patch({
-                    builtin_draft: e.target.checked
-                      ? { algorithm: builtin.algorithm, folder: builtin.folder }
-                      : undefined,
-                  })
-                }
-              />
-              Speculate with the {lowerFirst(builtinName(builtin))}
-            </label>
-          )}
-          {unloadable && (
-            <p className="bad wrap" role="alert">
-              {unloadable}
-            </p>
-          )}
+          </section>
 
-          {(saveError || incomplete) && (
-            <p
-              className={saveError ? "bad wrap" : "muted"}
-              role={saveError ? "alert" : undefined}
-            >
-              {saveError || incomplete}
-            </p>
-          )}
-          <div className="row">
-            <Button
-              variant="primary"
-              disabled={!!idProblem || !!incomplete || !!unloadable || saving}
-              onClick={add}
-            >
-              {saving ? "Adding…" : "Add card"}
-            </Button>
-            <Button variant="ghost" onClick={back}>
-              Cancel
-            </Button>
+          <div className="deploy-bar">
+            <div className={"verdict " + now.tone} role="status">
+              <Icon
+                className={now.tone === "wait" ? "lt-spin" : undefined}
+                aria-hidden="true"
+              />
+              <div className="stack tight">
+                <span className="heading">{now.title}</span>
+                <span className="muted wrap">{now.text}</span>
+              </div>
+            </div>
+            {saveError && (
+              <p className="bad wrap" role="alert">
+                {added &&
+                  "It’s in your library, but the download didn’t start. "}
+                {saveError}
+              </p>
+            )}
+            <div className="row deploy-acts">
+              {added && saveError ? (
+                <Button variant="primary" onClick={() => created(added)}>
+                  Open the model
+                </Button>
+              ) : fetchable ? (
+                <>
+                  <Button
+                    variant="ghost"
+                    disabled={blocked}
+                    onClick={() => add(false)}
+                  >
+                    Add without downloading
+                  </Button>
+                  <Button
+                    variant="primary"
+                    disabled={blocked || cramped || elsewhere}
+                    onClick={() => add(true)}
+                  >
+                    {saving
+                      ? "Adding…"
+                      : "Add and get " + (gigabytes(bytes) || "its files")}
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  variant="primary"
+                  disabled={blocked}
+                  onClick={() => add(false)}
+                >
+                  {saving ? "Adding…" : "Add to library"}
+                </Button>
+              )}
+            </div>
           </div>
-        </fieldset>
+        </>
       )}
     </div>
+  );
+}
+
+/** Whether the card keeps the commit its branch points to now. */
+function Revision({
+  revision,
+  info,
+  pin,
+  set,
+}: {
+  revision: string;
+  info?: HubInfo;
+  pin: boolean;
+  set: (pin: boolean) => void;
+}) {
+  if (isPinned(revision))
+    return (
+      <p className="muted">
+        Pinned to commit <span className="code">{shortRevision(revision)}</span>
+        , so every machine gets the same weights.
+      </p>
+    );
+  if (!info)
+    return (
+      <p className="muted">
+        Follows <span className="code">{revision}</span>. Pin it from the
+        model’s page once Hugging Face can be reached.
+      </p>
+    );
+  return (
+    <label className="check">
+      <input
+        type="checkbox"
+        checked={pin}
+        onChange={(e) => set(e.target.checked)}
+      />
+      <span>
+        Pin to commit{" "}
+        <span className="code">{shortRevision(info.revision)}</span>, what{" "}
+        {revision} points to now.{" "}
+        <span className="muted">
+          Every machine gets the same weights, and you can download in advance.
+        </span>
+      </span>
+    </label>
   );
 }

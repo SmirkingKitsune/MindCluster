@@ -277,6 +277,22 @@ J Intelligence::series(int minutes) {
                 point["failed_requests"] = delta("failures");
                 if (auto n = delta("first_samples"); n > 0)
                     point["ttft_ms"] = delta("first_total_ms") / n;
+                // Samples from before models were counted say nothing about them.
+                if (a.contains("models") && b.contains("models")) {
+                    auto &rates = point["models"] = J::object();
+                    for (auto &[id, after] : b.at("models").items()) {
+                        auto before = a.at("models").value(id, J::object());
+                        auto grew = [&](const char *key) {
+                            return after.at(key).get<double>() - before.value(key, 0.);
+                        };
+                        auto &rate = rates[id];
+                        rate["requests_per_second"] = grew("requests") / seconds;
+                        rate["tokens_per_second"] = grew("tokens") / seconds;
+                        rate["failed_requests"] = grew("failures");
+                        if (auto n = grew("first_samples"); n > 0)
+                            rate["ttft_ms"] = grew("first_total_ms") / n;
+                    }
+                }
             }
         }
         points.push_back(std::move(point));

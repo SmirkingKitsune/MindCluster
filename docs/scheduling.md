@@ -2,9 +2,18 @@
 
 Request routing adapts automatically. Deployment planning is advisory. A plan cannot start downloads, reserve devices, stop workers or change how an application addresses a model.
 
+## Where a library model fits
+
+Deploy asks this of every GPU, of 2, 4, 8 or 16 matching free GPUs on a machine, and of the same GPUs on 2, 4, 8 or 16 matching machines for models that can be split over them. The answer goes by the same rules as the launch, so a placement that Deploy shows as fitting isn't refused for memory a moment later unless something else took that memory in between.
+
+- When the model has run on that kind of machine with the same settings, its measured memory is used. Otherwise it's an estimate from the checkpoint, and on unified memory at least what the [first launch check](operations.md#transfer-upgrade-and-recover) asks for. The page says which one it is.
+- Each candidate in `mindcluster plan` has `fits`: `yes`, `maybe` when it's worth a try but the estimate is above what's free, or `no` with the reason in `errors` or `short`. `held_by` names the models on its GPUs, `remaining` is what that machine still has to download, and `startup_ms` is how long the last start took.
+- A model [split across machines](operations.md#splitting-a-model-across-machines) has `members`, the machines in order with the one that takes the requests first. Its memory figures are for one machine, the one with the least room, and `fetches` is what each still has to download. Its measured memory is used once every one of those machines has run it. To check a choice of your own, add `members`, `gpus` and `pp` to the request, and read `selected`.
+- Candidates come best first. One that fits always comes before one that may not. A split model stops when any of its machines does, so one machine that may fit comes before several that do.
+
 ## Compare layouts
 
-In **Models → Deploy model → Compare placements**, select a tested revision or supply a full commit under Runtime settings. Choose concurrency, prefix sharing and the performance goal. The desktop shows the recommended layout, host GPUs, per-host memory budgets and any workers that would need to stop. Run the comparison again after changing the cluster. A worker with observations has a **Learned performance** section in Models.
+For a built-in model, open **Deploy → More settings → Compare placements** and select a tested revision, or supply a full commit under **Model revision**. Choose concurrency, prefix sharing and the performance goal. The desktop shows the recommended layout, host GPUs, per-host memory budgets and any workers that would need to stop. Run the comparison again after changing the cluster. A worker with observations has a **Learned performance** section on its model's page.
 
 The CLI and desktop use the same private management operations. These are examples for the tested Spark configurations.
 

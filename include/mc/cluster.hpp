@@ -4,6 +4,7 @@
 #include "intelligence.hpp"
 #include "scheduler.hpp"
 #include "state.hpp"
+#include <deque>
 namespace mc {
 class Cluster {
     const Config &c;
@@ -20,6 +21,8 @@ class Cluster {
     // Peers removed from the cluster, by ID, with the time of removal. Never shrinks.
     J removed = J::object();
     std::map<string, int64_t> seen, invites;
+    // How long the latest heartbeats to each peer took, in milliseconds.
+    std::map<string, std::deque<double>> replies;
     // Conversation leases this peer granted as leader, by key: ticket and expiry.
     std::map<string, std::pair<string, int64_t>> leases;
     // Leases this peer holds from another peer while it works, by key: expiry.
@@ -40,11 +43,14 @@ class Cluster {
     std::jthread heart, monitor;
     J self();
     void add(const J &);
-    void sync(string id, bool bootstrap = false);
+    // Brings one page of a peer's changes, and returns the versions the peer holds.
+    J sync(string id, bool bootstrap = false);
     void copy(const string &id);
     void prune();
     void forget(const J &removals);
     void drop(const string &id);
+    void tend(const J &nodes, std::map<string, int64_t> &missing);
+    string meeting(const string &first, int attempt);
     J lock(const J &);
     void unlock(const J &);
     // Whether this peer granted or holds an unexpired lease on a key, and whether it
@@ -69,9 +75,8 @@ class Cluster {
     bool admitted(const string &authorization, const string &caller);
     J unpair(const string &id);
     J removals();
-    void synchronize(const string &id) {
-        sync(id);
-    }
+    // Brings every change a peer holds when asked, however many pages that takes.
+    void synchronize(const string &id);
     J group(J spec);
     J plan(const J &);
     J invite();

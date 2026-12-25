@@ -559,7 +559,10 @@ def catalog(base, request):
         for path in (base / "hub").glob("*/source.json"):
             if not re.fullmatch("[a-f0-9]{64}", path.parent.name):
                 continue
-            downloads.append({"key": path.parent.name, **json.loads(path.read_text())})
+            entry = {"key": path.parent.name, **json.loads(path.read_text())}
+            if (used := path.parent / "used").exists():
+                entry["used"] = int(used.stat().st_mtime * 1000)
+            downloads.append(entry)
         return {
             "cache": cache,
             "cached_bytes": cached_bytes,
@@ -873,6 +876,17 @@ def huggingface(request):
             {"file": name, "algorithm": drafts[name], "parts": count}
             for name, count in gguf_choices(list(drafts)).items()
         ],
+        # Vision encoders kept as GGUF files for llama.cpp, which SGLang doesn't load.
+        "gguf_projectors": [
+            {"file": n, "bytes": files[n].get("size", 0)}
+            for n in sorted(names)
+            if gguf_projector(n)
+        ],
+        # The size of each GGUF choice, all its files together.
+        "gguf_bytes": {
+            name: sum(files[n].get("size", 0) for n in gguf_files(name) if n in files)
+            for name in gguf
+        },
         "bytes": sum(
             f.get("size", 0) for n, f in weights.items() if n.endswith(".safetensors")
         ),

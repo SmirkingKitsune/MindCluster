@@ -8,6 +8,7 @@ import tempfile
 import time
 import urllib.request
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 daemon = Path(sys.argv[1])
@@ -131,6 +132,17 @@ class Node:
 
     def respond(self, msg="test", **opts):
         return self.call("/v1/responses", {"input": msg, "model": "test-model", **opts})
+
+
+def backlog(node, changes=400):
+    """Write more changes on `node` than its peers' next few syncs can copy."""
+    with ThreadPoolExecutor(8) as pool:
+        list(
+            pool.map(
+                lambda _: node.call("/v1/conversations", {}, user="backlog"),
+                range(changes),
+            )
+        )
 
 
 @atexit.register

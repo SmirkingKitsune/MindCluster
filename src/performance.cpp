@@ -213,6 +213,71 @@ int Performance::required(const J &key) const {
     }
     return budget(peak);
 }
+// A model's own measurement decides at launch, so it decides here too. Each machine goes
+// by what it measured itself.
+void Performance::measured(J &plan, const J &peers, const J &request, const string &local) const {
+    auto apply = [&](J &place) {
+        // A split model has a part on each machine. Every one of them needs a measurement,
+        // and the largest part decides.
+        auto members = place.value("members", J::array({place.at("node")}));
+        J spec = {{"profile", "card"},
+                  {"managed", true},
+                  {"card", plan.at("card")},
+                  {"tuning", plan.at("settings")},
+                  {"revision", plan.at("card").at("revision")},
+                  {"runtime", request.value("runtime", "native")},
+                  {"nodes", members.size()},
+                  {"pp", members.size() > 1 ? request.value("pp", 1) : 1},
+                  {"gpus", place.at("gpus")}};
+        for (auto name : {"image", "sglang_version"})
+            if (request.contains(name))
+                spec[name] = request.at(name);
+        int peak = 0, free = std::numeric_limits<int>::max();
+        double startup = 0;
+        for (auto &member : members) {
+            string node = member;
+            auto &host = peers.at(node);
+            auto &hw = host.at("hardware");
+            auto key = identity(hw, spec);
+            if (key.is_null())
+                return;
+            auto record =
+                node == local
+                    ? lookup(key)
+                    : host.value("profiles", J::object()).value(sha(key.dump()), J::object());
+            if (record.value("peak_mib", 0) <= 0)
+                return;
+            peak = std::max(peak, record.at("peak_mib").get<int>());
+            // Only the machine that takes requests knows how long a start took.
+            startup = std::max(startup, record.value("startup_ms", 0.));
+            free = std::min(free, available(hw, spec));
+        }
+        int need = budget(peak);
+        constexpr int64_t mib = 1024 * 1024;
+        place["measured"] = peak * mib;
+        place["required"] = need * mib;
+        place["startup_ms"] = startup;
+        place["short"] = "";
+        if (!place.at("errors").empty())
+            return;
+        place["fits"] = place.value("replacing", false) || free < 0 ? "maybe"
+                        : free >= need                              ? "yes"
+                                                                    : "no";
+    };
+    for (auto &place : plan.at("candidates"))
+        apply(place);
+    if (!plan.at("selected").is_null())
+        apply(plan.at("selected"));
+    // A split model takes several machines and stops when one of them does, so it's only
+    // suggested when no single machine will do.
+    plan["recommendation"] = nullptr;
+    for (bool split : {false, true})
+        for (auto fits : {"yes", "maybe"})
+            for (auto &place : plan.at("candidates"))
+                if (plan.at("recommendation").is_null() && place.contains("members") == split &&
+                    place.at("fits") == fits)
+                    plan["recommendation"] = place;
+}
 bool Performance::evictable(const J &w, int64_t idle_ms) {
     return w.value("managed", false) && !w.value("pinned", false) && !w.contains("members") &&
            !w.value("fake", false) && w.value("nodes", 1) == 1 && w.value("state", "") == "ready" &&

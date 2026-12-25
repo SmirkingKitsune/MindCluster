@@ -1,8 +1,14 @@
 from common import *
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import io
+import shutil
+import signal
+import threading
+import time
 import worker
-from unittest.mock import patch
+from functools import partial
+from unittest.mock import Mock, patch
 
 root = Path(tmp.name)
 weights = root / "weights"
@@ -20,6 +26,67 @@ except ValueError:
     pass
 else:
     raise AssertionError("corruption accepted")
+# Files are checked several at a time, and the ones in a checkpoint's parts with them.
+many = root / "many"
+for folder in (many, many / "parts/draft"):
+    (folder / "weights").mkdir(parents=True)
+    found = {}
+    for number in range(3):
+        file = folder / f"weights/{number}.safetensors"
+        file.write_bytes(bytes([number]) * 5)
+        found[file.name] = {"size": 5, "sha256": worker.digest(file)}
+    (folder / "manifest.json").write_text(json.dumps({"files": found}))
+whole = {"files": found, "parts": {"draft": {"files": found}}}
+(many / "manifest.json").write_text(json.dumps(whole))
+together, digest = threading.Barrier(3, timeout=10), worker.digest
+with (
+    patch.object(worker, "readers", return_value=3),
+    patch.object(worker, "digest", lambda *a: together.wait() + 1 and digest(*a)),
+):
+    assert worker.verify(many) == whole
+(many / "parts/draft/weights/1.safetensors").write_bytes(b"wrong")
+try:
+    worker.verify(many)
+except ValueError as e:
+    assert str(e) == "Model checksum mismatch: 1.safetensors", e
+else:
+    raise AssertionError("corruption in a part accepted")
+for kind, cores, expected in (
+    ("0\n", 20, 8),
+    ("0\n", 6, 3),
+    ("0\n", 1, 1),
+    ("1\n", 20, 1),
+):
+    with (
+        patch.object(worker.Path, "read_text", return_value=kind),
+        patch.object(worker.os, "cpu_count", return_value=cores),
+    ):
+        assert worker.readers(root) == expected
+with patch.object(worker.Path, "read_text", side_effect=FileNotFoundError):
+    assert worker.readers(root) >= 1
+# Stopping doesn't wait for the files under way. These hold nothing, but take minutes.
+for number in range(3):
+    with (many / f"weights/{number}.safetensors").open("wb") as file:
+        file.truncate(1 << 38)
+    found[f"{number}.safetensors"]["size"] = 1 << 38
+(many / "manifest.json").write_text(json.dumps({"files": found}))
+
+
+def interrupt(*_):
+    raise worker.native.Stopped()
+
+
+before = signal.signal(signal.SIGALRM, interrupt)
+signal.setitimer(signal.ITIMER_REAL, 0.2)
+began = time.monotonic()
+try:
+    worker.verify(many)
+except worker.native.Stopped:
+    assert time.monotonic() - began < 3
+else:
+    raise AssertionError("an interrupted check went on")
+signal.signal(signal.SIGALRM, before)
+shutil.rmtree(many)
 spec = dict(
     id="qwen",
     gpus=[0, 1],
@@ -105,6 +172,142 @@ with (
     assert restored["state"] == "ready" and "simulated failure" in restored["error"]
     assert json.loads((old / "deployment.json").read_text())["revision"] == "previous"
 
+# A part of a split model gets its files ready and waits. It loads when the daemon asks,
+# without reading every file again, and both parts wait as long as the slower one may take.
+native_spec = {k: v for k, v in spec.items() if k != "image"} | {
+    "runtime": "native",
+    "nodes": 2,
+    "rank": 1,
+    "rendezvous": "lead:28000",
+}
+running = Mock(poll=Mock(return_value=None))
+with (
+    patch.object(worker, "hardware", return_value={"gpus": [1], "unified": True}),
+    patch.object(worker, "snapshot", return_value={"revision": "commit"}),
+    patch.object(worker, "hold_back"),
+    patch.object(worker, "verify") as verified,
+    patch.object(worker.native, "prepare", return_value={"version": "1.0.0"}),
+    patch.object(worker.native, "prepare_kernels"),
+    patch.object(worker.native, "stop"),
+    patch.object(worker.native, "spawn", return_value=running) as spawn,
+):
+    part = root / "split"
+    staging = "part-" + worker.hashlib.sha256(b"Qwen/Qwen3-8Bmain").hexdigest()[:16]
+    (part / "staging" / staging / "weights").mkdir(parents=True)
+    (part / "staging" / staging / "weights/model.safetensors").write_bytes(b"model")
+    ready = worker.worker("deploy", dict(native_spec, id="part"), part)
+    assert ready["state"] == "waiting" and not spawn.called
+    assert (part / "models/part/weights/model.safetensors").is_file()
+    for first, patience in ((True, "2700"), (False, "900")):
+        loaded = worker.worker("load", dict(ready, first_launch=first), part)
+        assert loaded["state"] == "member" and not verified.called
+        assert "startup_seconds" not in loaded
+        flags = spawn.call_args.args[2]
+        assert flags[flags.index("--dist-timeout") + 1] == patience
+        assert flags[flags.index("--dist-init-addr") + 1] == "lead:28000"
+        assert flags[flags.index("--node-rank") + 1] == "1"
+    # Deploying it again uses the files it has, when it asks for the commit they are from.
+    here = part / "models/part"
+    (here / "weights/model.safetensors").write_bytes(b"model")
+    (here / "manifest.json").write_text(
+        json.dumps({"repo": "Qwen/Qwen3-8B", "revision": "b" * 40, "files": {}})
+    )
+    (here / "revision").write_text("b" * 40)
+    snapshots = worker.snapshot.call_count
+    verified.side_effect = lambda f: json.loads((f / "manifest.json").read_text())
+    pinned = dict(native_spec, id="part", revision="b" * 40)
+    again = worker.worker("deploy", dict(pinned), part)
+    assert again["state"] == "waiting" and again["revision"] == "b" * 40
+    assert worker.snapshot.call_count == snapshots
+    assert (here / "weights/model.safetensors").read_bytes() == b"model"
+    assert not worker.deployed_model(part, "Qwen/Qwen3-8B", "c" * 40)
+# Only the machine a part runs on can say why it exited.
+worker.native.server_log(part / "models/part").write_text(
+    "torch.OutOfMemoryError: CUDA out of memory.\n"
+)
+answers = io.StringIO()
+worker.monitor(part, [json.dumps({"members": [dict(ready, state="member")]})], answers)
+assert json.loads(answers.getvalue()) == {
+    "members": {"part": False},
+    "reasons": {"part": "torch.OutOfMemoryError: CUDA out of memory."},
+}
+# A model on one machine gives its reason too.
+alone = {"id": "part", "runtime": "native", "state": "ready", "port": 1}
+answers = io.StringIO()
+worker.native.server_log(part / "models/part").write_text("ValueError: bad shape\n")
+worker.monitor(part, [json.dumps({"members": [alone]})], answers)
+assert json.loads(answers.getvalue()) == {
+    "members": {"part": False},
+    "reasons": {"part": "ValueError: bad shape"},
+}
+# An ordinary log line says nothing about it, and a broken connection means that another
+# part went first.
+gloo = "RuntimeError: [/pytorch/third_party/gloo/gloo/transport/tcp/pair.cc:545] "
+pair = {"members": ["a" * 24, "b" * 24], "rank": 1}
+for line, reason in (
+    ("[2026-12-25 11:19:10 TP1] Parameter lm_head.weight not found", ""),
+    (
+        gloo + "Read error [10.0.0.2]:31: Connection reset by peer.",
+        "The part on aaaaaaaa",
+    ),
+    (gloo + "connect [10.0.0.2]:31: No route to host", gloo + "connect"),
+):
+    worker.native.server_log(part / "models/part").write_text(line + "\n")
+    told = worker.native.exit_reason(pair, part / "models/part")
+    assert told.startswith(reason) and bool(told) == bool(reason), told
+three = dict(pair, members=[*pair["members"], "c" * 24])
+worker.native.server_log(part / "models/part").write_text(
+    gloo + "Connection closed by peer [10.0.0.2]:31.\n"
+)
+assert worker.native.exit_reason(three, part / "models/part") == "Another part stopped."
+crash = subprocess.Popen(["false"])
+crash.wait()
+with (
+    patch.object(worker.native, "spawn", return_value=crash),
+    patch.object(worker.native, "stop"),
+):
+    try:
+        worker.launch(dict(ready, **pair), part / "models/part", "part")
+    except RuntimeError as e:
+        assert str(e) == "The part on aaaaaaaa didn’t start.", e
+    else:
+        raise AssertionError("a part that lost another one started")
+
+# The parts of a split model talk over the network they meet on, whatever address this
+# machine's own name has. The daemon's own settings come first.
+listed = [
+    {"ifname": "lo", "addr_info": [{"local": "127.0.0.1"}]},
+    {"ifname": "tailscale0", "addr_info": [{"local": "100.64.0.1"}]},
+    {"ifname": "lan0", "addr_info": [{"local": "10.0.0.8"}, {"local": "10.0.0.1"}]},
+]
+with (
+    patch.object(worker.native.socket, "socket") as probe,
+    patch.object(worker.native.subprocess, "run") as run,
+    patch.dict(os.environ),
+):
+    for name in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME", "NCCL_SOCKET_FAMILY"):
+        os.environ.pop(name, None)
+    run.return_value.stdout = json.dumps(listed)
+    source = probe.return_value.__enter__.return_value.getsockname
+    network = partial(worker.native.meeting_network, {"rendezvous": "10.0.0.2:28000"})
+    source.return_value = ("10.0.0.1", 5)
+    assert network() == {
+        "GLOO_SOCKET_IFNAME": "lan0",
+        "NCCL_SOCKET_IFNAME": "=lan0",
+        "NCCL_SOCKET_FAMILY": "AF_INET",
+    }
+    split = dict(spec, nodes=2, rank=1, rendezvous="10.0.0.2:28000")
+    assert "GLOO_SOCKET_IFNAME=lan0" in worker.docker_args(split, root, "split")
+    assert not any("IFNAME" in a for a in worker.docker_args(spec, root, "one"))
+    os.environ["NCCL_SOCKET_IFNAME"] = "=fast0"
+    assert network()["NCCL_SOCKET_IFNAME"] == "=fast0"
+    for address in ("127.0.0.1", "10.9.9.9"):
+        source.return_value = (address, 5)
+        assert network() == {}
+    run.side_effect = FileNotFoundError("ip")
+    source.return_value = ("10.0.0.1", 5)
+    assert network() == {}
+
 # Downloads resume after a connection drops mid-transfer, and report curl's
 # error once attempts stop making progress.
 curl_bin = root / "curl-bin"
@@ -153,6 +356,58 @@ worker.native.server_log(crashed).write_text(
 assert (
     worker.native.last_error(crashed) == "sglang serve: error: ambiguous option: --pp"
 )
+# What ended a server, from what SGLang and serve.py write. A harmless warning is often
+# the last line before it.
+harmless = "[2026-12-25 13:55:30] Failed to get GPU memory capacity from nvidia-smi.\n"
+over = "[2026-12-25 13:55:34] MindCluster: server ended "
+quits = "[2026-12-25 13:55:33] Received sigquit from a child process.\n"
+died = (
+    "RuntimeError: Rank 0 scheduler died during initialization (exit code: -{}). If\n"
+)
+lost = (
+    "[2026-12-25 13:55:33] Subprocess scheduler_0 (pid=9) crashed with exit code -{}.\n"
+)
+memory = "The system ran out of memory, so Linux ended SGLang."
+killed = "Another program ended SGLang (SIGKILL)."
+for log, reason in (
+    (harmless + over + "(SIGKILL)", killed),
+    (harmless + over + "(SIGKILL), out of memory", memory),
+    (harmless + over + "(SIGTERM), out of memory", memory),
+    (harmless + over + "(code 0), out of memory", memory),
+    (harmless + over + "(SIGSEGV)", "SGLang crashed (SIGSEGV)."),
+    # Linux or another program can also end only the scheduler.
+    (harmless + died.format(9), killed),
+    (harmless + died.format(9) + over + "(code 1), out of memory", memory),
+    (lost.format(9) + quits + over + "(SIGKILL), out of memory", memory),
+    (lost.format(9) + quits + over + "(SIGKILL)", killed),
+    (lost.format(11) + quits + over + "(SIGKILL)", "SGLang crashed (SIGSEGV)."),
+    # When its scheduler fails, SGLang ends itself. The scheduler's error is the reason.
+    (harmless + "ValueError: bad\n" + quits + over + "(SIGKILL)", "ValueError: bad"),
+    ("AssertionError\n" + quits + over + "(SIGKILL)", "AssertionError"),
+    ("  what():  NCCL timeout\n" + lost.format(6) + quits, "NCCL timeout"),
+    (
+        "KeyError: 'x'\nRuntimeError: Initialization failed. Please see the error "
+        "messages above.\n",
+        "KeyError: 'x'",
+    ),
+    # Memory that ran out for another program didn't end this server.
+    ("ValueError: bad\n" + over + "(code 1), out of memory", "ValueError: bad"),
+    # Neither did an error it got over long before.
+    (
+        "[2026-12-25 09:00:00] A request failed\nValueError: bad\n"
+        + over
+        + "(SIGKILL)",
+        killed,
+    ),
+):
+    worker.native.server_log(crashed).write_text(log + "\n")
+    assert worker.native.last_error(crashed) == reason, (log, reason)
+# Without a reason, a running server's last line says nothing.
+worker.native.server_log(crashed).write_text(harmless + quits + over + "(SIGKILL)\n")
+assert worker.native.last_error(crashed, final=False) == ""
+worker.native.server_log(crashed).write_text(
+    "sglang serve: error: ambiguous option: --pp\n"
+)
 dead = subprocess.Popen(["true"])
 dead.wait()
 with (
@@ -192,6 +447,13 @@ for family, weights, free, held in (
 assert "about 74 GiB of memory, and 40 GiB is free" in worker.provisioning.shortfall(
     "llm", 50 * 1024**3, 40 * gib, total
 )
+# More requests at once need more cache than these figures allow for.
+assert not worker.provisioning.shortfall("tts", 39 * 1024**3, 77 * gib, total)
+# Closing programs can't make room for a model bigger than the machine.
+assert "120 GiB in all" in worker.provisioning.shortfall(
+    "llm", 163 * 1024**3, 110 * gib, 120 * gib
+)
+assert worker.provisioning.shortfall("tts", 39 * 1024**3, 77 * gib, total, 1024**3)
 heavy = root / "models" / "heavy"
 for part, name in (
     ("weights", "a.safetensors"),
@@ -203,6 +465,40 @@ for part, name in (
     with (heavy / part / name).open("wb") as file:
         file.truncate(10 * 1024**3)
 assert worker.stored_weights(heavy) == 30 * 1024**3
+# The launch counts what a pipeline loads, as the plan does.
+music = root / "models" / "music"
+index = "qwen_7B/qwen_7B/model.safetensors.index.json"
+for name, content in (
+    ("config.json", {"architectures": ["MiniMaxMusic3ForConditionalGeneration"]}),
+    (index, {"weight_map": {"model.audio_decoder.0": "b.safetensors"}}),
+    ("language_model/a.safetensors", 1),
+    ("qwen_7B/qwen_7B/a.safetensors", 2),
+    ("qwen_7B/qwen_7B/b.safetensors", 4),
+    ("flowmatching_vae.pth", 8),
+    ("dav.pth", 16),
+    ("transformer/a.safetensors", 32),
+):
+    path = music / "weights" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(content, dict):
+        path.write_text(json.dumps(content))
+    else:
+        with path.open("wb") as file:
+            file.truncate(content * 1024**3)
+song = {"card": {"family": "tts"}, "tuning": {}}
+# 29 GiB, 15% more and 32 GiB of room come to 65.35.
+for free, held in ((65, True), (66, False)):
+    memory = {"MemTotal": total, "MemAvailable": free * gib}
+    with (
+        patch.object(worker, "system_memory", return_value=memory),
+        patch.object(worker.time, "sleep"),
+    ):
+        try:
+            worker.hold_back(song, music, patience=0)
+        except RuntimeError as e:
+            assert held and "about 66 GiB" in str(e), e
+        else:
+            assert not held
 
 
 def launched(readings, **how):

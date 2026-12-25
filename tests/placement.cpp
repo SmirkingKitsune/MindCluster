@@ -120,6 +120,38 @@ int main(int, char **argv) {
         CHECK(history["buckets"]["short_1"]["visible_bytes_per_second"] == 1500.);
         nodes["a"]["profiles"] = perf.report()["records"];
         CHECK(best(w)["source"] == "observed");
+        // A library model split over two machines goes by what each of them measured, and
+        // is only suggested when no single machine will do.
+        J big = {{"family", "llm"}, {"revision", string(40, 'c')}};
+        J part = {{"profile", "card"},           {"managed", true},      {"card", big},
+                  {"tuning", J::object()},       {"runtime", "native"},  {"nodes", 2},
+                  {"revision", string(40, 'c')}, {"gpus", J::array({0})}};
+        auto place = [](const char *fits) {
+            return J{{"node", "a"},     {"gpus", J::array({0})}, {"errors", J::array()},
+                     {"required", 900}, {"short", "guess"},      {"fits", fits}};
+        };
+        auto joined = place("maybe");
+        joined["members"] = {"a", "b"};
+        J pair = {{"a", peer}, {"b", peer}};
+        auto judge = [&](const char *alone) {
+            J plan = {{"card", big},
+                      {"settings", J::object()},
+                      {"selected", nullptr},
+                      {"candidates", J::array({joined, place(alone)})}};
+            perf.measured(plan, pair, J::object(), "a");
+            return plan;
+        };
+        CHECK(judge("maybe")["recommendation"] == place("maybe"));
+        CHECK(judge("no")["recommendation"] == joined);
+        perf.memory(Performance::identity(hw, part), 80000, 80000, 450000);
+        // One of the two hasn't measured its part.
+        CHECK(judge("no")["recommendation"] == joined);
+        pair["b"]["profiles"] = perf.report()["records"];
+        auto known = judge("no")["recommendation"];
+        CHECK(known["measured"] == 80000LL * 1024 * 1024 && known["fits"] == "yes");
+        CHECK(known["startup_ms"] == 450000. && known["short"] == "");
+        pair["b"]["hardware"]["available_mib"] = 87000;
+        CHECK(judge("no")["recommendation"].is_null());
         for (auto &m : nodes) {
             m["online"] = true;
             m["workers"]["resident"] = w;

@@ -18,6 +18,8 @@ struct Performance {
     J lookup(const J &key) const;
     int required(const J &key) const;
     J plan(const J &peers, const J &request) const;
+    // Applies what each machine measured to a library model's plan.
+    void measured(J &plan, const J &peers, const J &request, const string &local) const;
 
   private:
     fs::path file;

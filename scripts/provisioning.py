@@ -9,11 +9,61 @@ import urllib.parse
 import urllib.request
 
 import cards
+import layouts
 import native
 
 MIB = 1024**2
 PRESETS = {"throughput": (8192, 16), "latency": (8192, 4), "memory": (4096, 2)}
 TUNABLE = {"llm"}
+# How many tokens a speech, music or omni engine's attention cache holds on a machine
+# whose GPU shares the system's memory, when nobody chose how many requests to run at
+# once. SGLang-Omni otherwise takes most of what is free: 95 GB for a 4 GB model on a
+# DGX Spark. No model's longest request needs more than 40960 tokens, and SGLang takes
+# less when less fits.
+CACHE_TOKENS = {"asr": 40960}
+OMNI_CACHE_TOKENS = 65536
+# The most of that cache one request takes, by the architecture in config.json, for the
+# engines whose request limit can be set. MiniMax Music runs each song twice to steer it.
+# Models that aren't here set their own limit.
+REQUEST_TOKENS = {
+    "BailingMM2NativeForConditionalGeneration": 8192,
+    "BailingMoeV3AudioForConditionalGeneration": 8192,
+    "DotsTTSForConditionalGeneration": 2048,
+    "FireRedTTS3ForConditionalGeneration": 8192,
+    "FishOmniModel": 10240,
+    "FishQwen3OmniForCausalLM": 4096,
+    "HiggsMultimodalQwen3ForConditionalGeneration": 4096,
+    "LingV3TTSForConditionalGeneration": 4096,
+    "MiniCPMO": 8192,
+    "MiniMaxMusic3ForConditionalGeneration": 20480,
+    "MossTTSDelayModel": 8192,
+    "MossTTSLocalModel": 8192,
+    "Qwen3OmniMoeForConditionalGeneration": 32768,
+    "Qwen3TTSForConditionalGeneration": 8192,
+    "VoxtralTTSForConditionalGeneration": 8192,
+}
+# What the engine sets aside for a request beyond that.
+REQUEST_MARGIN = 64
+# The least a cache holds, so that the longest request can start at all. SGLang-Omni keeps
+# the first run of a song to the model's context, but sets aside 5000 tokens of lyrics and
+# 9000 of sound for the second. That's 24243 in all, and a song that doesn't fit waits
+# forever.
+LEAST_TOKENS = {"MiniMaxMusic3ForConditionalGeneration": 24320}
+# Speech recognition cuts a recording into pieces of about 30 seconds.
+ASR_REQUEST_TOKENS = 1024
+ASR_ENGINES = {
+    "ArkasrForConditionalGeneration",
+    "CohereAsrV2ForConditionalGeneration",
+    "FunAsrNanoForConditionalGeneration",
+    "HYV3SpeechForCausalLM",
+    "MingV3ASRForConditionalGeneration",
+    "MossTranscribeDiarizeForConditionalGeneration",
+    "Qwen3ASRForConditionalGeneration",
+    "WhisperForConditionalGeneration",
+}
+# How many requests those engines run at once when left alone.
+ENGINE_REQUESTS = {"asr": 64}
+OMNI_REQUESTS = 16
 WEIGHTS = (".safetensors", ".gguf", ".bin", ".pt", ".pth", ".onnx")
 
 
@@ -316,6 +366,39 @@ def loaded_quantization(method, settings):
     return "modelopt"
 
 
+# Architectures whose MXFP4 experts are marked beside an FP8 quantization.
+MIXED_EXPERTS = {"BailingMoeV3ForCausalLM", "BailingMoeV3VLForConditionalGeneration"}
+
+
+def needs_moe_kernel(card, config):
+    """Whether SGLang 1.0.0 runs this model's experts with FlashInfer's MoE kernel on a
+    GB10. It does for NVFP4 experts, and for the MXFP4 ones of GPT-OSS, DeepSeek V4 and
+    Bailing V3."""
+    # Nemotron's omni models keep their text settings under another name.
+    text = config.get("text_config") or config.get("llm_config") or config
+    if card["family"] != "llm":
+        return False
+    settings = quantization_settings(config)
+    settings = settings if isinstance(settings, dict) else {}
+    method = settings.get("quant_method")
+    marked = settings.get("routed_experts_quant_method") == "mxfp4"
+    if text.get("model_type") == "gpt_oss":
+        return method == "mxfp4"
+    if text.get("model_type") == "deepseek_v4":
+        # NVIDIA's NVFP4 version takes another kernel, which a GB10 doesn't have.
+        packed = marked or text.get("expert_dtype") == "fp4"
+        return method == "fp8" and packed and not settings.get("moe_quant_algo")
+    if architecture(config) in MIXED_EXPERTS:
+        return method == "fp8" and marked
+    return loaded_quantization(method, settings) in (
+        "modelopt_fp4",
+        "modelopt_mixed",
+    ) and any(
+        isinstance(text.get(key), int) and text[key] > 1
+        for key in ("num_experts", "n_routed_experts", "num_local_experts")
+    )
+
+
 def checkpoint_dtype(config):
     text = config.get("text_config") or {}
     for source in (config, text):
@@ -323,6 +406,38 @@ def checkpoint_dtype(config):
             if isinstance(source.get(key), str):
                 return source[key].removeprefix("torch.").lower()
     return None
+
+
+# A folder a pipeline takes only some tensors from, by its index and how their names start.
+# SGLang-Omni opens the files that hold them and none of the others.
+PARTLY_LOADED = {
+    "MiniMaxMusic3ForConditionalGeneration": (
+        "qwen_7B/qwen_7B/model.safetensors.index.json",
+        ("model.audio_extra_embedding", "model.audio_decoder."),
+    )
+}
+
+
+def weight_bytes(config, files, read):
+    """The bytes of the weights a model loads, out of the `files` of its checkpoint.
+
+    Some hold the model a second time in another format. Everything counts when a
+    checkpoint isn't arranged the way its engine expects. `read(name)` returns one of its
+    JSON files, or {}."""
+    names = [name for name in files if name.endswith(WEIGHTS)]
+    paths = layouts.PIPELINES.get(architecture(config), {})
+    if paths and all(any(n.startswith(p) for n in names) for p in paths):
+        names = [n for n in names if n.startswith(tuple(paths))]
+        index, tensors = PARTLY_LOADED.get(architecture(config), ("", ()))
+        folder = index.rpartition("/")[0] + "/"
+        places = read(index).get("weight_map") if index in files else None
+        if isinstance(places, dict):
+            needed = {
+                folder + str(f) for t, f in places.items() if t.startswith(tensors)
+            }
+            if needed and needed <= set(names):
+                names = [n for n in names if n in needed or not n.startswith(folder)]
+    return sum(files[name]["size"] for name in names)
 
 
 def resident_weights(card, target, config, weights):
@@ -491,11 +606,20 @@ def inspect(card, cache=None, download_only=False, *, spec=None):
         if "draft" in metadata
         else {}
     )
-    return (
-        metadata,
-        config.get("text_config") or config,
-        draft.get("text_config") or draft,
-    )
+    text = config.get("text_config") or config
+    if card["family"] in cards.OMNI:
+        target = metadata["target"]
+
+        def read(name):
+            return model_config(card, target, name)
+
+        target["loaded"] = weight_bytes(config, target["files"], read)
+        text = {
+            **text,
+            "architectures": config.get("architectures"),
+            "engines": engines(config, read),
+        }
+    return metadata, text, draft.get("text_config") or draft
 
 
 def remaining_bytes(metadata, roots):
@@ -555,6 +679,14 @@ def tuning(card, config, request):
     cards.check(
         type(clients) is int and 1 <= clients <= 256, "Concurrency must be 1–256"
     )
+    if card["family"] in cards.OMNI:
+        usual = usual_requests(card["family"], config)
+        if "concurrency" in request:
+            cards.check(usual, "This model sets how many requests it runs at once")
+            return {"preset": preset, "concurrency": clients}
+        if usual and preset == "memory":
+            return {"preset": preset, "concurrency": max(1, usual // 4)}
+        return {"preset": preset}
     if card["family"] in TUNABLE:
         cards.check(
             not limit or context <= limit,
@@ -567,6 +699,78 @@ def tuning(card, config, request):
             )
         return {"preset": preset, "context_length": context, "concurrency": clients}
     return {"preset": preset}
+
+
+def architecture(config):
+    names = config.get("architectures")
+    return names[0] if isinstance(names, list) and names else ""
+
+
+def request_tokens(family, config):
+    """The most cache one request takes in this model's engine, or 0 if the engine sets
+    its own request limit."""
+    name = architecture(config)
+    if family == "asr":
+        return ASR_REQUEST_TOKENS if name in ASR_ENGINES else 0
+    return REQUEST_TOKENS.get(name, 0)
+
+
+def usual_requests(family, config):
+    """How many requests of full length run at once with the usual cache, or 0 when the
+    model sets that itself."""
+    each = request_tokens(family, config)
+    if not each:
+        return 0
+    if family == "asr":
+        return ENGINE_REQUESTS["asr"]
+    return min(OMNI_REQUESTS, OMNI_CACHE_TOKENS // each)
+
+
+def cache_tokens(family, config, settings):
+    """How many tokens the attention cache of a speech, music or omni engine holds."""
+    usual = CACHE_TOKENS.get(family, OMNI_CACHE_TOKENS)
+    each = request_tokens(family, config)
+    if not each or "concurrency" not in settings:
+        return usual
+    tokens = (each + REQUEST_MARGIN) * settings["concurrency"]
+    # One recording can be longer than the pieces most are cut into.
+    least = usual if family == "asr" else LEAST_TOKENS.get(architecture(config), 0)
+    return max(least, tokens)
+
+
+def engines(config, read=lambda name: {}):
+    """The language models inside a speech, music or omni model's config.json. `read`
+    returns another JSON file of the checkpoint."""
+    if architecture(config) == "MiniMaxMusic3ForConditionalGeneration":
+        config = read("language_model/config.json")
+    found = []
+
+    def walk(value):
+        if not isinstance(value, dict):
+            return
+        if value.get("vocab_size") and value.get("num_attention_heads"):
+            found.append(value)
+        for part in value.values():
+            walk(part)
+
+    walk(config)
+    return found
+
+
+def cache_bytes(family, config, settings, inner):
+    """The memory of that cache, or None if config.json doesn't tell."""
+    each = [kv_per_token(engine, 1) for engine in inner]
+    if not each or None in each:
+        return None
+    return sum(each) * cache_tokens(family, config, settings)
+
+
+def more_cache(family, config, settings, inner):
+    """How much more memory the cache takes than it does by itself."""
+    if "concurrency" not in settings or family not in cards.OMNI:
+        return 0
+    chosen = cache_bytes(family, config, settings, inner)
+    return chosen - cache_bytes(family, config, {}, inner) if chosen else 0
 
 
 def positive(config, key):
@@ -592,7 +796,15 @@ def kv_per_token(config, count):
     return 4 * layers * math.ceil(kv_heads / count) * dimension
 
 
-def estimate(card, metadata, config, draft, settings, count, unified=False):
+def estimate(
+    card, metadata, config, draft, settings, count, unified=False, nodes=1, pp=1
+):
+    """The memory a model takes on one machine, with `count` of its GPUs. Each of
+    `nodes` machines holds an equal share of a split model."""
+    total = count * nodes
+    # GPUs that hold the same layers share their cache too.
+    width = max(1, total // pp)
+
     def size(key):
         return sum(
             f["size"]
@@ -600,30 +812,45 @@ def estimate(card, metadata, config, draft, settings, count, unified=False):
             if name.endswith(WEIGHTS)
         )
 
-    weights = size("target")
+    weights = metadata.get("target", {}).get("loaded", size("target"))
     resident = resident_weights(card, metadata.get("target", {}), config, weights)
     adapters = sum(size(key) for key in metadata if key.startswith("adapter-"))
     draft_weights = size("draft")
+    staged = card["family"] in cards.OMNI
     tokens = settings.get("context_length", 0) * settings.get("concurrency", 0)
-    kv = kv_per_token(config, count) if tokens else None
-    draft_kv = kv_per_token(draft, count) if draft_weights and tokens else 0
-    kv_bytes = tokens * ((kv or 0) + (draft_kv or 0))
+    kv = kv_per_token(config, width) if tokens else None
+    draft_kv = kv_per_token(draft, width) if draft_weights and tokens else 0
+    kv_bytes = math.ceil(tokens * ((kv or 0) + (draft_kv or 0)) / pp)
+    if staged and unified:
+        # Elsewhere these engines size their own cache.
+        kv = cache_bytes(card["family"], config, settings, config.get("engines", []))
+        kv_bytes = kv or 0
     # Reserve all adapter bytes per GPU and a conservative runtime allowance.
-    overhead = max(2 * 1024**3, math.ceil((weights + draft_weights) * 0.15 / count))
+    overhead = max(2 * 1024**3, math.ceil((weights + draft_weights) * 0.15 / total))
     known = (
-        math.ceil((resident + draft_weights) / count) + adapters + kv_bytes + overhead
+        math.ceil((resident + draft_weights) / total) + adapters + kv_bytes + overhead
     )
+    # All of it is in memory at once while a model starts.
+    loaded = math.ceil((weights + draft_weights) / nodes) + adapters * count
+    more = more_cache(card["family"], config, settings, config.get("engines", []))
+    if unified:
+        # What the launch goes by when nobody has measured this model.
+        needed = math.ceil(expected(card["family"], loaded, more) / count)
+        overhead += max(0, needed - known)
+        known = max(known, needed)
     # Loading needs the checkpoint at its stored size. SGLang quantizes online FP8
     # only after loading every 16-bit weight, and an FP8 checkpoint is already FP8.
-    minimum = math.ceil(weights / count)
+    minimum = math.ceil(weights / total)
     return {
-        "weights": resident,
+        "weights": math.ceil(resident / nodes),
         "adapters": adapters,
-        "draft": draft_weights,
+        "draft": math.ceil(draft_weights / nodes),
         "kv": kv_bytes * count if kv is not None and draft_kv is not None else None,
         "overhead": overhead * count,
         "required": known * count if unified else known,
         "minimum": minimum * count if unified else minimum,
+        "loaded": loaded,
+        "more_cache": more,
         "complete": kv is not None and draft_kv is not None,
         "download": sum(
             f["size"] for meta in metadata.values() for f in meta["files"].values()
@@ -638,19 +865,35 @@ ROOM = 16 * 1024**3
 STAGED_ROOM = 32 * 1024**3
 
 
-def shortfall(family, weights, free_mib, total_mib):
+def expected(family, weights, more=0):
+    """The memory a model of this many bytes is expected to need. `more` is what its
+    cache takes beyond the usual."""
+    room = STAGED_ROOM if family in cards.OMNI - {"asr"} else ROOM
+    return weights + max(2 * 1024**3, math.ceil(weights * 0.15)) + room + more
+
+
+def shortfall(family, weights, free_mib, total_mib, more=0, nodes=1):
     """Why a model of this many bytes, never measured, may not fit in memory that the
     system also uses, or "" when it should.
 
     With little else in memory, only weights that can't fit count against it: closing
-    programs would free nothing, and the rest is an estimate."""
+    programs would free nothing, and the rest is an estimate. `weights` is this
+    machine's share of a model split over `nodes`."""
     free, total = free_mib * MIB, total_mib * MIB
-    room = STAGED_ROOM if family in cards.OMNI - {"asr"} else ROOM
-    need = weights + max(2 * 1024**3, math.ceil(weights * 0.15)) + room
+    need = expected(family, weights, more)
     if free >= need or (free >= weights and free >= 0.75 * total):
         return ""
+    if weights >= total:
+        files = (
+            "Its share of this model takes" if nodes > 1 else "This model’s files take"
+        )
+        return (
+            f"{files} {math.ceil(weights / 1024**3)} GiB of memory, "
+            f"and this machine has {total // 1024**3} GiB in all."
+        )
+    model = "Its share of this model" if nodes > 1 else "This model"
     return (
-        f"This model may need about {math.ceil(need / 1024**3)} GiB of memory, and "
+        f"{model} may need about {math.ceil(need / 1024**3)} GiB of memory, and "
         f"{free // 1024**3} GiB is free. Close programs that use memory, then try "
         "again."
     )
@@ -675,7 +918,10 @@ def evaluate(
     runtime,
     install,
     replacing_live=False,
+    nodes=1,
+    pp=1,
 ):
+    """Whether one machine can run a model, or its share of one split over `nodes`."""
     by_index = {g["index"]: g for g in hardware.get("gpus", [])}
     gpus = [by_index[i] for i in indices if i in by_index]
     errors, warnings = [], []
@@ -690,13 +936,18 @@ def evaluate(
         ):
             errors.append("Install the source build tools on this peer.")
     if runtime == "docker" and hardware.get("docker") is False:
-        errors.append("Docker is unavailable on this peer.")
+        errors.append("Docker isn’t running on this peer, or its account can’t use it.")
     if card["family"] in cards.SPECIAL and runtime != "native":
         errors.append("This family requires a native package.")
     if card["family"] in cards.OMNI and count != 1:
         errors.append("Omni placement uses one GPU with the default pipeline.")
+    if card["family"] in cards.SPECIAL and nodes > 1:
+        errors.append("This kind of model runs on one machine.")
     heads = positive(config, "num_attention_heads")
-    if card["family"] not in cards.SPECIAL and count > 1 and heads and heads % count:
+    if count * nodes % pp:
+        errors.append("Pipeline stages must divide the number of GPUs.")
+    width = max(1, count * nodes // pp)
+    if card["family"] not in cards.SPECIAL and heads and heads % width:
         errors.append("Tensor parallelism must divide the model’s attention heads.")
     if len({g.get("name") for g in gpus}) > 1:
         errors.append("Choose matching GPU models for tensor parallelism.")
@@ -751,6 +1002,8 @@ def evaluate(
         settings,
         max(count, 1),
         hardware.get("unified", False),
+        nodes,
+        pp,
     )
     limits = [g.get("free_mib", 0) * MIB for g in gpus]
     if hardware.get("unified"):
@@ -759,25 +1012,32 @@ def evaluate(
     else:
         available = min(limits, default=0)
         known_free = bool(gpus) and all(g.get("total_mib", 0) > 0 for g in gpus)
+    short = ""
+    if hardware.get("unified") and known_free and not replacing_live:
+        # The launch refuses for the same reason.
+        short = shortfall(
+            card["family"],
+            budget["loaded"],
+            hardware["available_mib"],
+            hardware.get("ram_mib", 0),
+            budget["more_cache"],
+            nodes,
+        )
     if replacing_live:
         warnings.append(
             "Current free memory excludes what this worker releases during replacement."
         )
     elif known_free and available < budget["minimum"]:
         errors.append("Available memory cannot fit the target checkpoint.")
-    elif available and available < budget["required"]:
-        warnings.append(
-            "Estimated memory exceeds current free memory. Reduce context or concurrency, or add GPUs."
-        )
-    if not budget["complete"]:
-        warnings.append(
-            "Memory is a partial estimate. The runtime determines its remaining cache and workspace."
-        )
     if not available and not errors:
         warnings.append("Free GPU memory is unavailable.")
+    enough = known_free and available >= budget["required"]
     return {
         "errors": errors,
         "warnings": warnings,
+        # Refused at launch, expected to fit, or worth a try.
+        "short": short,
+        "fits": "no" if errors or short else "yes" if enough else "maybe",
         "available": available,
         "memory_pool": "shared memory" if hardware.get("unified") else "per GPU",
         **budget,
@@ -792,35 +1052,83 @@ def disk_check(path, required):
     return free
 
 
+def everywhere(found):
+    """Messages from several machines, naming the machine where only some have one.
+    `found` is each machine's list."""
+    result = []
+    for text in dict.fromkeys(text for own in found.values() for text in own):
+        having = [node[:8] for node, own in found.items() if text in own]
+        same = len(having) == len(found)
+        result.append(text if same else f"{' and '.join(having)}: {text}")
+    return result
+
+
+def together(parts):
+    """One split placement from each machine's share of it, in the order they are given.
+    The first machine takes the requests. The figures are for one machine, the one with
+    the least room to spare."""
+    tight = min(parts, key=lambda part: part["available"] - part["required"])
+    order = ("yes", "maybe", "no")
+    return {
+        **tight,
+        "errors": everywhere({part["node"]: part["errors"] for part in parts}),
+        "warnings": everywhere({part["node"]: part["warnings"] for part in parts}),
+        "short": " ".join(
+            everywhere({p["node"]: [p["short"]] if p["short"] else [] for p in parts})
+        ),
+        "fits": max((part["fits"] for part in parts), key=order.index),
+        "node": parts[0]["node"],
+        "members": [part["node"] for part in parts],
+        "held_by": sorted({name for part in parts for name in part["held_by"]}),
+        "remaining": max(part["remaining"] for part in parts),
+        "fetches": {part["node"]: part["remaining"] for part in parts},
+        "replacing": False,
+    }
+
+
 def plan(card, checkpoint, request, peers):
+    """Every place this model could go, best first, with whether it fits or why not."""
     metadata, config, draft = checkpoint
+    stages = request.get("pp", 1)
+    cards.check(type(stages) is int and stages >= 1, "Invalid pipeline stages")
     settings = tuning(card, config, request)
     runtime, install = request.get("runtime", "native"), request.get("install", "auto")
-    options, rejected = [], []
+    candidates = []
     selected = None
-    download = sum(
-        f["size"] for meta in metadata.values() for f in meta["files"].values()
-    )
+    # Machines that could hold a part of this model, by the kind of GPU they have.
+    alike = {}
+    assessors = {}
+    sizes = {
+        key: sum(f["size"] for f in meta["files"].values())
+        for key, meta in metadata.items()
+    }
     for node, peer in peers.items():
-        if not peer.get("online") or peer.get("busy"):
+        if not peer.get("online"):
             continue
         hardware = peer.get("hardware", {})
-        blocked = {
-            gpu
-            for w in peer.get("workers", {}).values()
+        holders = {
+            gpu: name
+            for name, w in peer.get("workers", {}).items()
             if w.get("state") not in ("stopped", "failed", "staged")
             for gpu in w.get("gpus", [])
         }
-        available = [g for g in hardware.get("gpus", []) if g["index"] not in blocked]
+        gpus = hardware.get("gpus", [])
         disk_free = hardware.get("disk_free")
+        # What this peer still has to fetch.
+        remaining = sum(
+            size for key, size in sizes.items() if key not in peer.get("cached", ())
+        )
 
         def assess(
             indices,
             replacing_live=False,
             hardware=hardware,
+            holders=holders,
             disk_free=disk_free,
+            remaining=remaining,
             peer=peer,
             node=node,
+            nodes=1,
         ):
             result = evaluate(
                 card,
@@ -833,18 +1141,42 @@ def plan(card, checkpoint, request, peers):
                 runtime,
                 install,
                 replacing_live,
+                nodes,
+                stages if nodes > 1 else 1,
             )
-            # A completed snapshot on this host can be deployed with hard links.
-            if (
-                disk_free is not None
-                and disk_free < download
-                and not peer.get("has_cache")
-            ):
+            if nodes > 1 and not peer.get("joint_start"):
+                result["errors"].append(
+                    "Update MindCluster on this machine to split a model with it."
+                )
+            # What this peer has downloaded is deployed with hard links.
+            if disk_free is not None and disk_free < remaining:
                 result["warnings"].append(
                     "Free disk is below the full download size. Existing partial or cached files may reduce this."
                 )
-            return {**result, "node": node, "gpus": indices}
+            held = sorted({holders[i] for i in indices if i in holders})
+            if held and not replacing_live:
+                result["errors"].append("In use by " + " and ".join(held) + ".")
+            if peer.get("busy"):
+                result["errors"].append(
+                    "This machine is busy with another change. Wait for it to finish."
+                )
+            if result["errors"]:
+                result["fits"] = "no"
+            return {
+                **result,
+                "node": node,
+                "gpus": indices,
+                "held_by": held,
+                "remaining": remaining,
+                "replacing": replacing_live,
+            }
 
+        assessors[node] = assess
+        for gpu in gpus:
+            if gpu["index"] not in holders:
+                alike.setdefault((hardware.get("arch"), gpu["name"]), {}).setdefault(
+                    node, {}
+                )[gpu["index"]] = gpu
         if node == request.get("node"):
             indices = request.get("gpus", [])
             current = peer.get("workers", {}).get(request.get("alias", ""), {})
@@ -853,47 +1185,93 @@ def plan(card, checkpoint, request, peers):
                 and current.get("gpus") == indices
                 and current.get("state") in ("ready", "draining")
             )
-            selected = assess(indices, replacing)
-            if not replacing and blocked.intersection(indices):
-                selected["errors"].append(
-                    "A worker already reserves one or more selected GPUs."
-                )
-        for name in sorted({g["name"] for g in available}):
+            selected = assess(indices, bool(replacing))
+        candidates += [assess([g["index"]]) for g in gpus]
+        free = [g for g in gpus if g["index"] not in holders]
+        for name in sorted({g["name"] for g in free}):
             same = sorted(
-                (g for g in available if g["name"] == name),
+                (g for g in free if g["name"] == name),
                 key=lambda g: (-g.get("free_mib", 0), g["index"]),
             )
-            for count in (1, 2, 4, 8, 16):
+            for count in (2, 4, 8, 16):
                 if count <= len(same):
-                    options.append(assess(sorted(g["index"] for g in same[:count])))
-        if not available:
-            rejected.append({"node": node, "errors": ["No unreserved NVIDIA GPUs."]})
+                    candidates.append(assess(sorted(g["index"] for g in same[:count])))
+
+    local = request.get("local")
+
+    def split(nodes, indices):
+        return together([assessors[n](indices, nodes=len(nodes)) for n in nodes])
+
+    def spare(node):
+        # Free memory counts the same whether it's the GPU's own or the machine's.
+        hardware = peers[node].get("hardware", {})
+        if hardware.get("unified"):
+            return hardware.get("available_mib", 0)
+        return max((g.get("free_mib", 0) for g in hardware.get("gpus", [])), default=0)
+
+    if card["family"] not in cards.SPECIAL:
+        for hosts in alike.values():
+            # The machines with the most free memory, and this one first among them. One
+            # that needs an update first is only offered when there is no other.
+            old = lambda n: not peers[n].get("joint_start")
+            ranked = sorted(hosts, key=lambda n: (old(n), -spare(n), n != local, n))
+            for size in (2, 4, 8, 16):
+                if size > len(ranked):
+                    break
+                nodes = sorted(ranked[:size], key=lambda n: n != local)
+                common = sorted(set.intersection(*(set(hosts[n]) for n in nodes)))
+                candidates += [split(nodes, [index]) for index in common]
+                for count in (2, 4, 8, 16):
+                    if count <= len(common):
+                        candidates.append(split(nodes, common[:count]))
+    members = request.get("members") or []
+    if len(members) > 1:
+        cards.check(
+            all(type(n) is str for n in members) and len(set(members)) == len(members),
+            "Choose distinct machines",
+        )
+        away = [n[:8] for n in members if n not in assessors]
+        cards.check(not away, " and ".join(away) + " is offline")
+        indices = request.get("gpus", [])
+        selected = split(members, indices)
+        kinds = {
+            (peers[n]["hardware"].get("arch"), g["name"])
+            for n in members
+            for g in peers[n]["hardware"].get("gpus", [])
+            if g["index"] in indices
+        }
+        if len(kinds) > 1:
+            selected["errors"].append("Choose machines with the same kind of GPU.")
+            selected["fits"] = "no"
 
     def score(candidate):
         free, required = candidate["available"], candidate["required"]
-        fits = bool(free and free >= required)
         size = len(candidate["gpus"])
         margin = free - required
+        fits = ("yes", "maybe", "no").index(candidate["fits"])
+        # A split model takes several machines and stops when one of them does, so any
+        # single machine that may do comes first.
+        fits = (fits == 2, "members" in candidate, fits)
         if settings["preset"] == "memory":
-            return (not fits, size, max(0, margin), candidate["node"])
+            return (fits, size, max(0, margin), candidate["node"])
         if settings["preset"] == "throughput":
-            return (not fits, -(free / max(1, required)), size, candidate["node"])
-        return (not fits, size, -margin, candidate["node"])
+            return (fits, -(free / max(1, required)), size, candidate["node"])
+        return (fits, size, -margin, candidate["node"])
 
-    ranked = sorted((p for p in options if not p["errors"]), key=score)
-    matching = ranked[0] if ranked else None
-    budget = (
-        matching or selected or estimate(card, metadata, config, draft, settings, 1)
-    )
-    rejected.extend(
-        {"node": p["node"], "errors": p["errors"]} for p in options if p["errors"]
-    )
+    candidates.sort(key=score)
     pin_revisions(card, metadata)
     return {
         "card": card,
         "settings": settings,
-        "budget": budget,
-        "recommendation": matching,
+        "budget": selected
+        or (candidates[0] if candidates else None)
+        or estimate(card, metadata, config, draft, settings, 1),
+        "candidates": candidates,
+        "recommendation": next((c for c in candidates if c["fits"] != "no"), None),
         "selected": selected,
-        "rejected": rejected,
+        # How many requests this model runs at once by itself, or 0 when that can't be
+        # set. Text models have it in their settings.
+        "usual_requests": usual_requests(card["family"], config)
+        if card["family"] in cards.OMNI
+        else 0,
     }
