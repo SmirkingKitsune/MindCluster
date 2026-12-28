@@ -6,6 +6,9 @@
 #include <vector>
 struct sqlite3;
 namespace mc {
+// Users and named endpoints are kept in collections that every version replicates, under
+// tenants of their own. A new collection would stop older peers from synchronizing.
+inline const string user_records = "users", endpoint_records = "endpoints";
 struct State {
     explicit State(const Config &);
     ~State();
@@ -54,6 +57,13 @@ struct State {
     // Deletes a conversation with its items, responses, summaries and its own memories, in
     // one write. Memories shared by every conversation stay.
     void forget_chat(const string &tenant, const string &cid);
+    // Deletes everything stored for a tenant.
+    void forget_tenant(const string &tenant);
+    // How many records of a kind each tenant has, by tenant.
+    J totals(const string &kind);
+    // The people whose data is kept apart, oldest first: {id, name, space, created_at}. A
+    // user's `space` is the tenant that holds their chats, memories and files.
+    J users();
     // The image files that stored messages use: SHA-256 of the tenant, SHA-256 of the file.
     std::vector<std::pair<string, string>> attachments();
     bool uses_attachment(const string &folder, const string &file);
@@ -65,7 +75,8 @@ struct State {
     string lookup(const string &key, bool manage);
     // The application record for a key, with its limits.
     J credential(const string &key, bool manage);
-    J issue(const string &name, bool manage, string token = "", J limits = J::object());
+    J issue(const string &name, bool manage, string token = "", J limits = J::object(),
+            const string &user = "");
     // Replaces an application's limits. An empty object removes them.
     J limit(const string &id, J limits);
 

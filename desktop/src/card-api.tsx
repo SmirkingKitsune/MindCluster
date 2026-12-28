@@ -77,6 +77,22 @@ function endpoints(
             ? "Replace BASE64_IMAGE with the base64 contents of a JPEG."
             : undefined,
         },
+        {
+          title: "Anthropic Messages",
+          path: "/v1/messages",
+          description:
+            "For apps made for Claude. They can send the key as x-api-key instead.",
+          payload: {
+            model,
+            max_tokens: 1024,
+            messages: [
+              {
+                role: "user",
+                content: "Explain tensor parallelism in one sentence.",
+              },
+            ],
+          },
+        },
         { title: "Find serving aliases", path: "/v1/models" },
       ];
     case "diffusion-language":
@@ -264,7 +280,8 @@ function CardAPIWorker({
         <code className="wrap">{base}</code>
         <p className="muted">
           Set MINDCLUSTER_KEY to an application key from Settings. Use a ready
-          model name or alias.
+          model name or alias. Connect has the addresses for other apps and
+          machines.
         </p>
         {!!worker?.card?.adapters?.length && (
           <p className="muted">

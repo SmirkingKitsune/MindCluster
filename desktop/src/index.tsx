@@ -7,6 +7,7 @@ import {
   House,
   MessagesSquare,
   Network,
+  Plug,
   Settings2,
 } from "lucide-react";
 import {
@@ -17,9 +18,11 @@ import {
   type App as Shared,
   type Data,
   type Preset,
+  type User,
   type View,
 } from "./data";
 import { Cluster } from "./cluster";
+import { Connect } from "./connect";
 import { Intelligence } from "./intelligence";
 import { Deploy } from "./deploy";
 import { Disconnected } from "./disconnected";
@@ -31,7 +34,7 @@ import { Memory } from "./memory";
 import { Models } from "./models";
 import { ChatStudio } from "./chat";
 import { Agents } from "./agents";
-import { Settings } from "./settings";
+import { Handover, Settings } from "./settings";
 import { Button, TitleBar, Working } from "./ui";
 import "./latent.css";
 import "./style.css";
@@ -45,6 +48,7 @@ const NAV: [View, typeof Network][] = [
   ["Chat", MessagesSquare],
   ["Agents", Bot],
   ["Memory", BrainCircuit],
+  ["Connect", Plug],
   ["Settings", Settings2],
 ];
 // The daemon usually answers within a couple of seconds of the app opening.
@@ -118,6 +122,31 @@ function App() {
       .map((w) => w.group_id ?? w.node + "/" + w.id),
   ).size;
   const up = link === "up" && status;
+
+  // Who this desktop belongs to. Until there are users, no one in particular.
+  const users: User[] = status?.users ?? [];
+  const user: string = status?.user ?? "";
+  // Another user's chats and results leave the window with them.
+  const last = useRef("");
+  const [seat, turn] = useState(0);
+  useEffect(() => {
+    if (last.current && last.current !== user) turn((n) => n + 1);
+    last.current = user;
+  }, [user]);
+  // This desktop's key, when it has chats of its own that a user's would hide.
+  const [moving, move] = useState<{ key: Data; user: User }>();
+  const assign = (account: string) =>
+    run("users", { action: "assign", key: status!.application, account });
+  async function become(account: string) {
+    const next = users.find((u) => u.id === account);
+    if (!next) return;
+    if (!user) {
+      const keys: Data[] = await call("applications").catch(() => []);
+      const key = keys.find((k) => k.id === status!.application);
+      if (key?.own_chats) return move({ key, user: next });
+    }
+    await assign(account);
+  }
   const shared: Shared = {
     run,
     go,
@@ -173,6 +202,21 @@ function App() {
                 }[link]
               }
             </div>
+            {users.length > 0 && (
+              <select
+                className="in"
+                aria-label="Current user"
+                value={user}
+                onChange={(e) => become(e.target.value)}
+              >
+                {!user && <option value="">Choose a user</option>}
+                {users.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.name}
+                  </option>
+                ))}
+              </select>
+            )}
             {status && (
               <div className="numeric muted">
                 127.0.0.1:{status.options.port}
@@ -187,6 +231,28 @@ function App() {
               <Button variant="ghost" size="sm" onClick={() => warn("")}>
                 Dismiss
               </Button>
+            </div>
+          )}
+          {up && users.length > 0 && !user && (
+            <div className="alert calm" role="status">
+              <span>
+                Choose who uses this desktop, to see their chats, memory and
+                agents.
+              </span>
+              <div className="row">
+                {users.slice(0, 4).map((u) => (
+                  <Button key={u.id} size="sm" onClick={() => become(u.id)}>
+                    {u.name}
+                  </Button>
+                ))}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => go("Settings")}
+                >
+                  Someone else
+                </Button>
+              </div>
             </div>
           )}
           <div hidden={view !== "Home"}>
@@ -213,14 +279,16 @@ function App() {
           {up && view === "Deploy" && (
             <Deploy key={visit} {...shared} preset={preset} />
           )}
-          {up && view === "Memory" && <Memory {...shared} />}
-          {up && view === "Agents" && <Agents {...shared} />}
+          {up && view === "Memory" && <Memory key={user} {...shared} />}
+          {up && view === "Agents" && <Agents key={user} {...shared} />}
+          {up && view === "Connect" && <Connect {...shared} />}
           {up && view === "Settings" && (
             <Settings {...shared} theme={theme} paint={dress} />
           )}
           {status && opened.has("Audio") && (
             <div hidden={!up || view !== "Audio"}>
               <AudioStudio
+                key={seat}
                 go={go}
                 active={!!up && view === "Audio"}
                 branch={view === "Audio" ? preset.branch : undefined}
@@ -231,6 +299,7 @@ function App() {
           {status && opened.has("Image") && (
             <div className="studio-mount" hidden={!up || view !== "Image"}>
               <ImageStudio
+                key={seat}
                 go={go}
                 active={!!up && view === "Image"}
                 branch={view === "Image" ? preset.branch : undefined}
@@ -241,6 +310,7 @@ function App() {
           {status && opened.has("Chat") && (
             <div className="chat-mount" hidden={!up || view !== "Chat"}>
               <ChatStudio
+                key={seat}
                 {...shared}
                 active={!!up && view === "Chat"}
                 branch={view === "Chat" ? preset.branch : undefined}
@@ -248,6 +318,19 @@ function App() {
                 visit={visit}
               />
             </div>
+          )}
+          {moving && (
+            <Handover
+              here
+              app={moving.key}
+              name="this desktop"
+              user={moving.user}
+              onClose={() => move(undefined)}
+              onConfirm={async () => {
+                await assign(moving.user.id);
+                move(undefined);
+              }}
+            />
           )}
         </main>
       </div>

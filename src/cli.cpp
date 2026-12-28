@@ -65,7 +65,8 @@ int main(int argc, char **argv) try {
     if (args.empty() || args[0] == "--help") {
         std::cout
             << R"(mindcluster [--data dir] [--user id] [--timeout ms] [--stream] command [JSON or -]
-status | profiles | cards | huggingface | aliases | agents | intelligence | plan | invite | pair | unpair | issue | applications | limits | revoke
+status | profiles | cards | huggingface | aliases | agents | intelligence | plan | invite | pair | unpair
+users | applications | issue | limits | revoke | endpoints
 worker | group | transfer
 history | branch | memory | edit | forget | respond | request METHOD /v1/...
 mindcluster update [--check] [--yes] installs the newest release built for this machine.

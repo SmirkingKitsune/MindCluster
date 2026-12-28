@@ -5,7 +5,7 @@ import {
   gpuList,
   list,
   reason,
-  short,
+  called,
   sum,
   type Data,
   type ModelCard,
@@ -72,7 +72,7 @@ export const sameSpot = (a: Spot, b: Spot) =>
   a.node === b.node &&
   a.gpus.join() === b.gpus.join() &&
   machines(a).toSorted().join() === machines(b).toSorted().join();
-export const namesOf = (spot: Spot) => list(machines(spot).map(short));
+export const namesOf = (spot: Spot) => list(machines(spot).map(called));
 export const spotName = (spot: Spot) =>
   namesOf(spot) +
   (spot.gpus.length ? ", " + gpuList(spot.gpus) : "") +

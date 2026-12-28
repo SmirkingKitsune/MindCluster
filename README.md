@@ -6,7 +6,7 @@ This is a development release. The CPU simulation, replication, desktop and reco
 
 ## Quick start
 
-The Linux desktop archive includes `MindCluster`, `resources/bin/mindclusterd`, `resources/bin/mindcluster` and `install.sh`. Extract it as root, run `install.sh` as root, then run the app as your own user, from the applications menu or the folder.
+The Linux desktop archive includes `MindCluster`, `resources/bin/mindclusterd`, `resources/bin/mindcluster` and `install.sh`. Extract it as root, run `install.sh` as root, then run the app as your own user, from the applications menu or the folder. Releases have an archive for ARM64 machines, such as DGX Spark, and one for x86-64. On x86-64, write `x64` for `arm64` in the commands and folder names here. Machines of both kinds can share a cluster.
 
 ```sh
 sudo tar -xzf MindCluster-linux-arm64.tar.gz -C /opt
@@ -18,7 +18,7 @@ To upgrade, open **Settings → Updates** and choose **Check for updates**, or r
 
 Electron's sandbox needs unprivileged user namespaces, which Ubuntu 24.04 allows only for programs with an AppArmor profile that permits them, or a `chrome-sandbox` helper owned by root with mode 4755. `install.sh` checks that no account but root can change the unpacked folder or the folders above it, gives `chrome-sandbox` that mode, and where AppArmor controls user namespaces installs `/etc/apparmor.d/mindcluster`. Like Ubuntu's profiles for Chromium-based browsers, the profile allows everything and only lets this copy of `MindCluster` create user namespaces. It also adds MindCluster and its icon to the applications menu with `/usr/local/share/applications/mindcluster.desktop`. The profile and the menu entry name the folder's path, so run `install.sh` again after moving the folder. `install.sh --check` reports what it would do without changing anything, and `sudo install.sh --remove` removes the profile and the menu entry before you delete the folder. If you extracted the archive as another user, extract it again with `sudo`.
 
-The desktop starts a local daemon if necessary. To have it start at boot and keep serving with the app closed, turn on **Settings → Start at boot**, which runs it as a systemd user service (see [Start at boot](docs/operations.md#start-at-boot)). MindCluster also shows an icon in the top bar, which keeps running when you close the window (see [Top bar](docs/operations.md#top-bar)). Open **Models**, pick a model and choose **Deploy** to acquire weights. Use **Settings** to issue application keys. No model downloads or host package changes happen at first launch.
+The desktop starts a local daemon if necessary. To have it start at boot and keep serving with the app closed, turn on **Settings → Start at boot**, which runs it as a systemd user service (see [Start at boot](docs/operations.md#start-at-boot)). MindCluster also shows an icon in the top bar, which keeps running when you close the window (see [Top bar](docs/operations.md#top-bar)). Open **Models**, pick a model and choose **Deploy** to acquire weights. Use **Settings** to issue application keys and **Connect** for the addresses other apps need. No model downloads or host package changes happen at first launch.
 
 **GPU deployments default to native SGLang with uv.** Each peer reuses a verified environment or installs an isolated release under its data directory. Docker remains optional. See [native provisioning](docs/operations.md#native-provisioning) for prerequisites, source builds, and rollback.
 
@@ -31,6 +31,8 @@ cmake --build build --parallel 4
 export MINDCLUSTER_HOME="$PWD/build/dev"
 build/mindclusterd --fake
 ```
+
+An ARM64 machine can also build for x86-64 (see [Build for x86-64](docs/operations.md#build-for-x86-64)).
 
 In another terminal, use the same data directory.
 
@@ -87,7 +89,7 @@ Local operators can use `POST /admin/cards` to list, save, delete, resolve, down
 
 ## Inference gateway
 
-All public inference routes authenticate with the application key. Use `GET /v1/models` to discover available model names and their `endpoints`. Supply a model or alias to target its replicas. If exactly one ready model supports an endpoint and input modality, you can omit the model on the routes below. For `/v1/responses`, that means one chat model, or one that can produce JSON-schema output when the request asks for it. If none is ready but scaling would start exactly one stopped model for the request, that model is used. Otherwise the request returns 404 when no model qualifies, or 400 asking you to specify one. A request missing a required field returns 400 with `code` set to `missing_required_parameter` and the field in `param`. The gateway shares capacity across aliases and retries transient failures on another eligible replica before it sends response bytes.
+All public inference routes authenticate with the application key, as `Authorization: Bearer` or `x-api-key`. A reply's `X-MindCluster-Node` header names the machine that answered, except on `/v1/responses`, where one reply can take several steps on different machines. Use `GET /v1/models` to discover available model names and their `endpoints`. Supply a model or alias to target its replicas. If exactly one ready model supports an endpoint and input modality, you can omit the model on the routes below. For `/v1/responses`, that means one chat model, or one that can produce JSON-schema output when the request asks for it. If none is ready but scaling would start exactly one stopped model for the request, that model is used. Otherwise the request returns 404 when no model qualifies, or 400 asking you to specify one. A request missing a required field returns 400 with `code` set to `missing_required_parameter` and the field in `param`. The gateway shares capacity across aliases and retries transient failures on another eligible replica before it sends response bytes.
 
 | Capability | Endpoints |
 | --- | --- |
@@ -95,6 +97,7 @@ All public inference routes authenticate with the application key. Use `GET /v1/
 | Retrieval and scoring | `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/classify`, `POST /v1/score`, `POST /v1/decisions` |
 | Image and video | `POST /v1/images/generations`, `POST /v1/images/edits`, `POST /v1/videos`, `GET /v1/videos`, `GET/DELETE /v1/videos/{id}`, `GET /v1/videos/{id}/content` |
 | Audio | `POST /v1/audio/speech`, `POST /v1/audio/transcriptions` |
+| Apps made for Claude | `POST /v1/messages` and `POST /v1/messages/count_tokens`, for text generation models (see [Use the Anthropic SDK](#use-the-anthropic-sdk)) |
 
 For vision, send an inline base64 image in a chat message’s `image_url` part, or in an `input_image` part of a Responses user message (see [Images in saved chats](#images-in-saved-chats)). It goes to a model whose checkpoint reads images. Naming one that doesn't returns 400 with `Choose a vision-capable model`. Transcription accepts multipart file uploads. Image edits take a multipart form with up to 10 images as repeated `image` or `image[]` files. The gateway refuses a `mask`, which SGLang Diffusion can't use, and `url` fields, which would make the worker fetch a URL. Speech responses and streamed chat responses preserve the worker’s format. SGLang text generation uses a cache scope derived from the application key and user header. Generated and edited images use `b64_json`, and the gateway removes the worker's file paths and URLs from the reply. An image model's entry in `/v1/models` lists its pipeline's tasks under `image_options`: `T2I` models take generations, `I2I` models take edits and `TI2I` models take both. A text model's entry can have `chat_options`, which its worker reads from the chat template at launch: `thinking` (`never`, `always` or `switchable`), the `efforts` it takes, its `default`, whether it calls `tools`, and its `context` in tokens. Set `reasoning.effort` to one of the efforts, or to `none` to turn off thinking that is switchable. Video jobs keep their original worker and application/user scope. Poll, download or delete using the returned gateway ID and the same application key and user header. Video submission retries explicit capacity rejections. If the worker is replaced, its video jobs are unavailable.
 
@@ -103,6 +106,20 @@ List routes, such as conversation items and response input items, return 20 item
 `metadata` on conversations and responses follows OpenAI's limits: an object of at most 16 keys of up to 64 characters, each with a string value of up to 512 characters. Other metadata returns 400 with `param` set to `metadata`. Updating a conversation's metadata replaces all of it.
 
 In the card’s API section, save a model alias for a deployment or an adapter. Headless operators can use `mindcluster aliases` to list mappings or `mindcluster aliases '{"action":"set","alias":"assistant","target":"qwen3"}'` to create or retarget a mapping. Use `{"action":"delete","alias":"assistant"}` to remove it. Aliases replicate across upgraded peers. Upgrade all peers before using replicated aliases or video job routing. Redeploy existing Diffusion workers to configure video output storage. On an external worker configuration, set `family` to advertise its capabilities, set `vision` to `true` for a text generation worker that reads images, and optionally set `media_kind` to `image` or `video` for a Diffusion worker. `"family": "vlm"` from earlier configurations still means a text generation worker that reads images.
+
+### Connect an app
+
+**Connect** in the desktop app shows where an app's requests go: the base URL for apps made for OpenAI (`http://127.0.0.1:9091/v1`) and for apps made for Claude (`http://127.0.0.1:9091`, with nothing after it), the routes each model has, and the machines that answer. **Test** sends a small real request to that address and says which machine answered and how long it took.
+
+A **named endpoint** is an address of its own for one model, such as `http://127.0.0.1:9091/e/coding/v1`, or `http://127.0.0.1:9091/e/coding` for apps made for Claude. Whatever model name an app sends there, the endpoint's model answers, and `GET /v1/models` lists only that one, under the endpoint's name. Point the endpoint at another model, adapter or alias, and the apps that use it stay as they are. Names take lowercase letters, digits and hyphens. Endpoints replicate, so every peer serves them. Use **Connect** or the CLI:
+
+```sh
+mindcluster endpoints '{"action":"save","name":"coding","target":"qwen3"}'
+mindcluster endpoints
+mindcluster endpoints '{"action":"delete","name":"coding"}'
+```
+
+Only apps on this machine can use these addresses until you turn on **Connect → Apps on other machines** (see [Take requests from other machines](docs/operations.md#take-requests-from-other-machines)).
 
 ## Agents and automation
 
@@ -113,6 +130,8 @@ An agent’s owning daemon runs its routines even when the desktop window is clo
 For one-on-one agent chats, add the recipient to the sender’s contact list and enable incoming agent chats on the recipient. An approved agent can initiate a conversation on its own or from the Chat tab. The receiving agent replies in one hop using its model and memory.
 
 Register a Streamable HTTP MCP endpoint in Tools, discover its tools, and grant access by tool name. The owning daemon uses HTTPS or HTTP loopback and keeps any configured bearer token in its private data directory. Supported protocol revisions are 2026-07-28 and 2025-11-25. With 2025-11-25, which keeps state in sessions, each agent run opens one session per server. Tool discovery and every call in the run share it, and it closes when the run ends. If the server ends the session early, MindCluster opens a new one and retries the request. New agents start without MCP or automation grants. Tool grants apply to both interactive chats and routines. Tool results and replies from other agents go back to the model marked as untrusted data, with an instruction not to follow instructions in them. Activity shows run status, discovery failures, and tool-call outcomes.
+
+When the cluster has [users](#users), each agent belongs to one, with its chats, memory, routines and activity. Other users don't see it, and an agent can contact only agents of the same user. MCP servers are shared by all users.
 
 Agent identities, conversations, schedules, and activity replicate between paired daemons. Upgrade paired peers before creating agents. Scheduled runs stay on the owning daemon during a partition and resume there after restart. Operators can manage agents through `mindcluster agents` or the local `/admin/agents` endpoint.
 
@@ -161,7 +180,7 @@ print(again.output_text)
 
 Ordinary requests are **stateless by default**. A request with `store: false` never accesses saved memory or writes prompt content. Volatile prefix reuse is scoped to the application, supplied user and storage mode. Clients without a user header share their application's anonymous cache scope.
 
-Enable managed state with `store: true`, a conversation ID, or a previous response ID. All three require a state-enabled key and `X-MindCluster-User`. Each key defines a distinct application namespace. Explicit `store: false` conflicts with either reference. A conversation and a previous response cannot be supplied together.
+Enable managed state with `store: true`, a conversation ID, or a previous response ID. All three require a state-enabled key and `X-MindCluster-User`. Each key defines a distinct application namespace. A key that belongs to one of the cluster's [users](#users) shares that user's namespace instead, and needs no header. Explicit `store: false` conflicts with either reference. A conversation and a previous response cannot be supplied together.
 
 A conversation resolves the latest merged timeline. A previous response replays its recorded item ancestry, independent of later timeline merges. The caller supplies fresh instructions on each request. A response branch reuses only unchanged memories that its parent saw. Model workers receive expanded input with storage disabled. Most recent local notes, global memories and a rolling summary are distinct from caller instructions.
 
@@ -192,9 +211,55 @@ Each reply sends the chat's newest images again, up to 40 MB. The model gets a s
 
 ### Storage and trust
 
-The daemon uses a private SQLite database in WAL mode. Every paired peer receives managed data, including application credential hashes. The `X-MindCluster-User` ID is stored only as a SHA-256 hash inside each tenant key. Earlier versions also stored every raw ID and replicated it. This version erases those copies from the database and its event log on first start, and drops them from updates sent by peers that haven't been upgraded. Those peers keep their own copies until you upgrade them. Anyone with the database who guesses an ID, such as an email address, can confirm it against the hash, so send opaque IDs if that matters. Enrollment confers full cluster trust. Removing a peer stops further replication to it, but it keeps what it already received. Each side of a partition remains writable. Acknowledged writes are durable locally and may be lost if that host is destroyed before replication. Revocations also propagate asynchronously. Keep the API on loopback or behind an authenticated TLS proxy that only forwards the public API. Model workers listen on loopback and answer only requests that carry their key, which only the daemon holds, so other accounts on a GPU host can't bypass application keys or tenant isolation.
+The daemon uses a private SQLite database in WAL mode. Every paired peer receives managed data, including application credential hashes. The `X-MindCluster-User` ID is stored only as a SHA-256 hash inside each tenant key. Earlier versions also stored every raw ID and replicated it. This version erases those copies from the database and its event log on first start, and drops them from updates sent by peers that haven't been upgraded. Those peers keep their own copies until you upgrade them. Anyone with the database who guesses an ID, such as an email address, can confirm it against the hash, so send opaque IDs if that matters. Enrollment confers full cluster trust. Removing a peer stops further replication to it, but it keeps what it already received. Each side of a partition remains writable. Acknowledged writes are durable locally and may be lost if that host is destroyed before replication. Revocations also propagate asynchronously. Keep the API on loopback or behind an authenticated TLS proxy that only forwards the public API. An `api_address` takes application requests over plain HTTP, so use one only on a private network. Model workers listen on loopback and answer only requests that carry their key, which only the daemon holds, so other accounts on a GPU host can't bypass application keys or tenant isolation.
 
 Deletion creates a replicated tombstone. It removes access to the addressed resource. Conversation deletion leaves items and independently saved responses intact. Replication events keep content until they are pruned, by default an hour after every peer has them and at most 7 days. Ancestry snapshots, derived memories and backups can retain content. This is logical deletion, with no secure-erasure guarantee. Use stateless requests for data that should never be persisted.
+
+## Use the Anthropic SDK
+
+Apps written for Anthropic's Messages API work with any text generation model. Set their base URL to the daemon's address without `/v1`, and use an application key as the API key.
+
+```python
+import os
+from anthropic import Anthropic
+
+client = Anthropic(
+    api_key=os.environ["MINDCLUSTER_KEY"],
+    base_url="http://127.0.0.1:9091",
+)
+message = client.messages.create(
+    model="test-model",  # replace with a deployed alias
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "Hello"}],
+)
+print("".join(block.text for block in message.content if block.type == "text"))
+```
+
+Many tools read `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY` instead. If a tool insists on particular model names, save an alias with that name, or give it a named endpoint, which ignores the name.
+
+SGLang answers these requests itself, so streaming, tools, system prompts and thinking work as far as the model supports them. The gateway passes on `model`, `messages`, `max_tokens`, `stop_sequences`, `stream`, `system`, `temperature`, `thinking`, `tool_choice`, `tools`, `top_k`, `top_p` and `output_config`. It leaves out other fields, such as `metadata` and `cache_control`, which only tune Anthropic's own service. It refuses `container`, `mcp_servers` and `thread` with 400, because an answer without them would be wrong. Images must be inline base64 PNG, JPEG, WebP or GIF: the gateway refuses URLs and file IDs, so no worker fetches one, and it refuses `document` blocks. Tools that run on Anthropic's servers, such as web search, aren't available. SGLang 1.0.0 reports `end_turn` for a reply that ended at a stop sequence, and it doesn't enforce a thinking `budget_tokens`. Errors have the Messages API's shape on these routes. `GET /v1/models` does too when the request has an `anthropic-version` header, and then lists only models that take these requests.
+
+These routes are always stateless: MindCluster saves no chat and uses no memory. Counting tokens doesn't count toward a key's limits. A peer that runs a version before 0.6.0 doesn't take these requests.
+
+## Users
+
+A cluster can have several users, each with their own chats, memory, files and agents. Add them in **Settings → Users**. Without users, everything works as before, and each application key has its own data.
+
+Every application key can belong to one user. All of a user's keys share that user's data on every machine, so a user who chooses the same name on two desktops sees the same chats on both. Choose a key's user in **Settings → Application keys**. The app at a desktop also has a key, and choosing the current user at the bottom of the sidebar changes that key's user. An app can't pick another user: for a key with a user, the gateway ignores `X-MindCluster-User`. A key without a user keeps data of its own for each `X-MindCluster-User`, as before.
+
+The first user gets the desktop where you add them, with the chats, memory and agents already there. The same goes for a user added on another desktop that has no user yet. If you give an existing key to a user instead, the chats saved with that key are neither deleted nor merged. They're out of sight until you set the key back to **No user**.
+
+Deleting a user deletes their chats, memory, files and agents on every machine, and their keys stop working until you choose another user for them. Deleting the last user instead leaves each key with data of its own again. Users separate data. They aren't accounts with passwords: anyone who can open the desktop app or read the data folder can see every user's data. Upgrade every peer first. The daemon refuses to add a user while a connected peer runs a version without them.
+
+```sh
+mindcluster users '{"action":"create","name":"Robin"}'
+mindcluster users
+mindcluster issue '{"name":"editor","state":true,"account":"Robin"}'
+mindcluster users '{"action":"assign","key":"APPLICATION_ID","account":"Robin"}'
+mindcluster memory '{"account":"Robin"}'
+```
+
+An empty `account` in `assign` takes a key back from its user. `rename` takes the user's `id` and a `name`, and `delete` an `id`.
 
 ## Data and network access
 
@@ -216,7 +281,7 @@ ctest --test-dir build --output-on-failure -j4
 
 The provisioning suite checks installation policy without external dependencies. To include the offline process and build tests, put `uv` on PATH, run `uv python install 3.12` and set `MC_TEST_UV_PYTHON` to the absolute directory printed by `uv python dir`. Those tests use real uv and a small local package in place of SGLang and Torch.
 
-The SDK test skips when the Python SDK is absent. The GPU suite skips unless the live environment is explicitly configured. To run the desktop end-to-end test, start a fresh simulated daemon in a dedicated directory and run `pnpm test` in `desktop` with `MINDCLUSTER_HOME` pointing to it. Set `MC_HEADLESS=1` on a host without a display. The test creates a conversation, memory and invitation in that profile, and checks for updates against a local stand-in for GitHub. `pnpm test:unit` checks how the desktop app renders model replies, describes a deployment's progress, polls the daemon, maps its studios, reads chats, encodes recordings, draws waveforms, draws model diagrams and follows an update, with no daemon or window. The `update` suite in ctest downloads and installs updates into fake desktop and headless installations, also from a local stand-in. `pnpm test:audio` runs the Audio studio end to end with a fake microphone, `pnpm test:image` runs the Image studio end to end, `pnpm test:chat` runs the Chat studio end to end with stand-in models, an MCP server and a fake microphone, and `pnpm test:models` runs Models, Deploy and Cluster end to end with a stand-in library and three stand-in machines. Each starts its own simulated daemon from `build/mindclusterd` and stand-in workers on free ports, and removes both when it finishes.
+The SDK test skips when the Python SDK is absent. The GPU suite skips unless the live environment is explicitly configured. To run the desktop end-to-end test, start a fresh simulated daemon in a dedicated directory and run `pnpm test` in `desktop` with `MINDCLUSTER_HOME` pointing to it. Set `MC_HEADLESS=1` on a host without a display. The test creates a conversation, memory and invitation in that profile, and checks for updates against a local stand-in for GitHub. `pnpm test:unit` checks how the desktop app renders model replies, describes a deployment's progress, polls the daemon, maps its studios, reads chats, encodes recordings, draws waveforms, draws model diagrams and follows an update, with no daemon or window. The `update` suite in ctest downloads and installs updates into fake desktop and headless installations, also from a local stand-in. `pnpm test:audio` runs the Audio studio end to end with a fake microphone, `pnpm test:image` runs the Image studio end to end, `pnpm test:chat` runs the Chat studio end to end with stand-in models, an MCP server and a fake microphone, `pnpm test:models` runs Models, Deploy and Cluster end to end with a stand-in library and three stand-in machines, and `pnpm test:connect` pairs two machines and runs users, application keys and Connect end to end. Each starts its own simulated daemon from `build/mindclusterd` and stand-in workers on free ports, and removes both when it finishes.
 
 See [Extraction performance](docs/extraction-performance.md) for background scheduling, queue latency and the foreground trade-off.
 

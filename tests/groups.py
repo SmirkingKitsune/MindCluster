@@ -78,7 +78,7 @@ def states(*pair):
 
 
 def pair():
-    first, second = Node(), Node()
+    first, second = Node(name="studio"), Node(name="attic")
     second.admin("pair", first.admin("invite"))
     return first, second
 
@@ -190,7 +190,7 @@ def refuses(first, second):
     wait(lambda: states(first, second) == ["failed", "failed"])
     assert worker(second)["error"] == "No space left"
     assert worker(first)["error"] == (
-        f"The part on {second.id[:8]} didn’t start. No space left"
+        "The part on attic didn’t start. No space left"
     ), worker(first)
     # Failed parts free their machines.
     (second.root / "broken").unlink()

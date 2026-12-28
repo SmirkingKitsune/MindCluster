@@ -24,7 +24,7 @@ import {
   omniFamily,
   plural,
   reason,
-  short,
+  called,
   blames,
   fellOn,
   specialFamily,
@@ -337,11 +337,11 @@ function Form({
   const problem: [string, string] | undefined = clash
     ? [
         "Choose another name",
-        `${alias} is a different model on ${short(twin.node)}.`,
+        `${alias} is a different model on ${called(twin.node)}.`,
       ]
     : !peer
       ? [
-          `${short(away)} is offline`,
+          `${called(away)} is offline`,
           split
             ? "Choose another machine, or wait for it to return."
             : "Choose a GPU on another machine.",
@@ -375,14 +375,14 @@ function Form({
               ]
             : working
               ? [
-                  `${short(working.id)} is busy`,
+                  `${called(working.id)} is busy`,
                   settingUp
                     ? `It’s still ${DOING[settingUp.state]} ${settingUp.id}. Wait for it to finish.`
                     : "Wait for another change on it to finish.",
                 ]
               : broken
                 ? [
-                    `${short(broken.id)} can’t run it natively`,
+                    `${called(broken.id)} can’t run it natively`,
                     `${toolkitFix(broken.hardware.native.error)} Or choose Docker under More settings.`,
                   ]
                 : !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$/.test(alias)
@@ -429,7 +429,7 @@ function Form({
       : fetches.length === members.length &&
           fetches.every(([, bytes]) => bytes === remaining)
         ? `Each machine downloads ${gigabytes(remaining)} first.`
-        : `${list(fetches.map(([id, bytes]) => `${short(id)} downloads ${gigabytes(bytes)}`))} first.`;
+        : `${list(fetches.map(([id, bytes]) => `${called(id)} downloads ${gigabytes(bytes)}`))} first.`;
   // The machines whose part isn't ready to load yet. None loads before the others.
   const behind = sent
     ? machines(sent).filter(
@@ -446,23 +446,23 @@ function Form({
     if (copying)
       return {
         tone: "wait",
-        title: `Copying weights from ${short(source)}`,
+        title: `Copying weights from ${called(source)}`,
         text: "Then it starts here.",
       };
     if (going && sent!.members) {
       const all = namesOf(sent!);
       const waiting = sent!.members.filter((id) => !behind.includes(id));
-      const mine = own && own.node === status.id ? `${short(own.node)}: ` : "";
+      const mine = own && own.node === status.id ? `${called(own.node)}: ` : "";
       return {
         tone: "wait",
         title: !behind.length
           ? `Loading on ${all}`
           : waiting.length
-            ? `Waiting for ${list(behind.map(short))}`
+            ? `Waiting for ${list(behind.map(called))}`
             : `Provisioning on ${all}`,
         text: !behind.length
           ? `Each machine loads its share.${took(place?.startup_ms)}`
-          : `${waiting.length ? `${list(waiting.map(short))} ${waiting.length > 1 ? "are" : "is"} ready to load. ` : ""}${behind.includes(own?.node ?? node) ? mine + setup.text : "They load together once every machine has its files."}`,
+          : `${waiting.length ? `${list(waiting.map(called))} ${waiting.length > 1 ? "are" : "is"} ready to load. ` : ""}${behind.includes(own?.node ?? node) ? mine + setup.text : "They load together once every machine has its files."}`,
       };
     }
     if (going)
@@ -509,7 +509,7 @@ function Form({
         title: `It can’t run ${on}`,
         text: place.errors.join(" "),
       };
-    const need = `${split ? "Each machine" : "It"} needs about ${memory(needs(place))}, and ${memory(place.available)} is free${split ? ` on ${short(tight.id)}` : place.memory_pool === "per GPU" && gpus.length > 1 ? " on each GPU" : ""}.`;
+    const need = `${split ? "Each machine" : "It"} needs about ${memory(needs(place))}, and ${memory(place.available)} is free${split ? ` on ${called(tight.id)}` : place.memory_pool === "per GPU" && gpus.length > 1 ? " on each GPU" : ""}.`;
     if (place.short || place.fits === "no")
       return {
         tone: "bad",
@@ -742,12 +742,12 @@ function Form({
               {split
                 ? `Split the model across ${names}`
                 : twins.length === 1
-                  ? `Split the model across ${list([node, twins[0].id].map(short))}`
+                  ? `Split the model across ${list([node, twins[0].id].map(called))}`
                   : "Split the model across machines"}
             </label>
             <p className="muted">
               {split
-                ? `Each machine downloads the whole model and loads its share. ${short(node)} takes the requests.${
+                ? `Each machine downloads the whole model and loads its share. ${called(node)} takes the requests.${
                     twins.length > 1
                       ? " Pick a GPU on another machine to add it, or a chosen one to leave it out."
                       : ""
@@ -848,11 +848,11 @@ function Form({
             </Field>
             <span className={"how-note " + (clash ? "warn" : "muted")}>
               {clash
-                ? `${alias} on ${short(twin.node)} is a different model. Apps would get either one.`
+                ? `${alias} on ${called(twin.node)} is a different model. Apps would get either one.`
                 : same && !sent
-                  ? `${short(same.node)} already has a ${alias}. Deploying replaces it, once it has no active requests.`
+                  ? `${called(same.node)} already has a ${alias}. Deploying replaces it, once it has no active requests.`
                   : twin
-                    ? `Peers that share a name share its requests, so this adds to ${alias} on ${short(twin.node)}.`
+                    ? `Peers that share a name share its requests, so this adds to ${alias} on ${called(twin.node)}.`
                     : ""}
             </span>
           </div>
@@ -960,7 +960,7 @@ function Form({
             </Field>
             {split && (
               <>
-                <Field label={"Meeting address on " + short(node)}>
+                <Field label={"Meeting address on " + called(node)}>
                   <input
                     className="in code"
                     placeholder="Automatic"
@@ -989,7 +989,7 @@ function Form({
                   {node === status.id &&
                     sources.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {short(p.id)}
+                        {called(p.id)}
                       </option>
                     ))}
                 </select>
@@ -1039,7 +1039,7 @@ function Form({
             <Budget
               segments={bar.segments}
               total={bar.total}
-              where={split ? short(tight.id) : spotName(chosen)}
+              where={split ? called(tight.id) : spotName(chosen)}
             />
           </section>
         )}
@@ -1379,7 +1379,7 @@ function Advice({
               </strong>
               {best.placements.map((p: Data) => (
                 <span key={p.node} className="numeric">
-                  {short(p.node)}, GPU {p.gpu}
+                  {called(p.node)}, GPU {p.gpu}
                   {p.required_mib ? `, ${gib(p.required_mib)} GiB budget` : ""}
                   {p.action === "reuse"
                     ? `, Reuse ${p.id}`

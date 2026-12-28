@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import {
   call,
+  called,
   lastSeen,
   list,
+  plural,
   reason,
   short,
   type App,
   type Data,
   type Peer,
+  type User,
 } from "./data";
 import { toolkitFix } from "./cluster";
 import { Markdown } from "./markdown";
@@ -19,7 +22,7 @@ function Pair({ run, status }: App) {
   const [invite, make] = useState<{ text: string; until: number }>();
   const [now, clock] = useState(Date.now());
   const [incoming, paste] = useState("");
-  const [joined, join] = useState("");
+  const [joined, join] = useState<{ id: string; name?: string }>();
   useEffect(() => {
     if (!invite) return;
     const timer = setInterval(() => clock(Date.now()), 1000);
@@ -96,7 +99,7 @@ function Pair({ run, status }: App) {
                 value={incoming}
                 onChange={(e) => {
                   paste(e.target.value);
-                  join("");
+                  join(undefined);
                 }}
               />
             </div>
@@ -105,13 +108,22 @@ function Pair({ run, status }: App) {
               onClick={async () => {
                 const r = await run("pair", offer);
                 if (!r) return;
-                join(r.id);
+                join(r);
                 paste("");
               }}
             >
               Join cluster
             </Button>
           </div>
+          {offer && (
+            <div>
+              This joins the cluster of{" "}
+              <span className="code strong">
+                {offer.name || short(offer.id)}
+              </span>
+              .
+            </div>
+          )}
           {incoming.trim() && !offer && (
             <div className="bad">
               That isn’t a complete invitation. Copy the whole line from the
@@ -120,7 +132,11 @@ function Pair({ run, status }: App) {
           )}
           {joined && (
             <div role="status">
-              Paired with <span className="code">{short(joined)}</span>.
+              Paired with{" "}
+              <span className="code strong">
+                {joined.name || short(joined.id)}
+              </span>
+              .
             </div>
           )}
         </div>
@@ -140,17 +156,32 @@ function Members({ run, peers }: App) {
     >
       <div className="stack wide">
         <table>
+          <thead>
+            <tr>
+              <th>Machine</th>
+              <th>ID</th>
+              <th>Connection</th>
+              <td />
+            </tr>
+          </thead>
           <tbody>
             {others.map((peer) => (
               <tr key={peer.id}>
-                <td className="code">{short(peer.id)}</td>
+                <th scope="row" className="code strong">
+                  {peer.name || "Unnamed"}
+                </th>
+                <td className="code muted">{short(peer.id)}</td>
                 <td className={peer.online ? "muted" : "warn"}>
                   {peer.online
                     ? "Online"
                     : "Offline, " + lastSeen(peer.last_seen)}
                 </td>
                 <td style={{ textAlign: "right" }}>
-                  <Button variant="danger" onClick={() => ask(peer)}>
+                  <Button
+                    variant="danger"
+                    aria-label={"Remove " + called(peer.id)}
+                    onClick={() => ask(peer)}
+                  >
                     Remove
                   </Button>
                 </td>
@@ -161,7 +192,7 @@ function Members({ run, peers }: App) {
       </div>
       {target && (
         <Confirm
-          title={`Remove ${short(target.id)} from the cluster?`}
+          title={`Remove ${called(target.id)} from the cluster?`}
           keep="Keep machine"
           action="Remove machine"
           onClose={() => ask(undefined)}
@@ -266,30 +297,250 @@ function Limits({
   );
 }
 
-function Keys({ run, tick, peers }: App) {
+// The people who share the cluster. Each has chats, memories, files and agents of their
+// own, on whichever machine they use.
+function Users({ run, tick, status }: App) {
+  const [rows, set] = useState<Data[]>([]);
+  const [name, type] = useState("");
+  const [renaming, rename] = useState<Data>();
+  const [target, ask] = useState<Data>();
+  useEffect(() => {
+    call("users")
+      .then(set)
+      .catch(() => {});
+  }, [tick, JSON.stringify(status.users)]);
+  const has = (u: Data) =>
+    list([
+      plural(u.chats, "chat"),
+      u.memories === 1 ? "1 memory" : `${u.memories} memories`,
+      plural(u.agents, "agent"),
+    ]);
+  // A desktop without a user goes to the next one made here.
+  const claims = !status.user;
+  return (
+    <Section
+      title="Users"
+      note="Each user has their own chats, memory, files and agents, and an application key gives an app one user’s. There are no passwords: anyone who can open this app can switch users."
+    >
+      <div className="stack wide">
+        {rows.length > 0 && (
+          <table>
+            <thead>
+              <tr>
+                <th style={{ width: "28%" }}>User</th>
+                <th style={{ width: "40%" }}>Has</th>
+                <th style={{ width: "10%" }}>Keys</th>
+                <td style={{ width: "22%" }} />
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((u) => (
+                <tr key={u.id}>
+                  <th scope="row" className="wrap">
+                    {u.name}
+                    {u.id === status.user && (
+                      <span className="muted"> · this desktop</span>
+                    )}
+                  </th>
+                  <td>{has(u)}</td>
+                  <td className="numeric">{u.keys.length}</td>
+                  <td className="end">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-label={"Rename " + u.name}
+                      onClick={() => rename(u)}
+                    >
+                      Rename
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-label={"Delete " + u.name}
+                      onClick={() => ask(u)}
+                    >
+                      Delete
+                    </Button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        <form
+          className="row"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (await run("users", { action: "create", name: name.trim() }))
+              type("");
+          }}
+        >
+          <input
+            className="in grow"
+            aria-label="New user’s name"
+            placeholder="Name"
+            maxLength={64}
+            value={name}
+            onChange={(e) => type(e.target.value)}
+          />
+          <Button type="submit" disabled={!name.trim()}>
+            Add user
+          </Button>
+        </form>
+        {claims && (
+          <span className="muted">
+            {rows.length
+              ? "This desktop has no user, so a new one gets it, with the chats and memory saved on it."
+              : "The first user gets this desktop, with the chats, memory and agents already here."}
+          </span>
+        )}
+      </div>
+      {renaming && (
+        <Rename user={renaming} run={run} onClose={() => rename(undefined)} />
+      )}
+      {target && (
+        <Confirm
+          title={`Delete ${target.name}?`}
+          keep="Keep user"
+          action="Delete user"
+          onClose={() => ask(undefined)}
+          onConfirm={async () => {
+            await run("users", { action: "delete", id: target.id });
+            ask(undefined);
+          }}
+        >
+          This deletes {has(target)} on every machine, and it can’t be undone.
+          {target.keys.length > 0 &&
+            rows.length > 1 &&
+            ` ${target.keys.length === 1 ? "Their key stops" : `Their ${target.keys.length} keys stop`} working until you choose another user for ${target.keys.length === 1 ? "it" : "them"}.`}
+        </Confirm>
+      )}
+    </Section>
+  );
+}
+
+/** Asked before a key with saved chats of its own starts showing a user's. */
+export function Handover({
+  app,
+  name,
+  user,
+  here,
+  onClose,
+  onConfirm,
+}: {
+  app: Data;
+  name: string;
+  user: User;
+  // It's this desktop's own key.
+  here?: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <Confirm
+      title={`Use ${user.name}’s chats for ${name}?`}
+      keep="Leave it"
+      action={`Use ${user.name}’s`}
+      onClose={onClose}
+      onConfirm={onConfirm}
+    >
+      It has {plural(app.own_chats, "saved chat")} of its own. They aren’t
+      deleted or added to {user.name}’s, but you won’t see them unless you
+      choose No user for this key in Settings.
+      {here &&
+        " To keep them in view, add a user in Settings instead: a new user gets this desktop’s chats."}
+    </Confirm>
+  );
+}
+
+function Rename({
+  user,
+  run,
+  onClose,
+}: {
+  user: Data;
+  run: App["run"];
+  onClose: () => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => ref.current?.showModal(), []);
+  const [name, type] = useState<string>(user.name);
+  const [failed, fail] = useState(false);
+  return (
+    <dialog ref={ref} aria-label={`Rename ${user.name}`} onClose={onClose}>
+      <form
+        className="stack"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          const change = { action: "rename", id: user.id, name: name.trim() };
+          if (await run("users", change)) onClose();
+          else fail(true);
+        }}
+      >
+        <h2 className="title">Rename {user.name}</h2>
+        <Field label="Name">
+          <input
+            className="in"
+            maxLength={64}
+            value={name}
+            onChange={(e) => type(e.target.value)}
+          />
+        </Field>
+        {failed && (
+          <p className="bad" role="alert">
+            The name wasn’t saved. Another user may have it.
+          </p>
+        )}
+        <div className="row" style={{ justifyContent: "flex-end" }}>
+          <Button onClick={onClose}>Cancel</Button>
+          <Button type="submit" variant="primary" disabled={!name.trim()}>
+            Save name
+          </Button>
+        </div>
+      </form>
+    </dialog>
+  );
+}
+
+function Keys({ run, tick, peers, status }: App) {
   const [apps, set] = useState<Data[]>([]);
   const [name, type] = useState("");
   const [saves, allow] = useState(false);
   const [issued, reveal] = useState<{ name: string; key: string }>();
   const [target, ask] = useState<Data>();
   const [limiting, limit] = useState<Data>();
+  const users: User[] = status.users ?? [];
+  const [whose, own] = useState("");
+  // A key whose own chats would go out of sight, and the user chosen for it.
+  const [moving, move] = useState<{ key: Data; user: User }>();
+  const assign = (key: Data, account: string) =>
+    run("users", { action: "assign", key: key.id, account });
+  // Every machine's app has a key called Desktop.
+  const label = (a: Data) => {
+    const peer = peers.find((p) => p.application === a.id);
+    return peer ? `${a.name} on ${called(peer.id)}` : a.name;
+  };
   useEffect(() => {
     call("applications")
       .then(set)
       .catch(() => {});
   }, [tick]);
-  const away = peers.filter((p) => !p.online).map((p) => short(p.id));
+  const away = peers.filter((p) => !p.online).map((p) => called(p.id));
   return (
     <Section
       title="Application keys"
-      note="Give each app its own key. Apps can’t see each other’s chats or memories."
+      note={
+        users.length
+          ? "Give each app its own key, and choose whose chats and memory it uses. A key without a user has its own."
+          : "Give each app its own key. Apps can’t see each other’s chats or memories."
+      }
     >
       <div className="stack wide">
         <table>
           <thead>
             <tr>
               <th style={{ width: "24%" }}>Application</th>
-              <th style={{ width: "14%" }}>ID</th>
+              <th style={{ width: "14%" }}>{users.length ? "User" : "ID"}</th>
               <th style={{ width: "22%" }}>Saving</th>
               <th style={{ width: "20%" }}>Limits</th>
               <td style={{ width: "20%" }} />
@@ -299,14 +550,45 @@ function Keys({ run, tick, peers }: App) {
             {apps.map((a) => (
               <tr key={a.id}>
                 <th scope="row" className="wrap">
-                  {a.name}
+                  {label(a)}
                 </th>
-                <td className="code muted">{short(a.id)}</td>
+                {users.length ? (
+                  <td>
+                    <select
+                      className="in"
+                      aria-label={"User for " + label(a)}
+                      value={users.some((u) => u.id === a.user) ? a.user : ""}
+                      onChange={(e) => {
+                        const user = users.find((u) => u.id === e.target.value);
+                        if (user && !a.user && a.own_chats)
+                          move({ key: a, user });
+                        else assign(a, user?.id ?? "");
+                      }}
+                    >
+                      <option value="">
+                        {a.user && !users.some((u) => u.id === a.user)
+                          ? "Deleted user"
+                          : "No user"}
+                      </option>
+                      {users.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.name}
+                        </option>
+                      ))}
+                    </select>
+                  </td>
+                ) : (
+                  <td className="code muted">{short(a.id)}</td>
+                )}
                 <td>{a.state ? "Chats and memory" : "Nothing is saved"}</td>
                 <td>{limitText(a.limits)}</td>
                 <td className="end">
                   {a.name === "Desktop" ? (
-                    <span className="muted">This app</span>
+                    <span className="muted">
+                      {!status.application || a.id === status.application
+                        ? "This app"
+                        : "A paired machine’s app"}
+                    </span>
                   ) : (
                     <>
                       <Button
@@ -337,11 +619,15 @@ function Keys({ run, tick, peers }: App) {
           style={{ columnGap: 16 }}
           onSubmit={async (e) => {
             e.preventDefault();
-            const label = name.trim();
-            if (!label) return;
-            const r = await run("issue", { name: label, state: saves });
+            const title = name.trim();
+            if (!title) return;
+            const r = await run("issue", {
+              name: title,
+              state: saves,
+              ...(whose ? { account: whose } : {}),
+            });
             if (!r) return;
-            reveal({ name: label, key: r.key });
+            reveal({ name: title, key: r.key });
             type("");
             allow(false);
           }}
@@ -356,6 +642,22 @@ function Keys({ run, tick, peers }: App) {
               onChange={(e) => type(e.target.value)}
             />
           </div>
+          {users.length > 0 && (
+            <select
+              className="in"
+              style={{ flex: "0 1 140px" }}
+              aria-label="User for the new key"
+              value={whose}
+              onChange={(e) => own(e.target.value)}
+            >
+              <option value="">No user</option>
+              {users.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.name}
+                </option>
+              ))}
+            </select>
+          )}
           <label className="check">
             <input
               type="checkbox"
@@ -386,6 +688,18 @@ function Keys({ run, tick, peers }: App) {
           run={run}
           several={peers.length > 1}
           onClose={() => limit(undefined)}
+        />
+      )}
+      {moving && (
+        <Handover
+          app={moving.key}
+          name={label(moving.key)}
+          user={moving.user}
+          onClose={() => move(undefined)}
+          onConfirm={async () => {
+            await assign(moving.key, moving.user.id);
+            move(undefined);
+          }}
         />
       )}
       {target && (
@@ -430,7 +744,7 @@ function Machine({
       title="This machine"
       note={
         managed
-          ? "Saving restarts the local daemon. Deployed models keep running."
+          ? `Peers know it as ${called(status.id)}. Saving restarts the local daemon. Deployed models keep running.`
           : "This daemon wasn’t started by the app. Change its JSON configuration and restart it there."
       }
     >
@@ -991,7 +1305,7 @@ function Diagnostics({ status, online }: App) {
             return (
               <tr key={p.id}>
                 <th scope="row" className="code">
-                  {short(p.id)}
+                  {called(p.id)}
                 </th>
                 <td>
                   {native?.cuda ? (
@@ -1035,6 +1349,7 @@ export function Settings(
       <h1 className="title">Settings</h1>
       <Pair {...app} />
       <Members {...app} />
+      <Users {...app} />
       <Keys {...app} />
       <Machine {...app} />
       <HuggingFace />

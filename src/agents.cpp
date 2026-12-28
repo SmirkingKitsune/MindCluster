@@ -264,14 +264,59 @@ J Agents::servers(const J &q, bool relayed) {
         {{"id", id}, {"owner", c.id}, {"name", name}, {"url", url}, {"protocol", protocol}});
 }
 
+string Agents::user_of(const J &agent) {
+    auto users = db.users();
+    if (users.empty())
+        return "";
+    return agent.value("user", users.front().at("id").get<string>());
+}
+J Agents::totals() {
+    J out = J::object();
+    for (const auto &agent : db.list("agents", "")) {
+        auto &count = out[user_of(agent)];
+        count = count.is_null() ? 1 : count.get<int>() + 1;
+    }
+    return out;
+}
+void Agents::forget(const string &user) {
+    J theirs = J::array();
+    for (auto &agent : db.list("agents", ""))
+        if (user_of(agent) == user)
+            theirs.push_back(agent);
+    {
+        std::lock_guard lock(mu);
+        for (const auto &agent : theirs) {
+            auto prefix = tenant(agent) + "/";
+            auto running = active.lower_bound(prefix);
+            require(running == active.end() || !running->starts_with(prefix),
+                    agent.at("name").get<string>() + " is working. Try again when it finishes.",
+                    "busy", 409);
+        }
+    }
+    for (const auto &agent : theirs) {
+        // The agent first, so no daemon starts another run.
+        db.erase("agents", "", agent.at("id"));
+        db.forget_tenant(tenant(agent));
+    }
+}
+
 J Agents::handle(const J &q, bool relayed) {
     const string action = q.value("action", "list");
-    if (action == "list")
-        return db.list("agents", "");
     if (action.starts_with("server-"))
         return servers(q, relayed);
+    const string account = q.value("account", "");
+    if (action == "list") {
+        J theirs = J::array();
+        for (auto &agent : db.list("agents", ""))
+            if (user_of(agent) == account)
+                theirs.push_back(std::move(agent));
+        return theirs;
+    }
     string id = q.value("agent", "");
     J agent = id.empty() ? J(nullptr) : db.get("agents", "", id);
+    // Agents call each other here, whichever user is asking.
+    if (action != "pair-receive")
+        require(agent.is_null() || user_of(agent) == account, "Object not found", "not_found", 404);
     string owner = agent.is_null() ? q.value("owner", c.id) : agent.at("owner").get<string>();
     if (owner != c.id && action != "details" && action != "chat-items")
         return forward(owner, q, relayed);
@@ -282,6 +327,10 @@ J Agents::handle(const J &q, bool relayed) {
             id = random_id("agent_");
             agent = {{"id", id}, {"owner", c.id}, {"created_at", now()}};
         }
+        require(!account.empty() || db.users().empty(), "Choose who uses this desktop first",
+                "user_required", 409);
+        if (!account.empty())
+            agent["user"] = account;
         agent["name"] = field(q, "name", 120);
         agent["instructions"] = field(q, "instructions", 16000, true);
         agent["model"] = field(q, "model", 193);
@@ -299,7 +348,8 @@ J Agents::handle(const J &q, bool relayed) {
         require(contacts.is_array() && contacts.size() <= 20, "Choose up to 20 agent contacts");
         for (const auto &peer : contacts) {
             require(peer != id, "An agent cannot contact itself");
-            db.get("agents", "", peer);
+            require(user_of(db.get("agents", "", peer)) == account, "Object not found", "not_found",
+                    404);
         }
         auto grants = q.value("grants", J::object());
         require(grants.is_object() && grants.size() <= 8, "Choose up to eight MCP servers");
@@ -387,7 +437,8 @@ J Agents::chat(const J &agent, const J &q, const string &action) {
             cluster.synchronize(source_owner);
         auto other = db.get("agents", "", source);
         require(other.at("owner") == source_owner.c_str() &&
-                    agent.value("accept_agent_chats", false) && contact(other, id),
+                    agent.value("accept_agent_chats", false) && contact(other, id) &&
+                    user_of(other) == user_of(agent),
                 "Agent contact is not permitted", "forbidden", 403);
         auto cid = pair_id(id, source);
         conversation(agent, cid, other.at("name"), source);

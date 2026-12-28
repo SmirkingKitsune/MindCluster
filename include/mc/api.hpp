@@ -41,6 +41,18 @@ struct Api {
     };
     Admission admit(const J &application);
     Agents agents;
+    // The tenant that holds what a key stores. A key assigned to a user shares that user's,
+    // whatever X-MindCluster-User says. Any other key has its own for each header value.
+    string space(const J &application, const string &user, bool stored);
+    // Refuses while a peer runs a version without users, which would keep writing to a
+    // key's own space.
+    void users_ready();
+    // A user by ID or name.
+    J account(const string &name);
+    // The user this machine's desktop belongs to, or "".
+    string operating_user();
+    J users(const J &);
+    J endpoints(const J &);
     void extract(std::stop_token);
     J admin(const string &, const J &);
     J respond(const J &, const string &, bool, const Sink &, const string &memory_mode = "");

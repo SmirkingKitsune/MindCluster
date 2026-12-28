@@ -25,6 +25,8 @@ Both listeners keep a connection open after a response for the client's next req
 
 Each listener runs every request on a thread of its own, up to `request_threads` at once. The default is 1024; set an integer from 4 through 16384. A stream holds its thread until it ends, so long generations, including those forwarded from other peers, don't hold up other requests. Past the limit, a listener refuses a request at once with HTTP 503, code `busy` and `Retry-After: 1`, instead of queueing it. A generation that a peer refuses this way moves to another peer that serves the model, if there is one. Peers' heartbeats and conversation leases don't count toward the limit, so a busy peer stays online. Threads idle for a minute end, except for a few kept ready. `mindcluster status` shows the value in effect as `options.request_threads`.
 
+Peers know each machine by its hostname, up to the first dot. Set `name` in the configuration to use another, of up to 63 letters, digits, dots, underscores and hyphens. If two machines share a name, MindCluster adds the start of the machine's ID. The name is only a label: machines still identify each other by certificate. A peer that runs a version before 0.6.0 shows by its ID.
+
 Optional timing settings, in milliseconds:
 
 - `peer_timeout_ms`, default 5000: a peer shows as offline when it has not completed a sync for this long. Peers sync independently about four times a second, and each sync can take up to 3 seconds, so keep this above 3500. Requests that fail against a peer mark it offline at once.
@@ -36,6 +38,18 @@ Optional timing settings, in milliseconds:
 A newly enrolled peer, or one that was offline past the retention period, can't replay the deleted events. It copies the current state from a peer instead and logs `Copying cluster state from peer …`. Until the copy finishes it shows partial data, and requests that need a conversation lock return HTTP 503 with code `catching_up`. Older versions can't copy state, so upgrade every peer before enrolling new ones. Deleted events free space inside `state.db` for reuse, but the file doesn't shrink unless you run `VACUUM` while the daemon is stopped.
 
 For local administration, set `MINDCLUSTER_HOME` or pass `--data` to the CLI. The first launch creates a persistent EC identity, private enrollment credentials, local administrator key, and initial application key. Protect the entire directory and its backups. A fresh data directory generates a different peer identity. The daemon passes each helper job a `job-…` file in this directory, holding the request, which can include a worker's key, and then the result. The file is removed when the job ends. If the daemon is killed during a job, the helper removes the file. At startup the daemon removes any job files that remain, and the temporary files of writes that never finished, named like `workers.json.` followed by 12 hex digits. Helpers get only the daemon's standard input, output and error, not its sockets, so a helper still stopping after the daemon was killed doesn't keep the daemon's ports bound, and the daemon can start again at once.
+
+### Take requests from other machines
+
+The API listener answers only on `bind`, which is loopback by default. To let apps on other machines use the cluster, choose one of this machine's addresses in **Connect → Apps on other machines**, or set it in the configuration and restart the daemon:
+
+```json
+{ "api_address": "100.64.0.12" }
+```
+
+The daemon then also takes requests at that address, on the same `port`. Every request there needs an application key, and `/admin` routes refuse every request, even with the administrator's key. The connection is plain HTTP, so keys and prompts cross that network unencrypted. Use an address on a private network you trust, such as a VPN like Tailscale, or put a TLS proxy in front of it. It must be a single IP address: `0.0.0.0` is refused, because it would open every network the machine joins.
+
+If the address isn't there yet, as before a VPN connects, the daemon starts without it and tries again every 5 seconds. `mindcluster status` shows `options.network` with `listening` and, if it isn't, the `error`. A firewall can still block the port.
 
 ### Start at boot
 
@@ -84,6 +98,22 @@ The new version is unpacked beside the old one, and its daemon must run and repo
 
 The app and the daemon keep running the old version until they restart. Settings → Updates says so and offers **Restart MindCluster**, which stops the daemon if the app started it, or restarts its systemd service, and opens the app again. Deployed models keep running, but a deployment or download in progress stops with the daemon. Restart a daemon you run yourself where it runs. For an active `mindclusterd` user service, `mindcluster update` prints the command. `mindclusterd --version` shows the installed version, and `version` in `mindcluster status` the running daemon's.
 
+### Build for x86-64
+
+A release has a desktop and a headless archive for each processor. On an x86-64 machine, the commands in the [README](../README.md#quick-start) build for x86-64. An ARM64 machine running Ubuntu 24.04, such as a DGX Spark, can build both. It needs Ubuntu's cross-compiler and the x86-64 libraries, which a script downloads from Ubuntu's archive, checks against Ubuntu's signature and unpacks into a folder without installing them:
+
+```sh
+sudo apt-get install g++-x86-64-linux-gnu
+python3 scripts/x64_packages.py build/deps-x64
+cmake -S . -B build/x64 --toolchain scripts/x86_64-linux.cmake -DMC_SYSROOT="$PWD/build/deps-x64" -DCMAKE_BUILD_TYPE=Release
+cmake --build build/x64 --parallel 4
+(cd desktop && pnpm build && MC_ARCH=x64 pnpm package)
+```
+
+The last line writes `desktop/out/MindCluster-linux-x64.tar.gz`. The first time, it downloads Electron for x86-64 to `build/electron` and checks it against the checksum in the `electron` package. The packager refuses a daemon built for another processor. For the headless archive, install to an empty folder with `cmake --install build/x64 --prefix FOLDER`.
+
+An ARM64 machine can't run the result. Copy the archives and `tests` to an x86-64 machine and run the suites there before a release. Both builds use Ubuntu 24.04's libraries, so they need its versions or newer: glibc 2.38, the C++ library of GCC 13.2, OpenSSL 3, SQLite 3 and libcurl 4.
+
 ### Sign a release
 
 Updates install only releases signed with MindCluster's release key, an Ed25519 key whose public half is in `TRUSTED` in `scripts/update.py`. 0.5.0 is the first release that checks. Make the key once with OpenSSL, keep the private half out of the repository, and back it up:
@@ -99,7 +129,7 @@ The last command prints the public key to add to `TRUSTED`. For each release, li
 
 ```sh
 cd build/release-X
-sha256sum MindCluster-X-linux-arm64.tar.gz MindCluster-X-source.tar.gz MindCluster-linux-arm64.tar.gz > SHA256SUMS
+sha256sum MindCluster-X-linux-arm64.tar.gz MindCluster-X-linux-x64.tar.gz MindCluster-X-source.tar.gz MindCluster-linux-arm64.tar.gz MindCluster-linux-x64.tar.gz > SHA256SUMS
 openssl pkeyutl -sign -rawin -inkey ~/.config/mindcluster/release-signing.pem -in SHA256SUMS -out SHA256SUMS.sig
 python3 ../../scripts/update.py verify SHA256SUMS
 ```
@@ -111,7 +141,7 @@ An installation trusts only the keys in its own `update.py`, so a new key reache
 ### Enroll a peer
 
 1. On the first machine choose **Settings → Create invitation**, or run `mindcluster invite`.
-2. Transfer the resulting JSON privately. On the joining machine paste it into Settings or run `mindcluster pair -` and supply it on stdin.
+2. Transfer the resulting JSON privately. On the joining machine paste it into Settings, which shows the name of the machine it came from, or run `mindcluster pair -` and supply it on stdin.
 3. Run `mindcluster status` on both peers. Check that both appear online and agree on the coordinator. The one-time invitation expires after five minutes. Trusted peers discover the other members through synchronization.
 
 A peer pins the remote TLS public key and presents its own certificate, so every peer can tell which enrolled machine is calling. Peers running an older version authenticate with a shared peer token instead. All members share their peer connection descriptors with enrolled machines. Never enroll an untrusted computer.
@@ -292,7 +322,7 @@ Automatic extraction runs asynchronously after a completed stored text response.
 
 ### Inspect a saved chat
 
-In **Memory**, select the application and user. The queue status is local to this peer. Select a learned entry to see its source conversation and response ID. The CLI returns the same provenance through `source_conversation` and `source`. The `extraction.pending` count includes the `retrying` subset. Malformed extraction results retry with backoff. A malformed summary leaves the previous summary and uncovered turns in context. Context can still exceed the worker limit if compaction repeatedly fails.
+In **Memory**, select the application and user. When the cluster has users, select whose memory to show. The queue status is local to this peer. Select a learned entry to see its source conversation and response ID. The CLI returns the same provenance through `source_conversation` and `source`. The `extraction.pending` count includes the `retrying` subset. Malformed extraction results retry with backoff. A malformed summary leaves the previous summary and uncovered turns in context. Context can still exceed the worker limit if compaction repeatedly fails.
 
 ### Tune agent routines
 

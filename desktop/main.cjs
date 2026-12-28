@@ -46,6 +46,8 @@ const allowed = new Set([
   "pair",
   "unpair",
   "applications",
+  "users",
+  "endpoints",
   "issue",
   "limits",
   "revoke",
@@ -494,24 +496,29 @@ async function invoke({ sender }, method, payload = {}) {
       throw Error(
         "This daemon runs independently. Change its JSON configuration and restart the service.",
       );
-    const { peer_bind, advertise, extract } = payload;
-    if (
-      !["127.0.0.1", "0.0.0.0"].includes(peer_bind) ||
-      !/^https:\/\/[a-z0-9.-]+:[0-9]+$/i.test(advertise)
-    )
-      throw Error("Use an HTTPS address with a port.");
-    fs.writeFileSync(
-      configPath,
-      JSON.stringify({
-        ...(fs.existsSync(configPath)
-          ? JSON.parse(fs.readFileSync(configPath, "utf8"))
-          : {}),
-        peer_bind,
-        advertise,
-        extract: !!extract,
-      }),
-      { mode: 0o600 },
-    );
+    const saved = fs.existsSync(configPath)
+      ? JSON.parse(fs.readFileSync(configPath, "utf8"))
+      : {};
+    if ("api_address" in payload) {
+      // An address of this machine that applications elsewhere can use, or none.
+      const { api_address } = payload;
+      if (
+        api_address !== "" &&
+        !addresses().some(({ address }) => address === api_address)
+      )
+        throw Error("Choose one of this machine’s addresses.");
+      if (api_address) saved.api_address = api_address;
+      else delete saved.api_address;
+    } else {
+      const { peer_bind, advertise, extract } = payload;
+      if (
+        !["127.0.0.1", "0.0.0.0"].includes(peer_bind) ||
+        !/^https:\/\/[a-z0-9.-]+:[0-9]+$/i.test(advertise)
+      )
+        throw Error("Use an HTTPS address with a port.");
+      Object.assign(saved, { peer_bind, advertise, extract: !!extract });
+    }
+    fs.writeFileSync(configPath, JSON.stringify(saved), { mode: 0o600 });
     if (!daemonInfo.managed) {
       // The service the app wrote runs the daemon. Point it at desktop.json.
       await service.write(exe, home, true);
@@ -523,7 +530,72 @@ async function invoke({ sender }, method, payload = {}) {
     return boot();
   }
   if (method === "status") return status();
+  if (method === "addresses") return addresses();
+  if (method === "probe") return probe(payload);
   return request(sender, method, payload);
+}
+// This machine's own addresses on its networks, with the network's name. Container
+// bridges reach nothing outside this machine.
+function addresses() {
+  return Object.entries(os.networkInterfaces())
+    .filter(([name]) => !/^(docker|br-|veth|virbr)/.test(name))
+    .flatMap(([name, list]) =>
+      (list ?? [])
+        .filter(
+          ({ family, internal, address }) =>
+            family === "IPv4" && !internal && !address.startsWith("169.254."),
+        )
+        .map(({ address }) => ({ name, address })),
+    );
+}
+// What a test sends to each kind of address: the smallest real request.
+const PROBES = {
+  openai: "/v1/chat/completions",
+  anthropic: "/v1/messages",
+};
+// Sends a small request the way another application would, to the address it would use,
+// and says which machine answered. The app's key goes only to its own daemon: the window
+// chooses between the daemon's addresses, and can't give one.
+async function probe({ style, network, endpoint, model }) {
+  if (!Object.hasOwn(PROBES, style)) throw Error("Unknown kind of request");
+  if (endpoint && !/^[a-z0-9-]{1,48}$/.test(endpoint))
+    throw Error("Unknown endpoint");
+  let base = read("endpoint");
+  if (network) {
+    const outside = (await status()).options?.network;
+    if (!outside?.listening)
+      throw Error("This machine isn’t serving a network address");
+    base = `http://${outside.address}:${outside.port}`;
+  }
+  const url = base + (endpoint ? "/e/" + endpoint : "") + PROBES[style];
+  const key = read("app.key");
+  const started = Date.now();
+  const reply = await fetch(url, {
+    method: "POST",
+    signal: AbortSignal.timeout(120000),
+    headers: {
+      "Content-Type": "application/json",
+      ...(style === "anthropic"
+        ? { "x-api-key": key, "anthropic-version": "2023-06-01" }
+        : { Authorization: "Bearer " + key }),
+    },
+    body: JSON.stringify({
+      model: String(model),
+      max_tokens: 16,
+      messages: [{ role: "user", content: "Say hello." }],
+    }),
+  });
+  const body = await reply.json().catch(() => ({}));
+  return {
+    url,
+    ok: reply.ok,
+    status: reply.status,
+    ms: Date.now() - started,
+    machine: reply.headers.get("x-mindcluster-node") ?? "",
+    error: reply.ok
+      ? ""
+      : body.error?.message || `Request failed with HTTP ${reply.status}`,
+  };
 }
 // One status request at a time, shared by the window and the top bar, so a
 // slow daemon isn't sent a backlog. The top bar shows every result.

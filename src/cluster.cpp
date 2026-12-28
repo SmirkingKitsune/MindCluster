@@ -22,6 +22,7 @@ static void validate(const J &desc) {
 J Cluster::self() {
     auto d = c.descriptor();
     d["token"] = c.peer_secret;
+    d["name"] = c.name;
     return d;
 }
 Cluster::Cluster(const Config &cfg)
@@ -92,7 +93,7 @@ Cluster::~Cluster() {
     heart.join();
     monitor.join();
 }
-void Cluster::add(const J &desc) {
+void Cluster::add(const J &desc, const string &told) {
     validate(desc);
     string id = desc.at("id");
     if (id == c.id)
@@ -100,10 +101,40 @@ void Cluster::add(const J &desc) {
     require(desc.at("token").get<string>().size() == 64, "Invalid peer token");
     std::lock_guard l(mu);
     // Peers that have not heard of a removal yet still list the removed peer.
-    if (removed.contains(id) || (peers.contains(id) && peers[id] == desc))
+    if (removed.contains(id))
         return;
-    peers[id] = desc;
+    auto known = peers.value(id, J::object());
+    auto next = desc;
+    // Only the machine itself can change its name, or peers with old copies would keep
+    // changing it back.
+    auto name = machine_name(known.value("name", J()));
+    if (name.empty())
+        name = told;
+    next.erase("name");
+    if (!name.empty())
+        next["name"] = name;
+    if (known == next)
+        return;
+    peers[id] = std::move(next);
     save(c.dir / "peers.json", peers.dump());
+}
+void Cluster::rename(const string &id, const string &name) {
+    std::lock_guard l(mu);
+    if (name.empty() || !peers.contains(id) || peers[id].value("name", "") == name)
+        return;
+    peers[id]["name"] = name;
+    save(c.dir / "peers.json", peers.dump());
+}
+string Cluster::called(const string &id) {
+    std::lock_guard l(mu);
+    auto name = id == c.id ? c.name : peers.value(id, J::object()).value("name", "");
+    if (name.empty())
+        return id.substr(0, 8);
+    // Two machines can share a hostname. Then the ID tells them apart.
+    int same = c.name == name;
+    for (auto &peer : peers)
+        same += peer.value("name", "") == name;
+    return same > 1 ? name + " (" + id.substr(0, 8) + ")" : name;
 }
 Client Cluster::client(const string &id) {
     std::lock_guard l(mu);
@@ -200,8 +231,10 @@ J Cluster::sync(string id, bool bootstrap) {
         copy(id);
     } else
         state.merge(delta.at("events"));
+    auto names = delta.value("names", J::object());
     for (auto &desc : delta.at("peers"))
-        add(desc);
+        add(desc, machine_name(names.value(desc.at("id").get<string>(), J())));
+    rename(id, machine_name(delta.at("status").value("name", J())));
     auto here = state.versions();
     auto &there = delta.at("versions");
     int64_t pending = 0, behind = 0;
@@ -289,6 +322,7 @@ J Cluster::members() {
     std::lock_guard l(mu);
     for (auto &[id, _] : peers.items()) {
         J other = live.value(id, J::object());
+        other["name"] = peers[id].value("name", "");
         other["online"] = now() - seen[id] < liveness;
         other["last_seen"] = seen[id];
         if (auto times = replies.find(id); times != replies.end() && !times->second.empty()) {
@@ -390,7 +424,7 @@ void Cluster::tend(const J &nodes, std::map<string, int64_t> &missing) {
         if (!ended.empty() && !started) {
             missing.erase(id);
             runtime.abandon(id, group,
-                            "The part on " + ended.substr(0, 8) + " didn’t start." +
+                            "The part on " + called(ended) + " didn’t start." +
                                 (why.empty() ? "" : " " + why));
             continue;
         }
@@ -405,7 +439,7 @@ void Cluster::tend(const J &nodes, std::map<string, int64_t> &missing) {
         missing.erase(id);
         if (!started) {
             runtime.abandon(id, group,
-                            "Lost contact with " + away.substr(0, 8) +
+                            "Lost contact with " + called(away) +
                                 ", which has another part of this model");
             continue;
         }
@@ -496,8 +530,8 @@ J Cluster::group(J spec) {
         require(nodes.contains(id) && nodes[id]["online"] == true, "Unreachable group host",
                 "unavailable", 503);
         require(nodes[id].value("joint_start", false),
-                "Update MindCluster on " + id.substr(0, 8) + " to split a model with it",
-                "outdated", 409);
+                "Update MindCluster on " + called(id) + " to split a model with it", "outdated",
+                409);
         auto hw = nodes[id].at("hardware");
         auto cards = hw.value("gpus", J::array());
         for (auto &g : gpus) {
@@ -571,6 +605,7 @@ J Cluster::invite() {
     auto code = random_id("", 32);
     invites[code] = now() + 300000;
     d["invite"] = code;
+    d["name"] = c.name;
     return d;
 }
 J Cluster::pair(J q) {
@@ -585,8 +620,9 @@ J Cluster::pair(J q) {
     remote.identity = c.dir.string();
     auto d = remote.call("/join", self());
     require(d.at("id") == q.at("id"), "Peer mismatch");
-    add(d);
-    return {{"id", d["id"]}};
+    auto name = machine_name(d.value("name", J()));
+    add(d, name);
+    return {{"id", d["id"]}, {"name", name}};
 }
 // How long a conversation lease lasts unless it's released sooner.
 constexpr int64_t lease_ms = 300000;
@@ -798,7 +834,7 @@ Reply Cluster::rpc(Request &r, const Sink &emit) {
     } else
         require(admitted(auth, r.caller), "Peer authentication required", "unauthorized", 401);
     if (r.path == "/join") {
-        add(q);
+        add(q, machine_name(q.value("name", J())));
         return self();
     }
     if (r.path == "/sync") {
@@ -813,11 +849,16 @@ Reply Cluster::rpc(Request &r, const Sink &emit) {
         for (auto &w : status["workers"])
             w.erase("key");
         std::lock_guard l(mu);
-        J reply{{"peers", peers},
-                {"removed", removed},
-                {"events", events},
-                {"versions", v},
-                {"status", status}};
+        // Names go apart from the peers. A version before names compares whole records, and
+        // would save its list again each time two peers differed.
+        J others = peers, names = J::object();
+        for (auto &[id, desc] : others.items()) {
+            if (auto name = desc.value("name", ""); !name.empty())
+                names[id] = name;
+            desc.erase("name");
+        }
+        J reply{{"peers", others},  {"names", names}, {"removed", removed},
+                {"events", events}, {"versions", v},  {"status", status}};
         if (snapshot)
             reply["snapshot"] = true;
         return reply;
@@ -1075,6 +1116,13 @@ WireReply Cluster::forward_to(const string &node, GatewayCall call, const WireSi
 }
 
 namespace {
+// For a body the gateway rewrote. Only the machine that answered stays from the worker's.
+Headers json_headers(const Headers &from) {
+    Headers headers{{"content-type", "application/json"}};
+    if (auto node = from.find("x-mindcluster-node"); node != from.end())
+        headers.insert(*node);
+    return headers;
+}
 bool good(int status) {
     return status >= 200 && status < 300;
 }
@@ -1089,7 +1137,7 @@ WireReply video_response(WireReply reply, const string &id) {
     video["id"] = id;
     for (auto key : {"url", "urls", "file_path", "file_paths", "lidar", "remixed_from_video_id"})
         video.erase(key);
-    reply.headers = {{"content-type", "application/json"}};
+    reply.headers = json_headers(reply.headers);
     reply.bytes = video.dump();
     return reply;
 }
@@ -1107,7 +1155,7 @@ WireReply image_response(WireReply reply) {
                     image.erase(key);
     for (auto key : {"url", "urls", "file_path", "file_paths"})
         images.erase(key);
-    reply.headers = {{"content-type", "application/json"}};
+    reply.headers = json_headers(reply.headers);
     reply.bytes = images.dump();
     return reply;
 }
@@ -1133,6 +1181,9 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
     }
     auto nodes = members();
     std::set<string> available;
+    // A version before the Messages API has no route for it.
+    bool messages = call.path.starts_with("/v1/messages");
+    string outdated;
     if (!call.model.empty())
         call.model = resolve_model(call.model);
     auto colon = call.model.find(':');
@@ -1144,6 +1195,14 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
     auto compatible = [&](const J &worker) {
         return supports_gateway(worker, call) && model_adapter(worker, call.model);
     };
+    if (messages)
+        for (auto &[id, peer] : nodes.items())
+            if (!peer.value("messages", false)) {
+                if (peer.value("online", false) &&
+                    peer.value("workers", J::object()).contains(alias))
+                    outdated = id;
+                peer["online"] = false;
+            }
     if (alias.empty()) {
         std::set<string> cold;
         bool ready = false;
@@ -1170,6 +1229,14 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
         intelligence.request(alias);
         intelligence.load_on_demand(nodes, alias, compatible);
     }
+    require(outdated.empty() ||
+                std::any_of(nodes.begin(), nodes.end(),
+                            [&](const J &peer) {
+                                return peer.value("online", false) &&
+                                       peer.value("workers", J::object()).contains(alias);
+                            }),
+            "Update MindCluster on " + called(outdated) + " to use the Messages API with it",
+            "outdated", 409);
     bool named = false;
     // Why the named model can't take this call, when it serves the endpoint.
     string refusal;
@@ -1244,13 +1311,18 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
         if (video)
             call.instance = nodes.at(node).at("workers").at(alias).at("instance");
         bool sent = false;
+        // Tells the application which machine answered.
+        auto machine = called(node);
         WireSink relay = [&](int status, const Headers &headers, std::string_view bytes) {
             sent = true;
-            stream(status, headers, bytes);
+            auto with = headers;
+            with["x-mindcluster-node"] = machine;
+            stream(status, with, bytes);
         };
         try {
             auto response = forward_to(node, call, !video && !image && stream ? relay : WireSink{},
                                        nodes.at(node).at("workers").at(alias));
+            response.headers["x-mindcluster-node"] = machine;
             if (image && good(response.status))
                 return image_response(std::move(response));
             if (video && good(response.status)) {

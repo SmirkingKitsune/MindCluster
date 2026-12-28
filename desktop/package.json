@@ -1,6 +1,6 @@
 {
   "name": "mindcluster-desktop",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "private": true,
   "main": "main.cjs",
   "desktopName": "mindcluster.desktop",
@@ -13,6 +13,7 @@
     "test:image": "node test-image.cjs",
     "test:chat": "node test-chat.cjs",
     "test:models": "node test-models.cjs",
+    "test:connect": "node test-connect.cjs",
     "package": "node package.cjs"
   },
   "dependencies": {

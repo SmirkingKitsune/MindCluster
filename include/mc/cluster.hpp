@@ -42,7 +42,11 @@ class Cluster {
                          const J &worker = J::object());
     std::jthread heart, monitor;
     J self();
-    void add(const J &);
+    // Enrolls a peer, or updates its address. `told` is what another peer calls it, kept
+    // only until the machine gives its own name.
+    void add(const J &, const string &told = "");
+    // Keeps what a peer calls itself, for when it's offline.
+    void rename(const string &id, const string &name);
     // Brings one page of a peer's changes, and returns the versions the peer holds.
     J sync(string id, bool bootstrap = false);
     void copy(const string &id);
@@ -69,6 +73,8 @@ class Cluster {
     explicit Cluster(const Config &);
     ~Cluster();
     J members();
+    // What to call a peer in a message: its machine name, or part of its ID.
+    string called(const string &id);
     string leader();
     Client client(const string &id);
     // Whether a peer request may proceed, given its bearer token and certificate pin.

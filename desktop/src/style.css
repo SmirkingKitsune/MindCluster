@@ -199,6 +199,10 @@ textarea.in {
   background: var(--danger-soft);
   border-bottom: 1px solid var(--line);
 }
+.alert.calm {
+  flex-wrap: wrap;
+  background: var(--bg-200);
+}
 .stack {
   min-width: 0;
   display: flex;

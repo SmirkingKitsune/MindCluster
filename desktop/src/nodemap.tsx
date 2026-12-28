@@ -2,7 +2,7 @@
 // memory drawn to one scale. Cluster shows it, and Deploy picks a GPU on it.
 import { type ReactNode } from "react";
 import { EthernetPort, Unlink, Zap } from "lucide-react";
-import { lastSeen, short, type Card, type Peer } from "./data";
+import { lastSeen, called, type Card, type Peer } from "./data";
 
 /** A GPU's name without the words every one of them shares. */
 export const chip = (name = "") => name.replace(/^NVIDIA (GeForce )?/, "");
@@ -66,10 +66,12 @@ export function NodeMap({
   const node = (peer: Peer) => (
     <section
       className={"node" + (peer.online ? "" : " away")}
-      aria-label={"Peer " + short(peer.id)}
+      aria-label={"Peer " + called(peer.id)}
     >
       <div className="node-head">
-        <h3 className="code strong">{short(peer.id)}</h3>
+        <h3 className="code strong" title={"ID " + peer.id}>
+          {called(peer.id)}
+        </h3>
         <span className="muted">
           {[
             peer.local && "This machine",

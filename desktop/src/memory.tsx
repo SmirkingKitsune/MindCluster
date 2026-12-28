@@ -1,10 +1,13 @@
 import { useEffect, useState } from "react";
-import { call, day, plural, type App, type Data } from "./data";
+import { call, day, plural, type App, type Data, type User } from "./data";
 import { Button, Confirm, Field, Section } from "./ui";
 
 export function Memory({ run, tick, status }: App) {
   const [user, set] = useState("desktop");
-  const [app, choose] = useState("");
+  // An application key's ID, or a user's. With users, this desktop's comes first.
+  const people: User[] = status.users ?? [];
+  const [app, choose] = useState<string>(status.user ?? "");
+  const person = people.some((p) => p.id === app);
   const [apps, keys] = useState<Data[]>([]);
   const [snapshot, show] = useState<Data>();
   const [failed, fail] = useState(false);
@@ -19,7 +22,7 @@ export function Memory({ run, tick, status }: App) {
   const [draft, edit] = useState("");
   const [scope, limit] = useState("");
   const [asking, ask] = useState(false);
-  const owner = { user, ...(app ? { app } : {}) };
+  const owner = person ? { account: app } : { user, ...(app ? { app } : {}) };
 
   useEffect(() => {
     call("applications")
@@ -135,29 +138,38 @@ export function Memory({ run, tick, status }: App) {
       </div>
       <div className="stack gap">
         <div className="two" style={{ maxWidth: 536, gap: 16 }}>
-          <Field label="Application">
+          <Field label={people.length ? "Whose memory" : "Application"}>
             <select
               className="in"
               value={app}
               onChange={(e) => choose(e.target.value)}
             >
-              <option value="">Desktop</option>
+              {people.map((p) => (
+                <option value={p.id} key={p.id}>
+                  {p.name}
+                </option>
+              ))}
+              {!status.user && <option value="">Desktop</option>}
               {apps
-                .filter((a) => a.state && a.name !== "Desktop")
+                // A user's keys show what the user has.
+                .filter((a) => a.state && a.name !== "Desktop" && !a.user)
                 .map((a) => (
                   <option value={a.id} key={a.id}>
                     {a.name}
+                    {people.length > 0 && ", a key without a user"}
                   </option>
                 ))}
             </select>
           </Field>
-          <Field label="User">
-            <input
-              className="in code"
-              value={user}
-              onChange={(e) => set(e.target.value)}
-            />
-          </Field>
+          {!person && (
+            <Field label={people.length ? "X-MindCluster-User" : "User"}>
+              <input
+                className="in code"
+                value={user}
+                onChange={(e) => set(e.target.value)}
+              />
+            </Field>
+          )}
         </div>
 
         {failed && (

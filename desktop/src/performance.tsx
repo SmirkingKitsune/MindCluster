@@ -5,7 +5,7 @@ import {
   call,
   gpuList,
   reason,
-  short,
+  called,
   shown,
   size,
   sum,
@@ -131,7 +131,7 @@ export function Performance({
         <h2 className="title">Performance</h2>
         {picker || (
           <span className="muted">
-            {worker.id} on {short(worker.node)}
+            {worker.id} on {called(worker.node)}
           </span>
         )}
         {worker.online && (
@@ -259,7 +259,7 @@ export function Performance({
 export function Logs({ worker, cardId }: { worker: Worker; cardId: string }) {
   const logs = useDetail(worker, cardId, "logs", true, 4000);
   if (!worker.online)
-    return <p className="muted">Peer {short(worker.node)} is offline.</p>;
+    return <p className="muted">{called(worker.node)} is offline.</p>;
   if (logs?.error)
     return (
       <p className="bad" role="alert">

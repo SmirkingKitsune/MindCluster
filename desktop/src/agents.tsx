@@ -8,7 +8,7 @@ import {
   Settings2,
   Wrench,
 } from "lucide-react";
-import { call, reason, type App } from "./data";
+import { call, called, reason, type App } from "./data";
 import { Markdown } from "./markdown";
 import { Button, Field, Working } from "./ui";
 import "./agents.css";
@@ -153,6 +153,7 @@ export function Agents({ workers, peers, status }: App) {
           <Bot size={25} /> Agents
         </h1>
         <Button
+          disabled={status.users?.length > 0 && !status.user}
           onClick={() => {
             select("new");
             setError("");
@@ -484,7 +485,7 @@ function Configuration({
               .filter((peer) => peer.online || peer.id === owner)
               .map((peer) => (
                 <option key={peer.id} value={peer.id}>
-                  {peer.local ? "This daemon" : (peer.endpoint ?? peer.id)}
+                  {called(peer.id) + (peer.local ? ", this machine" : "")}
                 </option>
               ))}
           </select>

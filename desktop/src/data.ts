@@ -31,6 +31,7 @@ export type View =
   | "Chat"
   | "Agents"
   | "Memory"
+  | "Connect"
   | "Settings"
   | "Deploy"
   | "Audio"
@@ -82,6 +83,7 @@ export type Preset = {
   // A studio opens on this branch.
   branch?: string;
 };
+export type User = { id: string; name: string };
 export type App = {
   run: (method: string, data?: Data) => Promise<any>;
   go: (view: View, preset?: Preset) => void;
@@ -178,11 +180,21 @@ export const holds = (w: Worker) =>
 export const shown = (w: Worker): string =>
   w.members && w.state === "updating" ? "loading" : w.state;
 export const short = (id = "") => id.slice(0, 8);
+// What each machine calls itself, from the latest status. A machine running a version
+// before 0.6.0 doesn't say.
+let machineNames: Record<string, string> = {};
+// How the app names a machine: by its hostname, with its ID when two share one.
+export function called(id = "") {
+  const name = machineNames[id];
+  if (!name) return short(id);
+  const twins = Object.values(machineNames).filter((other) => other === name);
+  return twins.length > 1 ? `${name} (${short(id)})` : name;
+}
 // When a part of a split model fails, the others stop and only say which one it was.
 export const blames = (w: Worker) =>
   /^(The part on|Another part) /.test(w.error ?? "");
 export const fellOn = (w: Worker) =>
-  (w.ran ? "It stopped on " : "It didn’t start on ") + short(w.node);
+  (w.ran ? "It stopped on " : "It didn’t start on ") + called(w.node);
 export const size = (bytes: number) =>
   bytes === 0
     ? "0 bytes"
@@ -221,6 +233,9 @@ export function lastSeen(ms: number) {
 }
 
 export function peersOf(status: Data): Peer[] {
+  machineNames = Object.fromEntries(
+    Object.entries<Data>(status.peers || {}).map(([id, n]) => [id, n.name]),
+  );
   const peers = Object.entries<Data>(status.peers || {}).map(([id, n]) => {
     const workers = Object.entries<Data>(n.workers || {}).map(
       ([alias, w]) =>

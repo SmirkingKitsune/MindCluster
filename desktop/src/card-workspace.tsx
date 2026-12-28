@@ -20,7 +20,7 @@ import {
   holds,
   list,
   reason,
-  short,
+  called,
   blames,
   fellOn,
   type App,
@@ -376,7 +376,7 @@ function CardPage({
     >
       {deployments.map((w) => (
         <option key={keyOf(w)} value={keyOf(w)}>
-          {w.id} on peer {short(w.node)}, {w.online ? w.state : "offline"}
+          {w.id} on {called(w.node)}, {w.online ? w.state : "offline"}
         </option>
       ))}
     </select>
@@ -972,7 +972,7 @@ function Notices({
         "failed-" + keyOf(w),
         w.state === "failed"
           ? fellOn(w)
-          : "It isn’t answering on " + short(w.node),
+          : "It isn’t answering on " + called(w.node),
         w.error || `${w.id} stopped unexpectedly.`,
         <>
           <Button onClick={() => logs(w)}>Show logs</Button>
@@ -1398,7 +1398,7 @@ function LoosePage(app: App & { preset: Preset }) {
     >
       {workers.map((w) => (
         <option key={keyOf(w)} value={keyOf(w)}>
-          {w.id} on peer {short(w.node)}, {w.online ? w.state : "offline"}
+          {w.id} on {called(w.node)}, {w.online ? w.state : "offline"}
         </option>
       ))}
     </select>

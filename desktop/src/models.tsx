@@ -23,7 +23,7 @@ import {
   modelName,
   plural,
   reason,
-  short,
+  called,
   shown,
   sum,
   type App,
@@ -89,7 +89,7 @@ type Entry = {
 };
 
 const on = (workers: Worker[]) => {
-  const nodes = [...new Set(workers.flatMap(machines).map(short))];
+  const nodes = [...new Set(workers.flatMap(machines).map(called))];
   return nodes.length > 1 ? plural(nodes.length, "peer") : nodes[0];
 };
 /** What a model's workers are doing, or undefined when none holds anything. */
@@ -419,7 +419,7 @@ export function Models(app: App & { preset: Preset }) {
       {spot && (
         <div className="mc-aim" role="status">
           <span>
-            Pick a model to deploy on {short(spot.node)}
+            Pick a model to deploy on {called(spot.node)}
             {spot.gpus.length > 0 && `, ${gpuList(spot.gpus)}`}.
           </span>
           <Button variant="ghost" size="sm" onClick={() => aim(undefined)}>

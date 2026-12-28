@@ -24,7 +24,7 @@ import {
   count,
   list as listOf,
   reason,
-  short,
+  called,
   type App,
   type Worker,
 } from "./data";
@@ -219,17 +219,14 @@ export function ChatStudio({
   const model = fit.find((m) => m.name === picked) ?? fit[0];
   const name = model?.name ?? "";
   const place = (node: string) =>
-    peers.find((p) => p.id === node)?.local
-      ? "this machine"
-      : `peer ${short(node)}`;
+    peers.find((p) => p.id === node)?.local ? "this machine" : called(node);
   const rows: ModelRow[] = models
     .filter((m) => !onlySeeing || m.images)
     .map((m) => {
       const context = m.options?.context;
       const at = place(m.worker.node);
       const about = [
-        at[0].toUpperCase() +
-          at.slice(1) +
+        (at === "this machine" ? "This machine" : at) +
           (context ? `, ${thousands(context)} context` : ""),
         m.images ? "Reads images" : "Text only",
       ];

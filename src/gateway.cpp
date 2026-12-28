@@ -46,6 +46,15 @@ const Endpoint endpoints[] = {
       "audio",
       "user",
       "store"}},
+    // The Anthropic Messages API, which SGLang serves for text generation models. Fields it
+    // doesn't know are left out, except those in `refused_fields`.
+    {"/v1/messages",
+     {"llm"},
+     {"model", "messages", "max_tokens", "stop_sequences", "stream", "system", "temperature",
+      "thinking", "tool_choice", "tools", "top_k", "top_p", "output_config"}},
+    {"/v1/messages/count_tokens",
+     {"llm"},
+     {"model", "messages", "system", "thinking", "tool_choice", "tools", "output_config"}},
     {"/v1/completions",
      {"llm"},
      {"model", "prompt", "stream", "stream_options", "temperature", "top_p", "max_tokens", "stop",
@@ -101,6 +110,15 @@ const Endpoint endpoints[] = {
      true,
      {"timestamp_granularities[]"}},
 };
+// Messages fields that change what a request means, so an answer without them would be wrong.
+const std::set<string> refused_fields = {"container", "mcp_servers", "thread"};
+bool messages_api(const string &path) {
+    return path == "/v1/messages" || path == "/v1/messages/count_tokens";
+}
+// Endpoints where "model:adapter" selects one of the model's adapters.
+bool takes_adapter(const string &path) {
+    return path == "/v1/chat/completions" || path == "/v1/completions" || messages_api(path);
+}
 string canonical(const string &path) {
     if (path == "/v1/classify")
         return "/classify";
@@ -291,6 +309,43 @@ void validate_messages(const J &q, const J *worker = nullptr) {
         }
     }
 }
+// Checks a Messages API content list, and returns whether it has an image. A worker would
+// fetch an image given by URL, so only inline ones are taken, in tool results too.
+bool message_blocks(const J &content, const J *worker) {
+    if (!content.is_array())
+        return false;
+    bool images = false;
+    for (const auto &block : content) {
+        require(block.is_object(), "Expected content blocks");
+        auto type = block.value("type", J());
+        require(type != "document", "Documents aren't supported. Send their text instead");
+        if (type == "tool_result" && block.contains("content"))
+            images |= message_blocks(block["content"], worker);
+        if (type != "image")
+            continue;
+        images = true;
+        auto source = block.value("source", J());
+        auto text = [&](const char *key) {
+            auto value = source.is_object() ? source.value(key, J()) : J();
+            return value.is_string() ? value.get<string>() : string();
+        };
+        require(text("type") == "base64" &&
+                    data_image("data:" + text("media_type") + ";base64," + text("data")),
+                "Send images inline, as base64 PNG, JPEG, WebP or GIF data");
+        require(!worker || reads_images(*worker), "Choose a vision-capable model",
+                "unsupported_model");
+    }
+    return images;
+}
+bool message_images(const J &q, const J *worker = nullptr) {
+    bool images = message_blocks(q.value("system", J()), worker);
+    require(q.contains("messages") && q["messages"].is_array(), "Expected messages array");
+    for (const auto &message : q["messages"]) {
+        require(message.is_object(), "Expected message object");
+        images |= message_blocks(message.value("content", J()), worker);
+    }
+    return images;
+}
 bool media_text(const J &q) {
     if (q.is_string() || q.is_number_integer())
         return true;
@@ -306,6 +361,16 @@ void validate_voice(const J &options) {
 }
 J validate_json(const Endpoint &route, J q, const J *worker = nullptr) {
     require(q.is_object() && !route.multipart_only, "This endpoint requires multipart form data");
+    if (messages_api(route.path)) {
+        J kept = J::object();
+        for (auto &[key, value] : q.items()) {
+            require(!refused_fields.contains(key), "Unsupported field: " + key);
+            if (route.fields.contains(key))
+                kept[key] = std::move(value);
+        }
+        message_images(kept, worker);
+        return kept;
+    }
     for (const auto &[key, value] : q.items())
         require(route.fields.contains(key), "Unsupported field: " + key);
     if (route.path == "/v1/chat/completions") {
@@ -466,6 +531,8 @@ GatewayCall gateway_request(Request &request) {
                 "Expected application/json", "unsupported_media_type", 415);
         auto q = validate_json(*route, request.body);
         call.model = q.value("model", "");
+        if (messages_api(route->path))
+            call.vision = message_images(q);
         if (route->path == "/v1/chat/completions")
             for (const auto &message : q.value("messages", J::array()))
                 if (message.contains("content") && message["content"].is_array())
@@ -487,12 +554,10 @@ void gateway_payload(GatewayCall &call, const J &worker) {
     if (call.method != "POST")
         return;
     string model = call.model;
-    require(model.find(':') == string::npos || call.path == "/v1/chat/completions" ||
-                call.path == "/v1/completions",
+    require(model.find(':') == string::npos || takes_adapter(call.path),
             "This endpoint does not accept an adapter alias");
     auto card = worker.value("card", J::object());
-    if (model.find(':') == string::npos &&
-        (call.path == "/v1/chat/completions" || call.path == "/v1/completions")) {
+    if (model.find(':') == string::npos && takes_adapter(call.path)) {
         auto selected = card.value("default_adapter", "");
         if (!selected.empty())
             model += ":" + selected;
@@ -522,7 +587,8 @@ void gateway_payload(GatewayCall &call, const J &worker) {
             q["model"] = model;
         else
             q.erase("model");
-        if (type == "llm" || type == "diffusion-language")
+        if ((type == "llm" || type == "diffusion-language") &&
+            call.path != "/v1/messages/count_tokens")
             q["cache_salt"] = call.cache_salt;
         call.bytes = q.dump();
     }

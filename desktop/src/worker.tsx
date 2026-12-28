@@ -4,7 +4,7 @@ import {
   holds,
   list,
   plural,
-  short,
+  called,
   shown,
   type App,
   type Worker,
@@ -94,7 +94,7 @@ export function WorkerRow({ w, app }: { w: Worker; app: App }) {
   return (
     <div className="stack">
       <div className="worker">
-        <span className="code">{leads ? namesOf(w) : short(w.node)}</span>
+        <span className="code">{leads ? namesOf(w) : called(w.node)}</span>
         {w.gpus.length > 0 && (
           <span className="numeric muted">
             {gpuList(w.gpus)}
@@ -154,7 +154,7 @@ export function WorkerRow({ w, app }: { w: Worker; app: App }) {
           {w.card.default_adapter && ", LoRA " + w.card.default_adapter}
           {w.card.draft && ", Draft " + w.card.draft}
           {w.chat_capable === false &&
-            ", Worker API on " + short(w.node) + " at " + w.url}
+            ", Worker API on " + called(w.node) + " at " + w.url}
         </div>
       )}
       {w.online && w.performance?.key && (
@@ -209,7 +209,7 @@ export function WorkerRow({ w, app }: { w: Worker; app: App }) {
         <div className="muted">
           Its files are ready.{" "}
           {behind.length > 0
-            ? `It loads once ${list(behind.map(short))} has them too.`
+            ? `It loads once ${list(behind.map(called))} has them too.`
             : "It loads next."}
         </div>
       )}

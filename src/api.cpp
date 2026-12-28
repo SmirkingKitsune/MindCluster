@@ -270,6 +270,31 @@ string owner(string app, string user) {
             "user_required");
     return app + ":" + sha(user);
 }
+bool same_name(const string &a, const string &b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](unsigned char x, unsigned char y) {
+        return std::tolower(x) == std::tolower(y);
+    });
+}
+// The part of a public path that names an endpoint: "/e/coding/v1/models" has "coding".
+string endpoint_name(const string &path) {
+    return path.starts_with("/e/") ? path.substr(3, path.find('/', 3) - 3) : "";
+}
+bool messages_path(const string &path) {
+    return path.starts_with("/v1/messages");
+}
+// The model list as the Anthropic Models API gives it.
+J anthropic_model(const J &model) {
+    J out = {{"type", "model"},
+             {"id", model.at("id")},
+             {"display_name", model.at("id")},
+             {"created_at", "1970-01-01T00:00:00Z"},
+             {"max_input_tokens", nullptr},
+             {"max_tokens", nullptr}};
+    auto options = model.value("chat_options", J::object());
+    if (options.contains("context") && options["context"].is_number_integer())
+        out["max_input_tokens"] = options["context"];
+    return out;
+}
 J model_list(Cluster &cluster) {
     J catalog = J::object();
     auto add = [&](const string &id, const J &supported, const string &availability) {
@@ -309,6 +334,10 @@ J model_list(Cluster &cluster) {
                                                                : (w.value("chat_capable", true)
                                                                       ? J::array({"/v1/responses"})
                                                                       : J::array());
+                    if (!m.value("messages", false))
+                        std::erase_if(endpoints.get_ref<J::array_t &>(), [](const J &path) {
+                            return messages_path(path.get<string>());
+                        });
                     string availability = w["state"] == "ready"     ? "ready"
                                           : w["state"] == "stopped" ? "sleeping"
                                                                     : "loading";
@@ -339,7 +368,7 @@ J model_list(Cluster &cluster) {
                         J adapter_paths = J::array();
                         for (const auto &path : endpoints)
                             if (path == "/v1/responses" || path == "/v1/chat/completions" ||
-                                path == "/v1/completions")
+                                path == "/v1/completions" || messages_path(path.get<string>()))
                                 adapter_paths.push_back(path);
                         for (auto &adapter : w.at("card").value("adapters", J::array()))
                             add(id + ":" + adapter.get<string>(), adapter_paths, availability);
@@ -875,6 +904,192 @@ J Api::respond(const J &q, const string &t, bool store, const Sink &emit,
     }
     return res;
 }
+string Api::operating_user() {
+    auto key = db.get("applications", "", c.application, false);
+    string id = key.is_null() ? "" : key.value("user", "");
+    return id.empty() || db.get("applications", user_records, id, false).is_null() ? "" : id;
+}
+string Api::space(const J &application, const string &user, bool stored) {
+    string app = application.at("id"), assigned = application.value("user", "");
+    if (!assigned.empty()) {
+        auto person = db.get("applications", user_records, assigned, false);
+        // Never the key's own data instead: another user may have taken that over.
+        require(!person.is_null(), "This key's user was deleted. Choose another one for it.",
+                "user_required", 403);
+        return person.at("space");
+    }
+    return stored ? owner(app, user) : app + ":" + sha(user);
+}
+void Api::users_ready() {
+    auto nodes = cluster.members();
+    for (auto &[id, node] : nodes.items())
+        require(!node.value("online", false) || node.value("users", false),
+                "Update MindCluster on " + cluster.called(id) + " first", "outdated", 409);
+}
+J Api::account(const string &name) {
+    for (auto &user : db.users())
+        if (user.at("id") == name || same_name(user.at("name").get<string>(), name))
+            return user;
+    throw Error(404, "not_found", "Unknown user");
+}
+J Api::users(const J &q) {
+    string action = q.value("action", "list");
+    auto shown = [](J user) {
+        user.erase("space");
+        return user;
+    };
+    if (action == "list") {
+        auto chats = db.totals("conversations"), memories = db.totals("memories"),
+             working = agents.totals(), keys = db.list("applications", "");
+        J out = J::array();
+        for (auto &user : db.users()) {
+            string id = user.at("id"), space = user.at("space");
+            auto row = shown(user);
+            row["chats"] = chats.value(space, 0);
+            row["memories"] = memories.value(space, 0);
+            row["agents"] = working.value(id, 0);
+            row["keys"] = J::array();
+            for (auto &key : keys)
+                if (key.value("user", "") == id)
+                    row["keys"].push_back(key.at("id"));
+            out.push_back(std::move(row));
+        }
+        return out;
+    }
+    auto named = [&](const string &except) {
+        string name = q.at("name");
+        auto from = name.find_first_not_of(" \t"), to = name.find_last_not_of(" \t");
+        name = from == string::npos ? "" : name.substr(from, to - from + 1);
+        require(!name.empty() && name.size() <= 64 &&
+                    std::none_of(name.begin(), name.end(),
+                                 [](unsigned char ch) { return ch < 32 || ch == 127; }),
+                "A user's name can have up to 64 characters");
+        for (auto &user : db.users())
+            require(user.at("id") == except || !same_name(user.at("name").get<string>(), name),
+                    "There's already a user called " + name, "conflict", 409);
+        return name;
+    };
+    return cluster.serial("users", [&]() -> J {
+        if (action == "create") {
+            users_ready();
+            auto name = named("");
+            auto id = random_id("user_");
+            J user = {{"id", id}, {"name", name}, {"space", "user:" + id}, {"created_at", now()}};
+            auto app = c.application;
+            auto key = db.get("applications", "", app, false);
+            // A desktop without a user goes to the new one, who keeps the chats saved on it.
+            auto before = owner(app, "desktop");
+            auto others = db.users();
+            bool claims = !key.is_null() && operating_user().empty() &&
+                          std::none_of(others.begin(), others.end(),
+                                       [&](const J &other) { return other.at("space") == before; });
+            if (claims)
+                user["space"] = before;
+            db.put("applications", user_records, user);
+            if (claims) {
+                key["user"] = id;
+                db.put("applications", "", key);
+            }
+            return shown(user);
+        }
+        if (action == "assign") {
+            users_ready();
+            auto key = db.get("applications", "", q.at("key"), false);
+            require(!key.is_null(), "Unknown application", "not_found", 404);
+            string who = q.value("account", ""), id = key.at("id");
+            if (who.empty()) {
+                // On its own, the key would reach the chats its first user took over.
+                for (auto &user : db.users())
+                    require(!user.at("space").get<string>().starts_with(id + ":"),
+                            user.at("name").get<string>() +
+                                " has this key's earlier chats, so it needs a user",
+                            "conflict", 409);
+                key.erase("user");
+            } else
+                key["user"] = account(who).at("id");
+            return db.put("applications", "", key);
+        }
+        auto user = account(q.at("id"));
+        if (action == "rename") {
+            user["name"] = named(user.at("id"));
+            return shown(db.put("applications", user_records, user));
+        }
+        require(action == "delete", "Unknown user action");
+        agents.forget(user.at("id"));
+        db.forget_tenant(user.at("space"));
+        db.erase("applications", user_records, user.at("id"));
+        // Without users, every key has data of its own again.
+        if (db.users().empty())
+            for (auto &key : db.list("applications", ""))
+                if (key.contains("user")) {
+                    key.erase("user");
+                    db.put("applications", "", key);
+                }
+        return {{"id", user.at("id")}, {"deleted", true}};
+    });
+}
+J Api::endpoints(const J &q) {
+    string action = q.value("action", "list");
+    auto nodes = cluster.members();
+    // The model an endpoint uses, and the machines that have it.
+    auto describe = [&](const J &record) {
+        string target = record.at("target"), model = cluster.resolve_model(target),
+               base = model.substr(0, model.find(':'));
+        J row = {{"id", record.at("id")}, {"target", target},     {"model", model},
+                 {"ready", false},        {"routes", J::array()}, {"machines", J::array()}};
+        for (auto &[id, node] : nodes.items()) {
+            auto worker = node.value("workers", J::object()).value(base, J());
+            if (!worker.is_object() || worker.value("rank", 0) != 0)
+                continue;
+            bool online = node.value("online", false);
+            string state = online ? worker.value("state", "") : "offline";
+            row["machines"].push_back(
+                {{"id", id}, {"name", node.value("name", "")}, {"state", state}});
+            if (state == "ready")
+                row["ready"] = true;
+        }
+        return row;
+    };
+    if (action == "list") {
+        auto models = model_list(cluster);
+        J out = J::array();
+        for (const auto &record : db.list("model_aliases", endpoint_records)) {
+            if (record.value("target", "").empty())
+                continue;
+            auto row = describe(record);
+            for (const auto &name : {row.at("target"), row.at("model")})
+                if (models.contains(name.get<string>())) {
+                    row["routes"] = models[name.get<string>()].at("endpoints");
+                    break;
+                }
+            out.push_back(std::move(row));
+        }
+        std::sort(out.begin(), out.end(),
+                  [](const J &a, const J &b) { return a.at("id") < b.at("id"); });
+        return out;
+    }
+    string name = q.at("name");
+    // Kept without a target, since a deleted record can't be created again.
+    if (action == "delete") {
+        db.get("model_aliases", endpoint_records, name);
+        return db.put("model_aliases", endpoint_records, {{"id", name}, {"target", ""}});
+    }
+    require(action == "save", "Unknown endpoint action");
+    require(!name.empty() && name.size() <= 48 && name.front() != '-' &&
+                name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == string::npos,
+            "Use up to 48 lowercase letters, digits and hyphens in the name");
+    string target = q.at("target"), model = cluster.resolve_model(target),
+           base = model.substr(0, model.find(':'));
+    require(std::any_of(nodes.begin(), nodes.end(),
+                        [&](const J &node) {
+                            auto worker = node.value("workers", J::object()).value(base, J());
+                            return worker.is_object() && model_adapter(worker, model);
+                        }),
+            "Choose a deployed model, adapter or alias", "model_not_found", 404);
+    J record = {{"id", name}, {"target", target}};
+    db.put("model_aliases", endpoint_records, record);
+    return describe(record);
+}
 J Api::admin(const string &path, const J &q) {
     if (path == "desktop-process") {
         bool managed = c.options.value("desktop_managed", false);
@@ -885,8 +1100,19 @@ J Api::admin(const string &path, const J &q) {
         }
         return {{"managed", managed}, {"pid", getpid()}};
     }
-    if (path == "agents")
-        return agents.handle(q);
+    if (path == "agents") {
+        // The person at this desktop, unless the operator names someone else.
+        auto request = q;
+        if (string who = q.value("account", ""); !who.empty())
+            request["account"] = account(who).at("id");
+        else
+            request["account"] = operating_user();
+        return agents.handle(request);
+    }
+    if (path == "users")
+        return users(q);
+    if (path == "endpoints")
+        return endpoints(q);
     if (path == "intelligence") {
         if (q.value("action", "") == "save")
             return cluster.serial("scaling-policy:" + q.at("model").get<string>(),
@@ -947,8 +1173,16 @@ J Api::admin(const string &path, const J &q) {
                         w["wakeable"] = true;
                 }
         }
+        J people = J::array();
+        for (auto &user : db.users())
+            people.push_back({{"id", user.at("id")}, {"name", user.at("name")}});
+        auto who = operating_user();
         return {{"id", c.id},
                 {"version", MC_VERSION},
+                // Who can use this cluster, and who this machine's desktop belongs to.
+                {"users", people},
+                {"user", who.empty() ? J(nullptr) : J(who)},
+                {"application", c.application},
                 {"coordinator", cluster.leader()},
                 {"peers", nodes},
                 {"versions", db.versions()},
@@ -959,6 +1193,8 @@ J Api::admin(const string &path, const J &q) {
                 {"options",
                  {{"port", c.port},
                   {"peer_port", c.peer_port},
+                  // The address applications on other machines can use, if there is one.
+                  {"network", network_listener()},
                   {"extract", c.options.value("extract", true)},
                   {"extraction_concurrency", extractors.size()},
                   {"agent_concurrency", agents.concurrency()},
@@ -972,11 +1208,32 @@ J Api::admin(const string &path, const J &q) {
         return cluster.pair(q);
     if (path == "unpair")
         return cluster.unpair(q.at("id"));
-    if (path == "applications")
-        return db.list("applications", "");
-    if (path == "issue")
-        return db.issue(q.at("name"), q.value("state", true), "",
-                        key_limits(q.value("limits", J::object())));
+    if (path == "applications") {
+        auto keys = db.list("applications", "");
+        auto chats = db.totals("conversations");
+        std::set<string> shared;
+        for (auto &user : db.users())
+            shared.insert(user.at("space").get<string>());
+        for (auto &key : keys) {
+            // Chats saved with the key itself, which a user's key can't show.
+            auto prefix = key.at("id").get<string>() + ":";
+            int own = 0;
+            for (auto &[tenant, count] : chats.items())
+                if (tenant.starts_with(prefix) && !shared.contains(tenant))
+                    own += count.get<int>();
+            key["own_chats"] = own;
+        }
+        return keys;
+    }
+    if (path == "issue") {
+        auto limits = key_limits(q.value("limits", J::object()));
+        string who = q.value("account", "");
+        if (!who.empty()) {
+            users_ready();
+            who = account(who).at("id");
+        }
+        return db.issue(q.at("name"), q.value("state", true), "", limits, who);
+    }
     if (path == "limits")
         return db.limit(q.at("id"), key_limits(q.at("limits")));
     if (path == "revoke") {
@@ -1005,8 +1262,14 @@ J Api::admin(const string &path, const J &q) {
         cluster.scheduler.runtime.transfer(cluster.client(q.at("node")), q.at("id"));
         return {{"verified", true}};
     }
-    string app = q.value("app", sha(read_file(c.dir / "app.key")));
-    string t = owner(app, q.value("user", "desktop"));
+    string t;
+    if (string who = q.value("account", ""); !who.empty())
+        t = account(who).at("space");
+    else {
+        string app = q.value("app", c.application), user = q.value("user", "desktop");
+        auto key = db.get("applications", "", app, false);
+        t = key.is_null() ? owner(app, user) : space(key, user, true);
+    }
     if (path == "branch") {
         string cid = q.at("id");
         return cluster.serial(t + cid, [&] {
@@ -1080,14 +1343,33 @@ Reply Api::handle(Request &r, const Sink &emit) {
                 "Local operator required", "unauthorized", 401);
         return admin(r.path.substr(7), r.body);
     }
-    require(auth.starts_with("Bearer "), "Bearer token required", "unauthorized", 401);
+    // Anthropic clients send their key in a header of its own.
+    auto token = auth.starts_with("Bearer ") ? auth.substr(7) : r.headers["x-api-key"];
+    require(!token.empty(), "Bearer token required", "unauthorized", 401);
+    // A named endpoint takes every route under its own address, for the model it points at.
+    string named;
+    if (auto name = endpoint_name(r.path); !name.empty()) {
+        db.credential(token, false);
+        auto record = db.get("model_aliases", endpoint_records, name, false);
+        require(!record.is_null() && !record.value("target", "").empty(),
+                "There's no endpoint called " + name, "not_found", 404);
+        named = record.at("target");
+        auto rest = r.path.find('/', 3);
+        r.path = rest == string::npos ? "/" : r.path.substr(rest);
+        if (r.body.contains("model"))
+            r.body["model"] = named;
+    }
     if (gateway_path(r.path)) {
-        auto application = db.credential(auth.substr(7), false);
-        string app = application.at("id");
-        string tenant = app + ":" + sha(r.headers["x-mindcluster-user"]);
+        auto application = db.credential(token, false);
+        string tenant = space(application, r.headers["x-mindcluster-user"], false);
         auto call = gateway_request(r);
-        // Inference counts toward the key's limits. Reading a video job doesn't.
-        auto slot = call.method == "POST" ? admit(application) : Admission{};
+        if (!named.empty() && !call.path.starts_with("/v1/videos/"))
+            call.model = named;
+        // Inference counts toward the key's limits. Reading a video job and counting
+        // tokens don't.
+        auto slot = call.method == "POST" && call.path != "/v1/messages/count_tokens"
+                        ? admit(application)
+                        : Admission{};
         if (call.path == "/v1/videos" && call.method == "GET") {
             auto jobs = db.list("video_jobs", tenant);
             for (auto &job : jobs)
@@ -1117,22 +1399,53 @@ Reply Api::handle(Request &r, const Sink &emit) {
     bool linked =
         post && (!conversation(q).empty() || !q.value("previous_response_id", "").empty());
     bool store = post ? (linked || q.value("store", false)) : p[1] != "models";
-    auto application = db.credential(auth.substr(7), store);
-    string app = application.at("id");
-    string user = r.headers["x-mindcluster-user"];
-    string t = store ? owner(app, user) : app + ":" + sha(user);
+    auto application = db.credential(token, store);
+    string t = space(application, r.headers["x-mindcluster-user"], store);
     if (p[1] == "models" && method == "GET") {
         auto catalog = model_list(cluster);
-        if (p.size() == 2) {
-            J data = J::array();
-            for (auto &m : catalog)
-                data.push_back(m);
-            return J{{"object", "list"}, {"data", data}};
+        if (!named.empty()) {
+            // One model, under the endpoint's own name, so pointing it at another model
+            // changes nothing for its applications.
+            auto name = endpoint_name(r.route), model = named;
+            if (!catalog.contains(model))
+                model = cluster.resolve_model(model);
+            auto found = catalog.value(model, J());
+            catalog = J::object();
+            if (!found.is_null()) {
+                found["id"] = name;
+                catalog[name] = found;
+            }
         }
-        if (p.size() == 3 && catalog.contains(p[2]))
-            return catalog[p[2]];
+        bool anthropic = r.headers.contains("anthropic-version");
+        J data = J::array();
+        for (auto &[id, m] : catalog.items()) {
+            if (anthropic && std::none_of(m.at("endpoints").begin(), m.at("endpoints").end(),
+                                          [](const J &path) { return path == "/v1/messages"; }))
+                continue;
+            if (p.size() == 2)
+                data.push_back(anthropic ? anthropic_model(m) : m);
+            else if (p.size() == 3 && p[2] == id)
+                return anthropic ? anthropic_model(m) : m;
+        }
+        if (p.size() == 2 && !anthropic)
+            return J{{"object", "list"}, {"data", data}};
+        if (p.size() == 2) {
+            // Every model comes on one page, so there's nothing past the last one.
+            if (auto after = r.query.find("after_id"); after != r.query.end()) {
+                auto at = std::find_if(data.begin(), data.end(),
+                                       [&](const J &m) { return m.at("id") == after->second; });
+                data.erase(data.begin(), at == data.end() ? at : at + 1);
+            }
+            return J{{"data", data},
+                     {"has_more", false},
+                     {"first_id", data.empty() ? J(nullptr) : data.front().at("id")},
+                     {"last_id", data.empty() ? J(nullptr) : data.back().at("id")}};
+        }
+        throw Error(404, "not_found", "Endpoint not found");
     }
     if (post) {
+        if (!named.empty())
+            q["model"] = named;
         require(!linked || q.value("store", true), "store:false conflicts with managed references");
         require(conversation(q).empty() || q.value("previous_response_id", "").empty(),
                 "Choose conversation or previous_response_id");

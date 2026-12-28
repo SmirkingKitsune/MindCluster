@@ -143,7 +143,9 @@ async function main() {
     await p.screenshot({ path: path.join(__dirname, "../build/overview.png") });
     await button("Cluster intelligence");
     await p.getByRole("heading", { name: "Cluster intelligence" }).waitFor();
-    await p.getByRole("region", { name: "Topology for This daemon" }).waitFor();
+    await p
+      .getByRole("region", { name: /^Topology for .+, this machine$/ })
+      .waitFor();
     await button("History");
     // The chart's own label mentions the time range once readings arrive, so match
     // the dropdowns by role and exact name.

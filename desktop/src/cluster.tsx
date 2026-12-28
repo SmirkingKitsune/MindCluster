@@ -10,7 +10,7 @@ import {
   gib,
   list,
   plural,
-  short,
+  called,
   shown,
   sum,
   word,
@@ -121,7 +121,7 @@ function Gpu({
             <Button
               size="sm"
               className="push"
-              aria-label={`Deploy a model to GPU ${index} on ${short(peer.id)}`}
+              aria-label={`Deploy a model to GPU ${index} on ${called(peer.id)}`}
               onClick={() => go("Models", { node: peer.id, gpus: [index] })}
             >
               Deploy here
@@ -164,7 +164,7 @@ function Rest({ peer, online }: { peer: Peer; online: Peer[] }) {
         );
         return there.length
           ? [
-              `Requests for ${w.id} go to ${list(there.map((p) => short(p.id)))} for now.`,
+              `Requests for ${w.id} go to ${list(there.map((p) => called(p.id)))} for now.`,
             ]
           : [];
       });
@@ -200,7 +200,7 @@ function Details({ peer }: { peer: Peer }) {
   return (
     <details>
       <summary>
-        <span className="code">{short(peer.id)}</span> details
+        <span className="code">{called(peer.id)}</span> details
       </summary>
       <dl className="facts">
         <dt>Requests handled</dt>

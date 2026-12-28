@@ -10,6 +10,7 @@
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/x509.h>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 namespace mc {
@@ -19,6 +20,19 @@ J Error::body() const {
               {"code", code},
               {"type", status >= 500 ? "server_error" : "invalid_request_error"},
               {"param", param.empty() ? J(nullptr) : J(param)}}}};
+}
+J anthropic_error(int status, const string &message) {
+    string type = status == 401   ? "authentication_error"
+                  : status == 403 ? "permission_error"
+                  : status == 404 ? "not_found_error"
+                  : status == 409 ? "conflict_error"
+                  : status == 413 ? "request_too_large"
+                  : status == 429 ? "rate_limit_error"
+                  : status == 503 ? "overloaded_error"
+                  : status == 504 ? "timeout_error"
+                  : status >= 500 ? "api_error"
+                                  : "invalid_request_error";
+    return {{"type", "error"}, {"error", {{"type", type}, {"message", message}}}};
 }
 void require(bool ok, string msg, string code, int status) {
     if (!ok)
@@ -141,9 +155,29 @@ string key_pin(EVP_PKEY *pk) {
     EVP_EncodeBlock(b64, h, 32);
     return "sha256//" + string((char *)b64);
 }
+string machine_name(const J &value) {
+    if (!value.is_string())
+        return "";
+    auto &name = value.get_ref<const string &>();
+    bool valid = !name.empty() && name.size() <= 63 &&
+                 std::all_of(name.begin(), name.end(), [](unsigned char c) {
+                     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+                 });
+    return valid ? name : "";
+}
+static string host_name() {
+    char buffer[256] = {};
+    if (gethostname(buffer, sizeof(buffer) - 1) != 0)
+        return "";
+    string name = buffer;
+    // Only the first label tells a cluster's machines apart.
+    return machine_name(name.substr(0, name.find('.')));
+}
 Config::Config(fs::path root, J opt) : dir(fs::absolute(root)), options(std::move(opt)) {
     fs::create_directories(dir);
     admin = secret(dir / "admin.key");
+    application = sha(secret(dir / "app.key"));
     peer_secret = secret(dir / "peer.key");
     pin = identity(dir);
     id = sha(pin).substr(0, 24);
@@ -152,6 +186,11 @@ Config::Config(fs::path root, J opt) : dir(fs::absolute(root)), options(std::mov
     require(port > 0 && port < 65536 && peer_port > 0 && peer_port < 65536 && peer_port != port,
             "Invalid listener ports");
     advertise = options.value("advertise", "https://127.0.0.1:" + std::to_string(peer_port));
+    name = options.contains("name") ? machine_name(options["name"]) : host_name();
+    require(!options.contains("name") || !name.empty(),
+            "name can have up to 63 letters, digits, dots, hyphens and underscores");
+    if (auto address = options.value("api_address", J()); address.is_string())
+        api_address = address;
     response_timeout = options.value("inference_timeout_ms", 600000L);
     idle_timeout = options.value("stream_idle_timeout_ms", 120000L);
     require(response_timeout > 0 && idle_timeout > 0, "Invalid inference timeouts");

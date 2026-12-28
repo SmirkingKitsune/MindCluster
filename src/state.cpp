@@ -1,4 +1,5 @@
 #include "mc/state.hpp"
+#include <algorithm>
 #include <set>
 #include <sqlite3.h>
 namespace mc {
@@ -580,6 +581,40 @@ void State::forget_chat(const string &t, const string &cid) {
         {{"kind", "conversations"}, {"tenant", t}, {"id", cid}, {"parent", ""}, {"data", nullptr}});
     write(ops);
 }
+void State::forget_tenant(const string &t) {
+    std::lock_guard l(mu);
+    J ops = J::array();
+    auto flush = [&] {
+        if (!ops.empty())
+            write(std::exchange(ops, J::array()));
+    };
+    // Conversations last, so an interrupted deletion can be asked for again.
+    for (string k : {"items", "responses", "memories", "summaries", "video_jobs", "agent_routines",
+                     "agent_runs", "conversations"})
+        for (auto &r : sql("SELECT id,parent FROM " + k + " WHERE tenant=?", {t})) {
+            ops.push_back(
+                {{"kind", k}, {"tenant", t}, {"id", r[0]}, {"parent", r[1]}, {"data", nullptr}});
+            if (ops.size() >= 500)
+                flush();
+        }
+    flush();
+}
+J State::totals(const string &kind) {
+    std::lock_guard l(mu);
+    J out = J::object();
+    for (auto &r : sql("SELECT tenant,count(*) FROM " + table(kind) + " GROUP BY tenant"))
+        out[r[0]] = std::stoll(r[1]);
+    return out;
+}
+J State::users() {
+    auto rows = list("applications", user_records);
+    // A list comes in the order of the latest changes. The first user must stay the first.
+    std::sort(rows.begin(), rows.end(), [](const J &a, const J &b) {
+        return std::pair(a.at("created_at").get<int64_t>(), a.at("id").get<string>()) <
+               std::pair(b.at("created_at").get<int64_t>(), b.at("id").get<string>());
+    });
+    return rows;
+}
 void State::append(string t, string cid, J items, J response, J turn, string parent, J job,
                    J background, string memory_conversation) {
     std::lock_guard l(mu);
@@ -818,13 +853,15 @@ J State::memories(string t, string cid, bool include_global) {
         out.push_back(std::move(record));
     return out;
 }
-J State::issue(const string &name, bool manage, string token, J limits) {
+J State::issue(const string &name, bool manage, string token, J limits, const string &user) {
     require(!name.empty() && name.size() <= 128, "Invalid application name");
     if (token.empty())
         token = random_id("mc_", 32);
     J a = {{"id", sha(token)}, {"name", name}, {"state", manage}};
     if (!limits.empty())
         a["limits"] = std::move(limits);
+    if (!user.empty())
+        a["user"] = user;
     put("applications", "", a);
     a["key"] = token;
     return a;

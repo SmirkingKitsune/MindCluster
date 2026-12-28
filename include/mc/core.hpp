@@ -27,6 +27,8 @@ struct Error : std::runtime_error {
         : std::runtime_error(msg), status(status), code(std::move(code)), param(std::move(param)) {}
     J body() const;
 };
+// An error in the shape the Anthropic Messages API reports it.
+J anthropic_error(int status, const string &message);
 void require(bool ok, string message, string code = "invalid_request", int status = 400);
 int64_t now();
 string random_id(string prefix = "", size_t bytes = 16);
@@ -39,7 +41,8 @@ void save(const fs::path &, const string &);
 string secret(const fs::path &);
 string home();
 struct Request {
-    string method, path;
+    // `route` stays what the client asked for when a named endpoint changes `path`.
+    string method, path, route;
     Headers headers, query;
     J body;
     string bytes;
@@ -81,6 +84,12 @@ struct Config {
     fs::path dir;
     J options;
     string id, admin, peer_secret, pin, advertise;
+    // What people call this machine: its hostname, unless `name` is set.
+    string name;
+    // The ID of the application key this machine's desktop uses.
+    string application;
+    // An address besides `bind` to serve applications on, or empty.
+    string api_address;
     int port, peer_port;
     // Inference calls wait this long for a response. A stream ends after this much silence.
     long response_timeout, idle_timeout;
@@ -89,6 +98,10 @@ struct Config {
     Config(fs::path, J);
     J descriptor() const;
 };
+// A machine name as shown to people, or "" when a peer sent something else.
+string machine_name(const J &);
+// Whether the listener on `api_address` is up, and why not.
+J network_listener();
 void run_server(const Config &, Handler);
 // "sha256//" plus the base64 SHA-256 of a public key's DER encoding, as curl pins it.
 string key_pin(evp_pkey_st *);

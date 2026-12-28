@@ -482,6 +482,13 @@ J Runtime::status() {
             {"gateway", true},
             // The parts of a split model wait here until every machine can load its own.
             {"joint_start", true},
+            {"name", c.name},
+            // This machine's own desktop, so a list of keys can say which one it is.
+            {"application", c.application},
+            // Keeps each user's data apart, whichever machine an application calls.
+            {"users", true},
+            // Serves the Anthropic Messages API.
+            {"messages", true},
             {"hardware_sample_at", sampled_at},
             {"inference_totals",
              {{"started_at", started_at},

@@ -36,6 +36,9 @@ class Agents {
     std::vector<std::jthread> workers;
     std::jthread scheduler;
 
+    // The user an agent belongs to, or "" while there are none. An agent from before there
+    // were users belongs to the first one.
+    string user_of(const J &agent);
     J forward(const string &owner, const J &request, bool relayed);
     J servers(const J &request, bool relayed);
     J chat(const J &agent, const J &request, const string &action);
@@ -54,7 +57,12 @@ class Agents {
 
   public:
     Agents(const Config &, Cluster &, Infer);
+    // `account` in a request is the user it's for, whose agents alone it can see.
     J handle(const J &, bool relayed = false);
+    // Deletes a user's agents, with their chats, routines and runs.
+    void forget(const string &user);
+    // How many agents each user has, by user ID.
+    J totals();
     void stop();
     size_t concurrency() const {
         return limit;

@@ -9,6 +9,7 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -159,7 +160,7 @@ static Request parse(http::request<http::string_body> &req, bool local, bool pee
     r.method = string(req.method_string());
     std::string_view t(req.target().data(), req.target().size());
     auto q = t.find('?');
-    r.path = decode(t.substr(0, q), false);
+    r.path = r.route = decode(t.substr(0, q), false);
     if (q != std::string_view::npos) {
         auto rest = t.substr(q + 1);
         while (!rest.empty()) {
@@ -189,6 +190,57 @@ static Request parse(http::request<http::string_body> &req, bool local, bool pee
     require(r.body.is_object(), "Expected an object");
     return r;
 }
+// Clients of the Anthropic API read errors in its own shape. `path` comes before decoding.
+static bool anthropic_client(const http::request<http::string_body> &req) {
+    std::string_view path(req.target().data(), req.target().size());
+    path = path.substr(0, path.find('?'));
+    return req.find("anthropic-version") != req.end() || path.ends_with("/v1/messages") ||
+           path.ends_with("/v1/messages/count_tokens");
+}
+static Reply anthropic_reply(Reply reply) {
+    // A worker can put SGLang's own name for an error, such as BadRequestError, in this shape.
+    static const std::set<string> types = {
+        "invalid_request_error", "authentication_error", "billing_error", "permission_error",
+        "not_found_error",       "conflict_error",       "timeout_error", "request_too_large",
+        "rate_limit_error",      "overloaded_error",     "api_error"};
+    if (reply.status < 400)
+        return reply;
+    auto body = reply.wire ? J::parse(reply.wire->bytes, nullptr, false) : reply.body;
+    if (body.is_object() && body.value("type", J()) == "error" && body.contains("error") &&
+        body["error"].is_object()) {
+        auto type = body["error"].value("type", J());
+        if (type.is_string() && types.contains(type.get<string>()))
+            return reply;
+    }
+    string message = "Unable to complete request";
+    if (body.is_object()) {
+        auto error = body.value("error", J());
+        for (const auto &text : {error.is_object() ? error.value("message", J()) : error,
+                                 body.value("message", J()), body.value("detail", J())})
+            if (text.is_string()) {
+                message = text;
+                break;
+            }
+    }
+    Headers headers{{"Content-Type", "application/json"}};
+    if (reply.wire)
+        for (const auto &[name, value] : reply.wire->headers)
+            if (boost::beast::iequals(name, "retry-after"))
+                headers["Retry-After"] = value;
+    return WireReply{reply.status, std::move(headers),
+                     anthropic_error(reply.status, message).dump()};
+}
+// The listener on `api_address`, which applications on other machines use.
+static std::mutex network_mu;
+static J network_state = nullptr;
+J network_listener() {
+    std::lock_guard l(network_mu);
+    return network_state;
+}
+static void note_network(J state) {
+    std::lock_guard l(network_mu);
+    network_state = std::move(state);
+}
 template <class Stream> struct Session : std::enable_shared_from_this<Session<Stream>> {
     Stream socket;
     Threads &threads;
@@ -196,9 +248,12 @@ template <class Stream> struct Session : std::enable_shared_from_this<Session<St
     boost::beast::flat_buffer buf;
     std::optional<http::request_parser<http::string_body>> parser;
     static constexpr bool peer = std::is_same_v<Stream, Secure>;
+    // Whether operators on this machine may use this listener.
+    bool operators;
     template <class... Args>
-    Session(Threads &t, Handler h, Args &&...a)
-        : socket(std::forward<Args>(a)...), threads(t), handle(std::move(h)) {}
+    Session(Threads &t, Handler h, bool operators, Args &&...a)
+        : socket(std::forward<Args>(a)...), threads(t), handle(std::move(h)), operators(operators) {
+    }
     void start() {
         auto self = this->shared_from_this();
         // The TLS handshake and the first request's header share one limit.
@@ -288,8 +343,9 @@ template <class Stream> struct Session : std::enable_shared_from_this<Session<St
         };
         auto process = [&]() -> Reply {
             try {
-                auto r = parse(parser->get(), tcp_socket.remote_endpoint().address().is_loopback(),
-                               peer);
+                auto r =
+                    parse(parser->get(),
+                          operators && tcp_socket.remote_endpoint().address().is_loopback(), peer);
                 if constexpr (peer)
                     if (auto cert = SSL_get1_peer_certificate(socket.native_handle())) {
                         std::unique_ptr<X509, decltype(&X509_free)> held(cert, X509_free);
@@ -324,6 +380,9 @@ template <class Stream> struct Session : std::enable_shared_from_this<Session<St
             }
         };
         auto r = process();
+        if constexpr (!peer)
+            if (!forwarding && !streaming && anthropic_client(parser->get()))
+                r = anthropic_reply(std::move(r));
         // Streams end with the connection. Other responses leave it open for the next
         // request unless the client asked to close it.
         bool again = false;
@@ -379,11 +438,14 @@ void run_server(const Config &c, Handler handler) {
         io, {net::ip::make_address(c.options.value("bind", "127.0.0.1")), (unsigned short)c.port});
     tcp::acceptor peer(io, {net::ip::make_address(c.options.value("peer_bind", "127.0.0.1")),
                             (unsigned short)c.peer_port});
+    tcp::acceptor network(io);
     struct Listener {
         tcp::acceptor &acceptor;
         net::steady_timer retry;
         bool failing = false;
-    } listeners[] = {{api, net::steady_timer(io)}, {peer, net::steady_timer(io)}};
+    } listeners[] = {{api, net::steady_timer(io)},
+                     {peer, net::steady_timer(io)},
+                     {network, net::steady_timer(io)}};
     std::function<void(Listener &)> listen = [&](Listener &l) {
         l.acceptor.async_accept([&](boost::system::error_code ec, tcp::socket s) {
             if (ec == net::error::operation_aborted)
@@ -416,16 +478,79 @@ void run_server(const Config &c, Handler handler) {
             // until the client's delayed acknowledgement, about 40 ms.
             boost::system::error_code ignored;
             s.set_option(tcp::no_delay(true), ignored);
-            if (&l.acceptor == &api)
-                std::make_shared<Session<Plain>>(api_threads, handler, std::move(s))->start();
+            if (&l.acceptor == &peer)
+                std::make_shared<Session<Secure>>(peer_threads, handler, false, std::move(s), ctx)
+                    ->start();
             else
-                std::make_shared<Session<Secure>>(peer_threads, handler, std::move(s), ctx)
+                std::make_shared<Session<Plain>>(api_threads, handler, &l.acceptor == &api,
+                                                 std::move(s))
                     ->start();
             listen(l);
         });
     };
-    for (auto &l : listeners)
-        listen(l);
+    listen(listeners[0]);
+    listen(listeners[1]);
+    // An address such as a VPN's can appear after the daemon starts, or go away and come
+    // back, so this one never stops the daemon. It's tried again until it works.
+    std::function<void()> open_network = [&] {
+        J state = {{"address", c.api_address}, {"port", c.port}, {"listening", false}};
+        boost::system::error_code ec;
+        auto address = net::ip::make_address(c.api_address, ec);
+        if (ec) {
+            state["error"] = "This isn't an IP address";
+            note_network(std::move(state));
+            return;
+        }
+        if (address.is_unspecified()) {
+            state["error"] = "Choose one of this machine's addresses";
+            note_network(std::move(state));
+            return;
+        }
+        if (address == api.local_endpoint().address() ||
+            api.local_endpoint().address().is_unspecified()) {
+            // Already served.
+            state["listening"] = true;
+            note_network(std::move(state));
+            return;
+        }
+        tcp::endpoint at(address, (unsigned short)c.port);
+        network.open(at.protocol(), ec);
+        if (!ec)
+            network.set_option(tcp::acceptor::reuse_address(true), ec);
+        if (!ec && address.is_v6())
+            network.set_option(net::ip::v6_only(true), ec);
+        if (!ec)
+            network.bind(at, ec);
+        if (!ec)
+            network.listen(net::socket_base::max_listen_connections, ec);
+        if (!ec) {
+            state["listening"] = true;
+            note_network(std::move(state));
+            std::cerr << "Serving applications on " << at << "\n";
+            listen(listeners[2]);
+            return;
+        }
+        boost::system::error_code ignored;
+        network.close(ignored);
+        auto why = ec == net::error::address_in_use
+                       ? string("Another program is using this port on that address")
+                   : ec == boost::system::errc::address_not_available
+                       ? string("This machine doesn't have that address right now")
+                       : ec.message();
+        if (network_listener().value("error", "") != why)
+            std::cerr << "Cannot serve applications on " << at << ": " << why << ", retrying\n";
+        state["error"] = why;
+        note_network(std::move(state));
+        listeners[2].retry.expires_after(5s);
+        listeners[2].retry.async_wait([&](boost::system::error_code wait) {
+            if (!wait)
+                open_network();
+        });
+    };
+    if (!c.api_address.empty()) {
+        note_network(J::object());
+        open_network();
+    }
     net::signal_set sig(io, SIGINT, SIGTERM);
     sig.async_wait([&](auto, int) {
         exiting = true;

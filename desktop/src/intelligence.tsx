@@ -12,7 +12,7 @@ import {
   gib,
   poll,
   reason,
-  short,
+  called,
   shown,
   type App,
   type Data,
@@ -76,7 +76,8 @@ const placementReasons: Record<string, string> = {
   unknown_memory: "Memory budget unavailable",
   insufficient_memory: "Insufficient memory",
 };
-const peerName = (peer: Peer) => (peer.local ? "This daemon" : short(peer.id));
+const peerName = (peer: Peer) =>
+  called(peer.id) + (peer.local ? ", this machine" : "");
 const number = (value: number, digits = 1) =>
   value.toLocaleString(undefined, { maximumFractionDigits: digits });
 
@@ -369,7 +370,7 @@ function Scaling({ peers, workers, status }: App) {
           {(decision.placements ?? []).map((item: Data) => (
             <div className="row between numeric muted" key={item.node}>
               <span>
-                {short(item.node)} · {item.state}
+                {called(item.node)} · {item.state}
               </span>
               <span>
                 {item.free_mib >= 0
@@ -393,7 +394,7 @@ function Scaling({ peers, workers, status }: App) {
             >
               <strong>
                 {event.action === "start" ? "Load replica" : "Unload replica"} ·{" "}
-                {short(event.node)}
+                {called(event.node)}
               </strong>
               <span className="muted">
                 {new Date(event.at).toLocaleString()} ·{" "}
@@ -512,7 +513,7 @@ function PolicyForm({
               }}
             />
             <span>
-              {short(worker.node)} · GPU {worker.gpus.join(", ")} ·{" "}
+              {called(worker.node)} · GPU {worker.gpus.join(", ")} ·{" "}
               {worker.state}
               {worker.pinned ? " · Pinned" : ""}
             </span>
@@ -948,7 +949,7 @@ function Placement({ workers, peers }: { workers: Worker[]; peers: Peer[] }) {
         (result.recommendation ? (
           <article className="intelligence-card stack">
             <strong>
-              Recommended peer · {short(result.recommendation.node)}
+              Recommended peer · {called(result.recommendation.node)}
             </strong>
             <span>
               GPU {result.recommendation.gpus.join(", ")} ·{" "}
@@ -996,7 +997,7 @@ function Placement({ workers, peers }: { workers: Worker[]; peers: Peer[] }) {
                     key={`${item.node}/${item.gpu}`}
                   >
                     <span>
-                      {short(item.node)} · GPU {item.gpu}
+                      {called(item.node)} · GPU {item.gpu}
                       {item.action === "reuse"
                         ? ` · Reuse ${item.id}`
                         : item.action === "evict_first"
