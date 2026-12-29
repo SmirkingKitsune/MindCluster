@@ -128,12 +128,15 @@ function defaultFolder(family: string, info?: HubInfo) {
 export function AddModel({
   catalog,
   family,
+  engine,
   starter,
   back,
   created,
 }: {
   catalog?: Catalog;
   family: string;
+  // The SGLang that would run it.
+  engine: string;
   starter?: Starter;
   back: () => void;
   created: (card: ModelCard) => void;
@@ -190,6 +193,7 @@ export function AddModel({
         key={choice.repo + "@" + choice.revision}
         choice={choice}
         catalog={catalog}
+        engine={engine}
         back={() => choose(undefined)}
         backLabel={
           choice.starter
@@ -427,12 +431,14 @@ function identifier(name: string, taken: Set<string>) {
 function Review({
   choice,
   catalog: listed,
+  engine,
   back,
   backLabel,
   created,
 }: {
   choice: Choice;
   catalog: Catalog;
+  engine: string;
   back: () => void;
   backLabel: string;
   created: (card: ModelCard) => void;
@@ -605,7 +611,7 @@ function Review({
           preset: "latency",
           runtime: "native",
           install: "auto",
-          sglang_version: omniFamily(card.family) ? "0.3.0" : "1.0.0",
+          sglang_version: omniFamily(card.family) ? "0.3.0" : engine,
         }
       : undefined,
   );

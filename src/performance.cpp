@@ -7,7 +7,6 @@
 namespace mc {
 namespace {
 constexpr size_t max_profiles = 64;
-constexpr int idle_floor = 60000;
 const J *card(const J &hw, int index) {
     if (hw.contains("gpus"))
         for (auto &g : hw.at("gpus"))
@@ -278,10 +277,10 @@ void Performance::measured(J &plan, const J &peers, const J &request, const stri
                     place.at("fits") == fits)
                     plan["recommendation"] = place;
 }
-bool Performance::evictable(const J &w, int64_t idle_ms) {
+bool Performance::evictable(const J &w, int64_t idle_ms, int64_t floor) {
     return w.value("managed", false) && !w.value("pinned", false) && !w.contains("members") &&
            !w.value("fake", false) && w.value("nodes", 1) == 1 && w.value("state", "") == "ready" &&
-           w.value("active", 0) == 0 && idle_ms >= idle_floor;
+           w.value("active", 0) == 0 && idle_ms >= floor;
 }
 
 // Compare one GPU per host. A plan is a snapshot, never a reservation.
@@ -374,7 +373,9 @@ J Performance::plan(const J &peers, const J &q) const {
                     if (group)
                         group_id = w->value("group_id", "");
                     cost -= 0.05;
-                } else if (evictable(*w, w->value("idle_ms", 0LL)) && w->contains("lease_epoch")) {
+                } else if (evictable(*w, w->value("idle_ms", 0LL),
+                                     host.value("evict_idle_ms", idle_floor)) &&
+                           w->contains("lease_epoch")) {
                     place["action"] = "evict_first";
                     place["id"] = w->at("id");
                     place["lease_epoch"] = w->at("lease_epoch");

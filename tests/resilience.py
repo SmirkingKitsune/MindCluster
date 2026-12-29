@@ -277,7 +277,7 @@ node = Node(
         dict(id="slow", family="llm", url=f"http://127.0.0.1:{server.server_port}")
     ],
 )
-wait(lambda: node.call("/v1/models/slow")["id"] == "slow")
+wait(lambda: "slow" in node.serving())
 
 
 def stream(path, body):

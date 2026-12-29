@@ -25,6 +25,7 @@ import {
   plural,
   reason,
   called,
+  engineOf,
   blames,
   fellOn,
   specialFamily,
@@ -163,8 +164,8 @@ function Form({
     old ? String(old.port) : null,
   );
   const [runtime, backend] = useState<string>(old?.runtime ?? "native");
-  const [version, release] = useState<string>(
-    old?.sglang_version ?? (omni ? "0.3.0" : "1.0.0"),
+  const [typedVersion, release] = useState<string | undefined>(
+    preset.engine ?? old?.sglang_version,
   );
   const [install, method] = useState<string>(old?.install ?? "auto");
   const [image, tag] = useState<string>(
@@ -201,6 +202,20 @@ function Form({
   const away = members.find((id) => !online.some((p) => p.id === id));
   const hosts = members.flatMap((id) => online.find((p) => p.id === id) ?? []);
   const peer = away ? undefined : hosts[0];
+  const version = typedVersion ?? (omni ? "0.3.0" : engineOf(hosts));
+  // The ones that install that SGLang before anything else.
+  const lacking = omni
+    ? []
+    : hosts.filter(
+        (p) =>
+          p.engine &&
+          !p.engine.installed.some(
+            (e: Data) =>
+              e.version === version &&
+              e.engine ===
+                (card?.family === "diffusion-media" ? "diffusion" : "sglang"),
+          ),
+      );
   const here = hosts.flatMap((p) => p.workers);
   const suggest = () => {
     const base = card?.id ?? profile;
@@ -916,8 +931,14 @@ function Form({
                   <input
                     className="in code"
                     value={version}
-                    onChange={(e) => release(e.target.value)}
+                    onChange={(e) => release(e.target.value.trim())}
                   />
+                  {lacking.length > 0 && (
+                    <span className="muted">
+                      {list(lacking.map((p) => called(p.id)))} will install it
+                      first, a download of several gigabytes.
+                    </span>
+                  )}
                 </Field>
                 {!special && (
                   <Field label="Installation">
@@ -1002,7 +1023,7 @@ function Form({
               checked={pinned}
               onChange={(e) => protect(e.target.checked)}
             />
-            Never suggest stopping this one to make room
+            Never unload this one to make room for another
           </label>
           {!card && runtime === "native" && (
             <details className="mc-gap">

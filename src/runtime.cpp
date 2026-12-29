@@ -62,20 +62,6 @@ bool share_memory(const J &hw, const J &a, const J &b) {
                 return true;
     return false;
 }
-// Whether a server could listen on this port now.
-bool bindable(int port) {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0)
-        return true;
-    int on = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(uint16_t(port));
-    bool free = port < 65536 && bind(fd, (sockaddr *)&address, sizeof address) == 0;
-    close(fd);
-    return free;
-}
 string benchmark_key(const J &w) {
     return sha(J{{"card", w.at("card")},
                  {"gpus", w.at("gpus")},
@@ -89,6 +75,19 @@ string benchmark_key(const J &w) {
                    .dump());
 }
 } // namespace
+bool Runtime::bindable(int port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return true;
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(uint16_t(port));
+    bool free = port < 65536 && bind(fd, (sockaddr *)&address, sizeof address) == 0;
+    close(fd);
+    return free;
+}
 // A helper job's file holds its request, which can include a worker's key, then its result.
 // The file is removed however the job ends.
 J Runtime::invoke(const string &cmd, J spec, const string &job) {
@@ -252,7 +251,9 @@ static void remove_leftovers(const fs::path &dir) {
         std::cerr << "Removed " << removed << " files left by an interrupted run\n";
 }
 Runtime::Runtime(const Config &cfg)
-    : c(cfg), performance(cfg.dir, tools() / "profiles/benchmarks.json") {
+    : engine(cfg, [this](const string &job, J spec) { return invoke(job, std::move(spec)); }),
+      c(cfg), performance(cfg.dir, tools() / "profiles/benchmarks.json"),
+      evict_idle(std::max<int64_t>(0, c.options.value("evict_idle_ms", Performance::idle_floor))) {
     remove_leftovers(c.dir);
     auto file = c.dir / "workers.json";
     if (fs::exists(file))
@@ -260,6 +261,11 @@ Runtime::Runtime(const Config &cfg)
     for (auto &w : workers) {
         w["active"] = 0;
         if (w["state"] == "provisioning" || w["state"] == "updating") {
+            // The files of a deployment that was only starting or stopping are complete.
+            if (w["state"] == "updating") {
+                w["interrupted"] = true;
+                w["stopped_at"] = now();
+            }
             w["state"] = "failed";
             w["error"] = "Deployment interrupted";
         }
@@ -306,6 +312,7 @@ Runtime::~Runtime() {
             task.join();
     if (download_task.joinable())
         download_task.join();
+    engine.finish();
     close_monitor(false);
 }
 void Runtime::persist() {
@@ -371,6 +378,7 @@ void Runtime::probe() {
         reply = ask_monitor(request, 20000 + 6000 * int(request["members"].size()));
     } catch (...) {
     }
+    engine.sample(reply.value("engine", J()));
     // Without an answer the process state is unknown, and nothing changes for it.
     auto alive = [&](const string &id) -> std::optional<bool> {
         auto members = reply.value("members", J::object());
@@ -383,6 +391,12 @@ void Runtime::probe() {
     auto exited = [&](J &w, const string &fallback) {
         string id = w.at("id"), why = reply.value("reasons", J::object()).value(id, "");
         w["ran"] = w["state"] == "member" ? activity[id].group_ready : w["state"] != "starting";
+        // It ended while this daemon wasn't running, as when the machine restarts. Nothing
+        // says it's broken, so a request can start it again.
+        if (w["state"] == "starting") {
+            w["interrupted"] = true;
+            w["stopped_at"] = now();
+        }
         w["state"] = "failed";
         w["error"] = why.empty() ? fallback : why;
     };
@@ -392,6 +406,8 @@ void Runtime::probe() {
         std::lock_guard l(mu);
         hw = stats;
         sampled_at = now();
+        if (reply.contains("library"))
+            library = reply.at("library");
         for (auto &[id, w] : workers.items()) {
             auto &a = activity[id];
             if (a.before < 0)
@@ -489,7 +505,14 @@ J Runtime::status() {
             {"users", true},
             // Serves the Anthropic Messages API.
             {"messages", true},
+            // Loads its models when a request names them, and which ones it has.
+            {"loads", c.options.value("load_on_request", true)},
+            {"evict_idle_ms", evict_idle},
+            {"library", library},
+            // Its SGLang, which any machine of the cluster can update.
+            {"engine", engine.status()},
             {"hardware_sample_at", sampled_at},
+            {"changed_at", changed_at},
             {"inference_totals",
              {{"started_at", started_at},
               {"requests", requests},
@@ -606,7 +629,7 @@ void Runtime::release(const string &id) {
     w["active"] = w.at("active").get<int>() - 1;
     activity[id].last = now();
 }
-void Runtime::deployment_defaults(J &spec) {
+void Runtime::deployment_defaults(J &spec, const string &release) {
     // Older clients specified an image before the runtime selector existed.
     const string kind = spec.value("runtime", spec.contains("image") ? "docker" : "native");
     require(kind == "native" || kind == "docker", "Expected native or docker runtime");
@@ -618,7 +641,7 @@ void Runtime::deployment_defaults(J &spec) {
     }
     require(!spec.contains("image"), "An image requires the Docker runtime");
     spec["sglang_version"] =
-        spec.value("sglang_version", spec.value("engine", "") == "omni" ? "0.3.0" : "1.0.0");
+        spec.value("sglang_version", spec.value("engine", "") == "omni" ? "0.3.0" : release);
     spec["install"] = spec.value("install", "auto");
     require(std::regex_match(spec.at("sglang_version").get<string>(),
                              std::regex(R"([0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?)")),
@@ -763,8 +786,18 @@ J Runtime::change(J spec) {
     if (reserved_until > now())
         require(!group.empty() && group == reservation, "Another deployment reserved this host",
                 "busy", 409);
-    if (cmd == "stop" && workers.contains(id) && workers.at(id)["state"] == "stopped")
+    // Requests leave a model that someone stopped alone, until someone starts it. The
+    // loader and scaling unload with actions of their own, below.
+    bool by_hand = cmd == "stop";
+    if (cmd == "stop" && workers.contains(id) && workers.at(id)["state"] == "stopped") {
+        // It may have been unloaded for another model until now.
+        if (!workers.at(id).value("stopped_by_hand", false)) {
+            workers.at(id)["stopped_by_hand"] = true;
+            workers.at(id)["stopped_at"] = now();
+            persist();
+        }
         return workers.at(id);
+    }
     if (cmd == "abort") {
         if (group == reservation)
             reserved_until = 0;
@@ -828,7 +861,8 @@ J Runtime::change(J spec) {
         }
     }
     if (cmd == "evict") {
-        require(!prev.empty() && Performance::evictable(prev, now() - activity[id].last) &&
+        require(!prev.empty() &&
+                    Performance::evictable(prev, now() - activity[id].last, evict_idle) &&
                     spec.value("lease_epoch", "") == activity[id].epoch,
                 "Worker is protected, recently used, or changed since planning", "busy", 409);
         // Under the same lock as acquire(), stop admission before starting the helper.
@@ -870,7 +904,7 @@ J Runtime::change(J spec) {
         } else {
             require(!spec.contains("card"), "Choose the card profile for a custom deployment");
         }
-        deployment_defaults(spec);
+        deployment_defaults(spec, engine.version());
         bool small = profile == "qwen3-small" ||
                      (profile == "card" && spec.at("card").at("repo") == "Qwen/Qwen3-0.6B");
         int capacity = spec.value("capacity", small || profile == "gpt-oss" ? 8 : 16);
@@ -950,6 +984,13 @@ J Runtime::change(J spec) {
     missed_health.erase(id);
     spec.erase("error");
     spec.erase("ran");
+    spec.erase("interrupted");
+    spec.erase("stopped_by_hand");
+    spec.erase("stopped_at");
+    if (cmd == "stop")
+        spec["stopped_at"] = now();
+    if (by_hand)
+        spec["stopped_by_hand"] = true;
     workers[id] = spec;
     persist();
     jobs[id] = cmd;
@@ -970,6 +1011,7 @@ J Runtime::change(J spec) {
         } catch (const std::exception &e) {
             bool own = prev.empty() || part;
             result = own ? spec : prev;
+            result.erase("interrupted");
             result["error"] = e.what();
             result["state"] = own ? "failed" : prev.value("state", "failed");
         }
@@ -999,6 +1041,7 @@ J Runtime::change(J spec) {
         if (result.contains("error"))
             activity[id].before = -1;
         jobs.erase(id);
+        changed_at = now();
         try {
             persist();
         } catch (...) {

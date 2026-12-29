@@ -667,7 +667,7 @@ J Agents::run(const J &agent, const string &cid, const string &prompt, J log, bo
             else
                 request.erase("tools");
             J response;
-            auto deadline = std::chrono::steady_clock::now() + 90s;
+            auto deadline = std::chrono::steady_clock::now() + 15min;
             for (;;) {
                 try {
                     response = infer(request, t, agent.at("memory"));

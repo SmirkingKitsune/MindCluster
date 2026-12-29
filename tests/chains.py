@@ -79,7 +79,7 @@ n = Node(
     compact_bytes=1500,
     workers=[{"id": "test-model", "url": f"http://127.0.0.1:{server.server_port}"}],
 )
-wait(lambda: n.call("/v1/models/test-model")["id"] == "test-model")
+wait(lambda: "test-model" in n.serving())
 
 # A 40-turn chain: each stored response holds only its own turn, and the replayed
 # context stays near the compaction budget instead of growing with the chain.
@@ -158,7 +158,7 @@ attempt("resp_missing", 404)
 # Restarting keeps chains replayable.
 n.stop()
 n.start()
-wait(lambda: n.call("/v1/models/test-model")["id"] == "test-model")
+wait(lambda: "test-model" in n.serving())
 again = n.respond("after restart", previous_response_id=fine["id"])
 assert "still fine" in texts(turns[-1]) and "chain facts" in texts(turns[-1])
 assert len(items(n, again["id"])["data"]) == 2 * 11 + 1

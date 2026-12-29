@@ -82,6 +82,8 @@ export type Preset = {
   add?: boolean;
   // A studio opens on this branch.
   branch?: string;
+  // Deploy starts with this SGLang.
+  engine?: string;
 };
 export type User = { id: string; name: string };
 export type App = {
@@ -190,6 +192,15 @@ export function called(id = "") {
   const twins = Object.values(machineNames).filter((other) => other === name);
   return twins.length > 1 ? `${name} (${short(id)})` : name;
 }
+// Whether one SGLang release came after another.
+export const newer = (a = "", b = "") =>
+  a.localeCompare(b, "en", { numeric: true }) > 0;
+// The SGLang new deployments on these machines use: the newest that all of them do. A
+// machine running a version before 0.6.1 doesn't say, and knows only 1.0.0.
+export const engineOf = (peers: Peer[]): string =>
+  peers
+    .map((p): string => p.engine?.version ?? "1.0.0")
+    .sort((a, b) => (newer(a, b) ? 1 : -1))[0] ?? "1.0.0";
 // When a part of a split model fails, the others stop and only say which one it was.
 export const blames = (w: Worker) =>
   /^(The part on|Another part) /.test(w.error ?? "");
@@ -223,14 +234,15 @@ export const day = (seconds: number) =>
     month: "short",
     year: "numeric",
   });
-export function lastSeen(ms: number) {
-  if (!ms) return "not seen since this daemon started";
+export function ago(ms: number) {
   const minutes = Math.floor((Date.now() - ms) / 60000);
-  if (minutes < 1) return "last seen just now";
-  if (minutes < 60) return `last seen ${minutes} min ago`;
-  if (minutes < 1440) return `last seen ${Math.floor(minutes / 60)} h ago`;
-  return "last seen " + day(ms / 1000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)} h ago`;
+  return day(ms / 1000);
 }
+export const lastSeen = (ms: number) =>
+  ms ? "last seen " + ago(ms) : "not seen since this daemon started";
 
 export function peersOf(status: Data): Peer[] {
   machineNames = Object.fromEntries(

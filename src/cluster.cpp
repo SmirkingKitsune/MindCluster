@@ -29,7 +29,8 @@ Cluster::Cluster(const Config &cfg)
     : c(cfg), liveness(std::max<int64_t>(1000, c.options.value("peer_timeout_ms", 5000))),
       keep(std::max<int64_t>(0, c.options.value("event_keep_ms", 3600000))),
       retention(std::max<int64_t>(0, c.options.value("event_retention_ms", 604800000))),
-      started(now()), state(c), scheduler(c), intelligence(c, *this), attachments(c, *this, state) {
+      started(now()), state(c), scheduler(c), intelligence(c, *this), loader(c, *this),
+      attachments(c, *this, state) {
     if (fs::exists(c.dir / "peers.json"))
         peers = J::parse(read_file(c.dir / "peers.json"));
     if (fs::exists(c.dir / "removed.json"))
@@ -40,7 +41,13 @@ Cluster::Cluster(const Config &cfg)
         std::map<string, int64_t> missing;
         while (!stop.stop_requested()) {
             scheduler.runtime.probe();
-            tend(members(), missing);
+            auto nodes = members();
+            tend(nodes, missing);
+            try {
+                scheduler.runtime.engine.look(nodes);
+            } catch (const std::exception &e) {
+                std::cerr << "Looking for a newer SGLang failed: " << e.what() << "\n";
+            }
             for (int i = 0; i < 30 && !stop.stop_requested(); i++)
                 std::this_thread::sleep_for(100ms);
         }
@@ -87,6 +94,7 @@ Cluster::Cluster(const Config &cfg)
 }
 Cluster::~Cluster() {
     attachments.stop();
+    loader.stop();
     intelligence.stop();
     heart.request_stop();
     monitor.request_stop();
@@ -314,6 +322,7 @@ void Cluster::prune() {
 J Cluster::members() {
     auto s = scheduler.status();
     s["intelligence"] = intelligence.summary();
+    s["loader"] = loader.summary();
     s["online"] = true;
     s["local"] = true;
     s["pending"] = 0;
@@ -365,7 +374,10 @@ J Cluster::plan(const J &request) {
     }
     if (request.contains("card"))
         return scheduler.runtime.card_plan(nodes, request);
-    return scheduler.runtime.plan(nodes, request);
+    auto q = request;
+    if (!q.contains("sglang_version"))
+        q["sglang_version"] = scheduler.runtime.engine.version();
+    return scheduler.runtime.plan(nodes, q);
 }
 // A split model can't run without every one of its parts. Each machine gets its own part
 // ready, then waits, and all of them load at once when the last one is ready: a part that
@@ -451,6 +463,41 @@ void Cluster::tend(const J &nodes, std::map<string, int64_t> &missing) {
         }
     }
 }
+J Cluster::engine(const J &q) {
+    auto nodes = members();
+    if (q.value("action", "list") == "list") {
+        J out = J::array();
+        for (auto &[id, node] : nodes.items())
+            out.push_back({{"id", id},
+                           {"name", node.value("name", "")},
+                           {"online", node.value("online", false)},
+                           {"engine", node.value("engine", J())}});
+        return out;
+    }
+    string id = q.value("node", c.id);
+    if (id == c.id)
+        return scheduler.runtime.engine.change(q);
+    require(nodes.contains(id), "Unknown peer", "unknown_peer", 404);
+    require(nodes[id]["online"] == true, called(id) + " is offline", "unavailable", 503);
+    require(nodes[id].contains("engine"),
+            "Update MindCluster on " + called(id) + " to update its SGLang from here", "outdated",
+            409);
+    return client(id).call("/engine", q);
+}
+void Cluster::installs(const J &nodes, const string &id, const string &version) {
+    // Peers before 0.6.1 don't say, and know only the release they came with. One that has
+    // just started hasn't listed its releases yet. Releases this machine doesn't know
+    // either are for whoever asks for one to judge.
+    auto knows = [&](const string &node) {
+        if (!nodes.at(node).contains("engine"))
+            return !Engine::newer(version, Engine::base);
+        auto known = nodes.at(node)["engine"].value("releases", J::array());
+        return known.empty() || !Engine::newer(version, known.back());
+    };
+    require(!nodes.contains(id) || knows(id) || !knows(c.id),
+            "Update MindCluster on " + called(id) + " to run SGLang " + version + " there",
+            "outdated", 409);
+}
 // Where the parts of a split model meet: the first machine's own address, and a port
 // away from the ones workers use and the ones the system hands out.
 string Cluster::meeting(const string &first, int attempt) {
@@ -497,7 +544,19 @@ J Cluster::group(J spec) {
         return {{"stopping", ids}};
     }
     require(op == "deploy", "Expected deploy or stop");
-    Runtime::deployment_defaults(spec);
+    // Every part runs the same SGLang: the newest one that all of the machines use.
+    string shared;
+    for (auto &id : ids) {
+        string theirs = nodes.value(id, J::object())
+                            .value("engine", J::object())
+                            .value("version", Engine::base);
+        if (shared.empty() || Engine::newer(shared, theirs))
+            shared = theirs;
+    }
+    Runtime::deployment_defaults(spec, shared);
+    if (spec["runtime"] == "native")
+        for (auto &id : ids)
+            installs(nodes, id, spec["sglang_version"]);
     if (spec["runtime"] == "docker")
         require(std::regex_match(spec.value("image", ""),
                                  std::regex("lmsysorg/sglang@sha256:[a-f0-9]{64}")),
@@ -844,6 +903,7 @@ Reply Cluster::rpc(Request &r, const Sink &emit) {
         auto v = state.versions();
         auto status = scheduler.status();
         status["intelligence"] = intelligence.summary();
+        status["loader"] = loader.summary();
         status["extraction_backlog"] = state.backlog();
         status["extraction_active"] = state.extracting();
         for (auto &w : status["workers"])
@@ -906,8 +966,12 @@ Reply Cluster::rpc(Request &r, const Sink &emit) {
         scheduler.runtime.artifact_data(q, r.wire);
         return J::object();
     }
+    if (r.path == "/engine")
+        return scheduler.runtime.engine.change(q);
     if (r.path == "/manage")
         return scheduler.runtime.manage(q);
+    if (r.path == "/load")
+        return loader.load(q);
     if (r.path == "/worker-details")
         return scheduler.runtime.worker_details(q);
     if (r.path == "/worker-benchmark")
@@ -945,6 +1009,13 @@ Cluster::Dispatch::~Dispatch() {
     auto entry = cluster.dispatched.find(target);
     if (--entry->second == 0)
         cluster.dispatched.erase(entry);
+}
+// Whether a machine has this model, deployed or only saved in its library.
+static bool has(const J &nodes, const string &model) {
+    return std::any_of(nodes.begin(), nodes.end(), [&](const J &node) {
+        return node.value("workers", J::object()).contains(model) ||
+               node.value("library", J::object()).value("cards", J::object()).contains(model);
+    });
 }
 string Cluster::resolve_model(const string &name) {
     auto colon = name.find(':');
@@ -1015,9 +1086,7 @@ J Cluster::generate(J r, const Sink &emit, bool extraction) {
     auto separator = model.find(':');
     auto requested = model;
     model.resize(separator == string::npos ? model.size() : separator);
-    if (!extraction && std::any_of(nodes.begin(), nodes.end(), [&](const J &node) {
-            return node.contains("workers") && node.at("workers").contains(model);
-        })) {
+    if (!extraction && has(nodes, model)) {
         intelligence.request(model);
         intelligence.load_on_demand(nodes, model, [&](const J &worker) {
             return worker.value("chat_capable", true) &&
@@ -1223,9 +1292,7 @@ WireReply Cluster::gateway(GatewayCall call, const string &owner, const WireSink
             alias = call.model = *cold.begin();
         }
     }
-    if (!alias.empty() && std::any_of(nodes.begin(), nodes.end(), [&](const J &node) {
-            return node.contains("workers") && node.at("workers").contains(alias);
-        })) {
+    if (!alias.empty() && has(nodes, alias)) {
         intelligence.request(alias);
         intelligence.load_on_demand(nodes, alias, compatible);
     }

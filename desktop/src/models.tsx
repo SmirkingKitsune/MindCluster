@@ -24,6 +24,7 @@ import {
   plural,
   reason,
   called,
+  engineOf,
   shown,
   sum,
   type App,
@@ -363,6 +364,7 @@ export function Models(app: App & { preset: Preset }) {
         family={
           studioFilter(type)?.families[0] ?? (type in KIND_ICONS ? "" : type)
         }
+        engine={engineOf(peers)}
         starter={adding.starter}
         back={() => {
           setAdding(false);

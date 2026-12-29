@@ -21,6 +21,7 @@ from pathlib import Path
 import cards
 import diagnostics
 import downloads
+import engine
 import gguf_join
 import layouts
 import native
@@ -246,8 +247,10 @@ def monitor(base, requests=sys.stdin, replies=sys.stdout):
     per request, until the daemon closes the pipe. A request names whether to sample
     the hardware and which workers to check. Each check is true when the worker's
     process runs and false when it doesn't or can't be checked. `reasons` says why a
-    worker exited, which only its own machine can tell."""
+    worker exited, which only its own machine can tell. `library` is what this machine
+    could load, and what each model would take."""
     previous, sampled = None, 0.0
+    stock, seen = None, None
     for line in requests:
         request = json.loads(line)
         reply = {"members": {}, "reasons": {}}
@@ -258,8 +261,20 @@ def monitor(base, requests=sys.stdin, replies=sys.stdout):
                 if full:
                     previous, sampled = stats, time.monotonic()
                 reply["hardware"] = {**stats, "disk_free": shutil.disk_usage(base).free}
+                reply["engine"] = engine.report(
+                    base, stats.get("native", {}).get("cuda")
+                )
             except Exception as exc:  # noqa: BLE001 - the daemon keeps its last sample
                 reply["hardware_error"] = str(exc)
+            try:
+                engines = reply.get("engine", {}).get("installed", [])
+                # Sizing every model reads many files, so only when something changed.
+                state = library_state(base, engines)
+                if stock is None or state != seen:
+                    stock, seen = library(base, engines), state
+                reply["library"] = stock
+            except Exception as exc:  # noqa: BLE001 - the daemon keeps its last answer
+                reply["library_error"] = str(exc)
         for spec in request.get("members", []):
             try:
                 running = reply["members"][spec["id"]] = alive(spec, base)
@@ -624,6 +639,42 @@ def part_path(stage, part):
     return weights / part["folder"] if part.get("folder") else weights
 
 
+def standard_tokenizer(folder):
+    """Give a Qwen4 deployment a tokenizer folder that needs no code of the model's own.
+
+    These checkpoints name Python files in their repository for the tokenizer, the chat
+    format and the image processor. MindCluster doesn't download or run those. The same
+    checkpoints carry a standard tokenizer with a chat template in `tokenizer-compat`,
+    and Transformers has the image processor that their settings describe. This puts both
+    in `tokenizer` beside the weights, which stay as they were published. Returns whether
+    there is such a folder."""
+    weights, made = folder / "weights", folder / "tokenizer"
+    if made.exists():
+        shutil.rmtree(made)
+    config = read_json(weights / "config.json") or {}
+    own = read_json(weights / "tokenizer_config.json") or {}
+    compat = weights / "tokenizer-compat"
+    if (
+        config.get("model_type") not in ("qwen4", "qwen4_moe")
+        or "auto_map" not in own
+        or not (compat / "tokenizer.json").is_file()
+        or not (compat / "chat_template.jinja").is_file()
+    ):
+        return False
+    shutil.copytree(compat, made)
+    shutil.copyfile(weights / "config.json", made / "config.json")
+    settings = read_json(made / "tokenizer_config.json") or {}
+    if settings.pop("auto_map", None):
+        native.write_record(made / "tokenizer_config.json", settings)
+    processor = {"processor_class": "Qwen3VLProcessor"}
+    for name in ("preprocessor_config.json", "video_preprocessor_config.json"):
+        if settings := read_json(weights / name):
+            settings.pop("auto_map", None)
+            native.write_record(made / name, settings | processor)
+            native.write_record(made / "processor_config.json", processor)
+    return True
+
+
 def server_args(spec, weights, container=False, checkpoint=None):
     validate_layout(spec)
     rank, nodes = spec.get("rank", 0), spec.get("nodes", 1)
@@ -746,15 +797,20 @@ def server_args(spec, weights, container=False, checkpoint=None):
             args += ["--dllm-algorithm", card["dllm"]]
         if family == "embedding":
             args += ["--is-embedding"]
+        if spec.get("cross_encoder"):
+            args += provisioning.CROSS_ENCODER_ARGS
         if (
             family == "llm"
             and not container
-            and spec.get("sglang_version", native.VERSION).split(".post")[0] == "1.0.0"
+            and native.base_release(spec.get("sglang_version", native.VERSION))
+            in native.RELEASES
         ):
             # Thinking and tool calls then arrive apart from the reply. SGLang reads
             # the formats from the chat template, and leaves a parser off when it
             # finds none. A Docker image can be a version without `auto`.
             args += ["--reasoning-parser", "auto", "--tool-call-parser", "auto"]
+        if spec.get("standard_tokenizer") and not container:
+            args += ["--tokenizer-path", str(Path(weights).parent / "tokenizer")]
         if spec.get("vision"):
             # SGLang leaves images off for some vision-language checkpoints, such as
             # Gemma 3 and Llama 4, unless asked.
@@ -892,6 +948,12 @@ def read_json(path):
     except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def cross_encoder(weights):
+    """Whether a checkpoint is a reranker SGLang runs with options of its own."""
+    config = read_json(weights / "config.json") or {}
+    return provisioning.architecture(config) in provisioning.CROSS_ENCODERS
 
 
 def reads_images(card, weights):
@@ -1262,6 +1324,8 @@ def chat_options(spec, folder):
     tokenizer = folder / "weights"
     if card.get("quantization") == "gguf":
         tokenizer = folder / "parts/tokenizer/weights"
+    elif spec.get("standard_tokenizer"):
+        tokenizer = folder / "tokenizer"
     key = {
         "environment": environment,
         "probe": CHAT_PROBE,
@@ -1432,6 +1496,22 @@ def launch(spec, folder, name, shared=False, first=False):
             and cards.canonical(card.get("family")) == "llm"
         ):
             spec["vision"] = reads_images(card, folder / "weights")
+        spec.pop("cross_encoder", None)
+        if (
+            spec.get("profile") == "card"
+            and cards.canonical(card.get("family")) == "rerank"
+            and cross_encoder(folder / "weights")
+        ):
+            spec["cross_encoder"] = True
+        spec.pop("standard_tokenizer", None)
+        if (
+            spec.get("profile") == "card"
+            and cards.canonical(card.get("family")) == "llm"
+            and card.get("quantization") != "gguf"
+            and backend(spec) == "native"
+            and standard_tokenizer(folder)
+        ):
+            spec["standard_tokenizer"] = True
         # `image` is a Docker worker's image, so these go by another name.
         spec.pop("image_options", None)
         if (
@@ -1743,7 +1823,12 @@ def cached_parts(base, card):
     """The card's checkpoints this peer has, by part: downloaded or in a deployment."""
     cards.migrate(base, [card])
     paths = cards.cache_paths(base, card) or {}
-    deployed = deployed_parts(base) if paths else {}
+    return present(paths, deployed_parts(base) if paths else {})
+
+
+def present(paths, deployed):
+    """The folders that have a card's checkpoints, out of where cache_paths() says they
+    would be and what deployed_parts() found."""
     found = {}
     for key, path in paths.items():
         if (path / "manifest.json").is_file():
@@ -1751,6 +1836,90 @@ def cached_parts(base, card):
         elif path.name in deployed:
             found[key] = deployed[path.name]
     return found
+
+
+def modified(path):
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def library_state(base, engines):
+    """Changes whenever library() could give another answer. A download arrives in the
+    cache by a rename, and a deployment replaces its whole folder."""
+    omni = sorted(map(str, (base / "runtimes").glob("*/*/omni/*/ready.json")))
+    return (
+        modified(base / "cards.json"),
+        modified(base / "hub"),
+        [(str(p), modified(p)) for p in sorted((base / "models").glob("*/*.json"))],
+        engines,
+        omni,
+    )
+
+
+def library(base, engines):
+    """What this machine could load without downloading anything, and the memory each
+    model would take: its saved cards that are models, and its deployments.
+
+    `engines` is what engine.installed() found."""
+
+    def size(family, weights):
+        need = provisioning.expected(family, weights)
+        mib = provisioning.MIB
+        return {"weights_mib": weights // mib, "required_mib": -(-need // mib)}
+
+    def weights(family, folder):
+        omni = family in cards.OMNI
+        return stored_weights(
+            folder, stored_json(folder, "config.json") if omni else {}
+        )
+
+    path = base / "cards.json"
+    saved = json.loads(path.read_text()) if path.is_file() else {}
+    saved = {key: cards.current(card) for key, card in saved.items()}
+    deployed = deployed_parts(base)
+    found = {}
+    for key, card in saved.items():
+        family = card.get("family")
+        if family in cards.AUXILIARY:
+            continue
+        entry = found[key] = {
+            "card": {
+                "id": key,
+                "family": family,
+                "adapters": card.get("adapters") or [],
+                "media_kind": card.get("media_kind") or "auto",
+            },
+            "downloaded": False,
+        }
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            # With its adapters and draft, which it can't be deployed without.
+            paths = cards.cache_paths(base, cards.resolve(card, saved)) or {}
+            parts = present(paths, deployed)
+            if not paths or len(parts) < len(paths):
+                continue
+            total = sum(
+                weights(family if part == "target" else "", folder)
+                for part, folder in parts.items()
+            )
+            entry.update(size(family, total), downloaded=True)
+            if family == "llm":
+                entry["vision"] = reads_images(card, parts["target"] / "weights")
+            entry["sglang_version"] = engine.usable(base, family, engines)
+    deployments = {}
+    for record in sorted((base / "models").glob("*/deployment.json")):
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            card = json.loads(record.read_text()).get("card") or {}
+            family = cards.canonical(card.get("family"))
+            if card:
+                total = weights(family, record.parent)
+            else:
+                # GPT-OSS's repository has a second copy in a folder SGLang doesn't load.
+                files = (record.parent / "weights").glob("*.safetensors")
+                total = sum(file.stat().st_size for file in files)
+            deployments[record.parent.name] = size(family, total)
+    return {"cards": found, "deployments": deployments}
 
 
 def stage_card(base, card, stage, metadata=None):
@@ -1843,6 +2012,10 @@ def worker(action, spec, base):
         )
     if action == "validate-card":
         return cards.deployment(spec)
+    if action == "engine-release":
+        return engine.newest()
+    if action == "engine-update":
+        return engine.update(base, spec["version"], hardware())
     if action == "hardware":
         return {**hardware(), "disk_free": shutil.disk_usage(base).free}
     alias = spec["id"]

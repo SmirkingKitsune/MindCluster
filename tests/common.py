@@ -130,6 +130,11 @@ class Node:
     def admin(self, path, body=None, **kwargs):
         return self.call("/admin/" + path, body or {}, key=self.admin_key, **kwargs)
 
+    def serving(self):
+        """The models that are ready, without those that are still loading."""
+        models = self.call("/v1/models?lifecycle[]=active")["data"]
+        return {model["id"] for model in models}
+
     def respond(self, msg="test", **opts):
         return self.call("/v1/responses", {"input": msg, "model": "test-model", **opts})
 

@@ -9,7 +9,10 @@ struct Performance {
     static J identity(const J &hw, const J &worker);
     static int available(const J &hw, const J &worker);
     static string bucket(bool large, int active);
-    static bool evictable(const J &worker, int64_t idle_ms);
+    // How long a model goes unused before it may be unloaded for another, unless the
+    // machine's `evict_idle_ms` says otherwise.
+    static constexpr int64_t idle_floor = 60000;
+    static bool evictable(const J &worker, int64_t idle_ms, int64_t floor = idle_floor);
     void observe(const J &key, const string &bucket, bool success, double elapsed, double first,
                  int output, int bytes, int input, int cached);
     void memory(const J &key, int peak, int resident, int64_t startup);

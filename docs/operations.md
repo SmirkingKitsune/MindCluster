@@ -35,6 +35,11 @@ Optional timing settings, in milliseconds:
 - `event_keep_ms`, default 3600000: once every enrolled peer has a replicated event, it is deleted after this long. The newest event from each peer is always kept.
 - `event_retention_ms`, default 604800000 (7 days): events older than this are deleted even if a peer hasn't received them. Set 0 to keep them until every peer has them.
 
+Two settings control how a machine [loads models for requests](scheduling.md#loading-on-request). Restart the daemon after changing them:
+
+- `load_on_request`, default true: whether a request that names a downloaded model may load it here, and unload others for it.
+- `evict_idle_ms`, default 60000: how long a model here must go unused before it may be unloaded for another.
+
 A newly enrolled peer, or one that was offline past the retention period, can't replay the deleted events. It copies the current state from a peer instead and logs `Copying cluster state from peer …`. Until the copy finishes it shows partial data, and requests that need a conversation lock return HTTP 503 with code `catching_up`. Older versions can't copy state, so upgrade every peer before enrolling new ones. Deleted events free space inside `state.db` for reuse, but the file doesn't shrink unless you run `VACUUM` while the daemon is stopped.
 
 For local administration, set `MINDCLUSTER_HOME` or pass `--data` to the CLI. The first launch creates a persistent EC identity, private enrollment credentials, local administrator key, and initial application key. Protect the entire directory and its backups. A fresh data directory generates a different peer identity. The daemon passes each helper job a `job-…` file in this directory, holding the request, which can include a worker's key, and then the result. The file is removed when the job ends. If the daemon is killed during a job, the helper removes the file. At startup the daemon removes any job files that remain, and the temporary files of writes that never finished, named like `workers.json.` followed by 12 hex digits. Helpers get only the daemon's standard input, output and error, not its sockets, so a helper still stopping after the daemon was killed doesn't keep the daemon's ports bound, and the daemon can start again at once.
@@ -90,7 +95,7 @@ Opening the app again, from the applications menu or the login entry, shows the 
 
 ### Updates
 
-**Settings → Updates → Check for updates** in the desktop app, or `mindcluster update` on any installation, asks GitHub for MindCluster's releases and finds the newest signed one, prereleases included, with a build for this kind of installation and processor: `MindCluster-linux-ARCH.tar.gz` for the desktop app and `MindCluster-VERSION-linux-ARCH.tar.gz` for a headless installation, where ARCH is `arm64` or `x64`. A release needs those names, a `SHA256SUMS` that lists them, and its signature in `SHA256SUMS.sig` (see [Sign a release](#sign-a-release)). A newer release without a signature is reported, never installed. Nothing checks for updates on its own. `mindcluster update --check` only reports, and `--yes` installs without asking.
+**Settings → Updates → Check for updates** in the desktop app, or `mindcluster update` on any installation, asks GitHub for MindCluster's releases and finds the newest signed one, prereleases included, with a build for this kind of installation and processor: `MindCluster-linux-ARCH.tar.gz` for the desktop app and `MindCluster-VERSION-linux-ARCH.tar.gz` for a headless installation, where ARCH is `arm64` or `x64`. A release needs those names, a `SHA256SUMS` that lists them, and its signature in `SHA256SUMS.sig` (see [Sign a release](#sign-a-release)). A newer release without a signature is reported, never installed. MindCluster never looks for its own updates unless you ask. It does look for newer SGLang releases: see [Update SGLang](#update-sglang). `mindcluster update --check` only reports, and `--yes` installs without asking.
 
 The build downloads as your account to `~/.cache/mindcluster/updates`, with the release's `SHA256SUMS` and `SHA256SUMS.sig`, which stay there until it's installed. The signature must be an Ed25519 signature of `SHA256SUMS` by one of the release keys listed in the installed `update.py`, never a key the release supplies, and the build must have the SHA-256 that `SHA256SUMS` and GitHub both give it. A release changed on GitHub by anyone without the signing key is refused, as is a damaged download. A genuine build of another release fails the version check below, and one older than the installed version is refused. When root owns the installation, the install step runs as root: the app asks through the desktop's password dialog (pkexec), and `mindcluster update` through `sudo`. That step makes no network requests. It reads `SHA256SUMS` and its signature again, copies the build where only root can change it, and checks all three itself, so it relies on nothing the download step says. Where the desktop can't show a password dialog, as over SSH, Settings shows the command to run in a terminal instead.
 
@@ -201,17 +206,18 @@ Before it starts a model, the helper checks every file against its SHA-256. It c
 
 Native is the default for new deployments. The helper looks for `uv` on PATH. If missing, it uses `python3 -m pip` to put uv 0.13.15 under the daemon's private `runtimes` directory. Debian and Ubuntu leave pip out of Python, so without pip it downloads the same release from PyPI and checks it against a stored SHA-256. No global Python environment is modified. Install the full CUDA 13 toolkit, not only its compiler: SGLang compiles its sampling code on the first request, which needs `curand.h`, and the helper refuses to deploy without that file. **Settings → Diagnostics** lists compiler and toolkit issues for each online peer.
 
-Each peer selects an environment by architecture, CUDA toolkit version, managed CPython 3.12, SGLang release and install method. The default is SGLang 1.0.0. Staging includes a Responses handler import, version and Python header checks, and a PyTorch GPU visibility check with the selected GPU indices. A failed candidate never receives a ready marker. A successful candidate records package versions in `requirements.txt` and deployment details in `ready.json`. Keep runtime directories in place because their interpreters use absolute paths.
+Each peer selects an environment by architecture, CUDA toolkit version, managed CPython 3.12, SGLang release and install method. The default is the newest release from the table under [Update SGLang](#update-sglang) that the machine has installed, and SGLang 1.0.0 on a machine without any. Staging includes a Responses handler import, version and Python header checks, and a PyTorch GPU visibility check with the selected GPU indices. A failed candidate never receives a ready marker. A successful candidate records package versions in `requirements.txt` and deployment details in `ready.json`. Keep runtime directories in place because their interpreters use absolute paths.
 
 Which packages an install gets:
 
 - **SGLang 1.0.0 on ARM64 with CUDA 13:** `scripts/locks/sglang-1.0.0-aarch64-cuda13.txt` holds exact versions, stable releases only, validated with GPT-OSS-120B on DGX Spark. An install that would add a package or change a version fails.
-- **Other platforms and engines of a release with a recorded index time** (16 December 2026 for 1.0.0), such as x86_64 or Diffusion, resolve against the package index as it stood then. Peers that install at different times still get the same versions.
+- **Other platforms and engines of a release with a recorded index time** (16 December 2026 for 1.0.0, 28 December for 1.0.1), such as x86_64 or Diffusion, resolve against the package index as it stood then. Peers that install at different times still get the same versions.
+- **SGLang 1.0.1** needs PyTorch 2.15 built for CUDA 13.4, and PyPI has the CUDA 13.2 build. Its torch, torchvision and torchaudio come from `download.pytorch.org/whl/cu134`, and everything else from PyPI. The install fails if PyTorch reports another CUDA version or can't use the GPU with the installed driver.
 - **SGLang Omni, and releases without a recorded time,** resolve the newest compatible versions at install time, so peers that install at different times can still differ.
 - **SGLang Omni** adds its `fishaudio` extra, the DAC codec that Fish Audio's Drama 3 and S2 Pro load, after the plain install. The extra's descript-audiotools 0.7.2 caps protobuf below 3.20, which SGLang 1.0.0's protobuf>=6.33.5 rules out, so protobuf stays at the version the plain install chose.
 - **SGLang Omni on ARM64** leaves out pynini, which nemo-text-processing and dots.tts require. pynini publishes x86_64 wheels only and would otherwise compile against OpenFst, which hosts rarely have. Without it, Zonos2 and Ming-Omni skip text normalization, and dots.tts models can't load.
 
-A prerelease is installed only when a requirement names one, or when a package has no other release. `ready.json`, and the worker's `environment` in status, show the `lock`, the lock file's `lock_sha256`, the `resolved_before`, the packages `left_out` and the `extras` that applied. A peer reuses an environment only if it was installed under the same ones. It replaces an older environment, including one installed from an earlier edition of the lock, at its next deployment, which downloads the packages that changed. The helper uses uv from PATH when there is one. Give every peer the same uv version, or none.
+A prerelease is installed only when a requirement names one, or when a package has no other release. `ready.json`, and the worker's `environment` in status, show the `lock`, the lock file's `lock_sha256`, the `resolved_before`, the `torch_index`, the packages `left_out` and the `extras` that applied. A peer reuses an environment only if it was installed under the same ones. It replaces an older environment, including one installed from an earlier edition of the lock, at its next deployment, which downloads the packages that changed. The helper uses uv from PATH when there is one. Give every peer the same uv version, or none.
 
 | Deploy → More settings → Installation | CLI value | Behavior |
 | --- | --- | --- |
@@ -219,13 +225,40 @@ A prerelease is installed only when a requirement names one, or when a package h
 | Wheel only | `wheel` | Require a binary SGLang distribution. |
 | Build from source | `source` | Reuse a validated source build or fetch the official release tag and build the Python project and its extensions through uv. |
 
-The source path requires Git, Rust, Cargo and the release's build dependencies. It checks out `sgl-project/sglang` at `v<sglang_version>`, checks the default release against its pinned commit and records the resolved commit for each build. Torch, SGLang kernel packages and other dependencies must still be available for the host. A source build cannot repair an incompatible driver or missing dependency wheels. Network and dependency errors appear on the deployment.
+The source path requires Git, Rust, Cargo and the release's build dependencies. It checks out `sgl-project/sglang` at `v<sglang_version>`, checks a release MindCluster knows against its pinned commit and records the resolved commit for each build. Torch, SGLang kernel packages and other dependencies must still be available for the host. A source build cannot repair an incompatible driver or missing dependency wheels. Network and dependency errors appear on the deployment.
 
 ```sh
 mindcluster worker '{"action":"deploy","runtime":"native","install":"source","sglang_version":"1.0.0","id":"qwen3","profile":"qwen3","gpus":[0],"port":30000}'
 ```
 
 Set `revision` to a full Hugging Face commit for reproducible weights. For gated downloads, save a Hugging Face token under **Settings → Hugging Face**, or set `HF_TOKEN` in the daemon environment. The native worker runs with the selected GPUs, offline model loading and loopback HTTP. Every managed worker, native or Docker, requires a key that the daemon generates and keeps in `workers.json` in its private data directory, so other local accounts can't call it directly. The key reaches the server in an environment variable, never a command line, and status output omits it. SGLang's language-model server checks it with its own `--api-key` option. For the Omni and Diffusion servers, which have no such option, `scripts/serve.py` adds the same check to uvicorn. `/health`, `/ready`, `/liveness` and `/metrics` stay open for probes, including the liveness check SGLang Diffusion makes on itself before it warms up. SGLang-Omni warms some models up, such as Qwen3-Omni and Qwen3-TTS, with requests to its own address, and `serve.py` adds the key to those. Before a worker enters service, the helper checks that it refuses a request without the key, and stops it otherwise. A worker deployed before keys existed gets one the next time it's started or deployed. The worker's session ID, process start time and Linux boot ID guard against signaling a reused PID. The process can survive a daemon restart. If it exits, MindCluster marks it failed and the operator can start it again. About every three seconds, the daemon checks each native worker's process and samples memory and GPU use. One long-lived `worker.py monitor` process does these checks for the daemon's whole run. It measures GPU topology, CUDA tools and RDMA ports again every five minutes, so changes there take up to five minutes to appear. If that process hangs or dies, the daemon stops it and starts another at the next check, and no worker is marked failed in the meantime. Stop workers before moving data or decommissioning a node. The native worker runs with the daemon account's filesystem permissions. SGLang's warnings and errors go to `server.log` in the model's folder, and a worker that exits during startup reports the last line.
+
+### Update SGLang
+
+Every machine reports its SGLang to the cluster. **Cluster → SGLang** lists them, and `peers[ID].engine` in `mindcluster status` has the same: `version`, which new deployments there use, everything `installed`, the `releases` this MindCluster can install, and the `update` it offers.
+
+**Update** installs the newest of those releases on that machine, whichever machine you press it on. From the command line, with the ID of a peer or without `node` for this machine:
+
+```sh
+mindcluster engine '{"action":"install","node":"PEER_ID"}'
+```
+
+`mindcluster engine` alone lists every machine, and `"version"` picks another of the `releases`. The install runs in the background, and `engine.job` shows its progress or its error. It needs about 15 GB of free disk space, and as much again for the Diffusion engine if the machine has it. The new release goes beside the old one, and nothing running is stopped or changed. If the install fails, the machine goes on using the release it had.
+
+Once it's installed, new deployments on that machine use it. A running model keeps its release until you deploy it again: the Cluster page lists those with a **Deploy with** button. If the new release can't start the model, the previous deployment comes back, as described under [Transfer, upgrade and recover](#transfer-upgrade-and-recover). To keep using an older release, name it as **SGLang version** under More settings, or as `sglang_version`.
+
+A model split across machines runs the same release on each: the newest that all of them have, unless the request names one. A machine that doesn't have it installs it first.
+
+| Release | Installs with | Run by this project |
+| --- | --- | --- |
+| 1.0.0 | MindCluster 0.4.0 and later | Yes, on DGX Spark |
+| 1.0.1 | MindCluster 0.6.1 and later | Only Qwen3 0.6B and Qwen4 35B A3B, on one DGX Spark |
+
+MindCluster offers only the releases in this table, because a release can need rules of its own, as 1.0.1 does. Each needs a MindCluster that knows it, so a deployment that names 1.0.1 is refused on a peer that runs a version before 0.6.1, which would install it with the wrong PyTorch. Such a peer reports no `engine` either. Update its MindCluster first. You can still name a release this MindCluster doesn't know in a deployment, which installs it with the general rules above.
+
+Once a day, a daemon asks PyPI for the list of SGLang releases, to say when one is out that needs a newer MindCluster. Peers share the answer, so one machine asks for all of them. The request names only the package. **Check now**, or `mindcluster engine '{"action":"check"}'`, asks at once. Turn the daily check off under **Settings → This machine**, or set `"engine_check_ms": 0` in the configuration, which otherwise holds the time between checks in milliseconds. To ask a mirror instead, set `MC_ENGINE_INDEX` in the daemon's environment to its simple index, such as `https://pypi.example/simple`. It must answer in PyPI's JSON format.
+
+The desktop app shows one notification for each new release, and **SGLang update** beside Cluster while a machine can be updated. For machines without the app, the daemon's log says when an update can be installed.
 
 ### Optional Docker runtime
 
@@ -411,7 +444,7 @@ The helper skips the duplicate checkpoint under `original/` and reconstructs
 the hash-checked Harmony vocabulary from the pinned tokenizer for offline use.
 Existing GGUF files are outside the deployment.
 
-On native ARM64 with SGLang 1.0.0, deployment prepares the SM121 FlashInfer MoE
+On native ARM64 with SGLang 1.0.0 or 1.0.1, deployment prepares the SM121 FlashInfer MoE
 kernel before loading the model. Model cards with 4-bit experts use the same kernel
 and get the same preparation: NVFP4 ones, and DeepSeek V4, GPT-OSS and Bailing V3 as
 their makers publish them. Allow several minutes for a cold compile. Each compile

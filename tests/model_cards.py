@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import io
 import json
+import math
 import os
 import shutil
 import struct
@@ -265,7 +266,7 @@ node = Node(
         {"id": "speech", "url": url, "chat_capable": False},
     ],
 )
-wait(lambda: len(node.call("/v1/models")["data"]) == 3)
+wait(lambda: len(node.serving()) == 3)
 node.respond(model="target")
 node.respond(model="target:b")
 node.call("/v1/responses", {"model": "target:no", "input": "x"}, status=404)
@@ -313,7 +314,7 @@ for directory, commit in (("models", revision_2), ("previous", revision_1)):
     (instance / "server.log").write_text("test startup log")
 host.start()
 node.admin("pair", host.admin("invite"))
-wait(lambda: host.call("/v1/models/demo")["id"] == "demo")
+wait(lambda: "demo" in host.serving())
 wait(lambda: host.id in node.admin("status")["peers"])
 detail = {"id": "demo", "node": host.id, "card_id": "lifecycle"}
 assert (
@@ -497,6 +498,28 @@ for family in cards.FAMILIES.keys() - cards.AUXILIARY:
         assert "--dllm-algorithm" in flags
     if family == "embedding":
         assert "--is-embedding" in flags
+# A BERT-style reranker crashes on a request's second document unless SGLang runs without
+# its prefix cache. Other rerankers keep it.
+reranker = cards.deployment(make("qa", "rerank"))
+config_file = Path(tmp.name) / "reranker/config.json"
+config_file.parent.mkdir()
+for name, needed in (
+    ("XLMRobertaForSequenceClassification", True),
+    ("BertForSequenceClassification", True),
+    ("Qwen3ForSequenceClassification", False),
+    ("Qwen3VLForConditionalGeneration", False),
+):
+    config_file.write_text(json.dumps({"architectures": [name]}))
+    assert worker.cross_encoder(config_file.parent) == needed, name
+    flags = worker.server_args(
+        dict(spec, card=reranker, cross_encoder=needed), "/weights"
+    )
+    assert ("--disable-radix-cache" in flags) == needed, name
+    assert ("--is-embedding" in flags) == needed, name
+    if needed:
+        assert flags[flags.index("--chunked-prefill-size") + 1] == "-1"
+        assert flags[flags.index("--attention-backend") + 1] == "triton"
+assert not worker.cross_encoder(Path(tmp.name) / "missing")
 # Vision-language models are text generation models. A card or deployment saved
 # with the old "vlm" family is read as one.
 assert "vlm" not in cards.FAMILIES
@@ -919,6 +942,117 @@ for told in ("null", "[]", "not json"):
         assert worker.chat_options(talker, chat_folder) is None, told
 with patch.object(worker.native, "run", side_effect=RuntimeError("Chat options")):
     assert worker.chat_options(talker, chat_folder) is None
+
+# Qwen4 checkpoints name Python code of their own for the tokenizer and the image
+# processor. The launch uses the standard tokenizer they also carry, without that code.
+qwen4 = Path(tmp.name) / "data/models/qwen4"
+compat = qwen4 / "weights/tokenizer-compat"
+compat.mkdir(parents=True)
+code = {"AutoProcessor": "processing_qwen4.Qwen4VLProcessor"}
+published = {
+    "config.json": {"model_type": "qwen4_moe", "vision_config": {"depth": 27}},
+    "tokenizer_config.json": {
+        "tokenizer_class": "Qwen4Tokenizer",
+        "auto_map": {"AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]},
+    },
+    "processor_config.json": {"processor_class": "Qwen4VLProcessor", "auto_map": code},
+    "preprocessor_config.json": {"patch_size": 16, "auto_map": code},
+    "video_preprocessor_config.json": {"merge_size": 2, "auto_map": code},
+    "tokenizer-compat/tokenizer.json": {"version": "1.0"},
+    "tokenizer-compat/tokenizer_config.json": {"eos_token": "<|im_end|>"},
+}
+
+
+def publish(**changes):
+    for name, data in (published | changes).items():
+        (qwen4 / "weights" / name).write_text(json.dumps(data))
+    (compat / "chat_template.jinja").write_text("{{ messages }}")
+
+
+def published_files():
+    files = (qwen4 / "weights").rglob("*")
+    return {path: path.read_bytes() for path in files if path.is_file()}
+
+
+publish()
+before = published_files()
+assert worker.standard_tokenizer(qwen4)
+made = {path.name: path.read_text() for path in (qwen4 / "tokenizer").iterdir()}
+assert made.pop("chat_template.jinja") == "{{ messages }}"
+qwen3_vl = {"processor_class": "Qwen3VLProcessor"}
+assert {name: json.loads(text) for name, text in made.items()} == {
+    "config.json": published["config.json"],
+    "tokenizer.json": {"version": "1.0"},
+    "tokenizer_config.json": {"eos_token": "<|im_end|>"},
+    "processor_config.json": qwen3_vl,
+    "preprocessor_config.json": {"patch_size": 16} | qwen3_vl,
+    "video_preprocessor_config.json": {"merge_size": 2} | qwen3_vl,
+}
+# The weights folder stays as it was published, since its files are checked again.
+assert published_files() == before
+# Each launch makes the folder again, and leaves none behind for a checkpoint that
+# has no use for it.
+(qwen4 / "tokenizer/old").write_text("")
+assert worker.standard_tokenizer(qwen4)
+assert not (qwen4 / "tokenizer/old").exists()
+for changes in (
+    {"config.json": {"model_type": "qwen3_vl_moe"}},
+    {"tokenizer_config.json": {"tokenizer_class": "Qwen2Tokenizer"}},
+):
+    publish(**changes)
+    assert not worker.standard_tokenizer(qwen4), changes
+    assert not (qwen4 / "tokenizer").exists(), changes
+publish()
+(compat / "chat_template.jinja").unlink()
+assert not worker.standard_tokenizer(qwen4)
+assert not worker.standard_tokenizer(Path(tmp.name) / "data/models/chat")
+# Code named in the standard tokenizer's own settings goes too, and a text-only
+# checkpoint gets no image processor.
+publish(**{"tokenizer-compat/tokenizer_config.json": {"auto_map": code, "a": 1}})
+for name in ("processor_config", "preprocessor_config", "video_preprocessor_config"):
+    (qwen4 / f"weights/{name}.json").unlink()
+assert worker.standard_tokenizer(qwen4)
+assert sorted(path.name for path in (qwen4 / "tokenizer").iterdir()) == [
+    "chat_template.jinja",
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+]
+assert worker.read_json(qwen4 / "tokenizer/tokenizer_config.json") == {"a": 1}
+publish()
+
+
+def launched(**changes):
+    """The server's arguments and the tokenizer the chat probe read."""
+    ended = SimpleNamespace(poll=lambda: 1, wait=lambda timeout: 1)
+    started = dict(text, environment={"path": "runtimes/a"}, revision="d" * 40)
+    started |= {"url": "http://127.0.0.1:1", **changes}
+    (qwen4 / "chat.json").unlink(missing_ok=True)
+    with (
+        patch.object(worker.native, "spawn", return_value=ended) as spawn,
+        patch.object(worker.native, "stop"),
+        patch.object(worker.native, "run", return_value="null") as probe,
+    ):
+        try:
+            worker.launch(started, qwen4, "qwen4")
+        except RuntimeError as e:
+            assert "exited during startup" in str(e), e
+    return spawn.call_args.args[2], probe.call_args.args[0][-1]
+
+
+flags, probed = launched()
+assert flags[flags.index("--tokenizer-path") + 1] == str(qwen4 / "tokenizer")
+assert flags[flags.index("--model-path") + 1] == str(qwen4 / "weights")
+assert "--enable-multimodal" in flags and "--trust-remote-code" not in flags
+assert probed == qwen4 / "tokenizer"
+publish(**{"config.json": {"model_type": "qwen3_vl_moe"}})
+flags, probed = launched(standard_tokenizer=True)
+assert "--tokenizer-path" not in flags and probed == qwen4 / "weights"
+# A container sees only the weights and the card's other parts.
+assert "--tokenizer-path" not in worker.server_args(
+    dict(text, standard_tokenizer=True), "/weights", True
+)
+
 # The context length comes from the running server, whatever set it.
 served = {"data": [{"id": "qa", "max_model_len": 8192}]}
 reply = io.BytesIO(json.dumps(served).encode())
@@ -1070,12 +1204,40 @@ with (
     assert hub.call_count == 1 and len(listing["downloads"]) == 1
     assert listing["cache"]["llm"]
     assert not any(listing["cache"][key] for key in card["parts"])
+    # A request can't load it yet: its draft and adapters would have to be downloaded.
+    release = [{"engine": "sglang", "version": "1.0.0"}]
+    stock = worker.library(base, release)
+    assert stock["cards"].keys() == {"llm"} and not stock["cards"]["llm"]["downloaded"]
+    before = worker.library_state(base, release)
+    assert before == worker.library_state(base, release)
     for key in card["parts"]:
         listing = worker.worker("cards", {"action": "download", "id": key}, base)
     assert hub.call_count == 4
 # Weights are cached per checkpoint: the model, its draft and each adapter.
 assert all(listing["cache"][key] for key in ["llm", *card["parts"]])
 assert len(listing["downloads"]) == 4
+# Now it can, and the library tells what it takes in memory with all of its parts.
+assert worker.library_state(base, release) != before
+entry = worker.library(base, release)["cards"]["llm"]
+assert entry["downloaded"] and entry["sglang_version"] == "1.0.0"
+assert entry["card"]["family"] == "llm" and set(entry["card"]["adapters"]) == {"a", "b"}
+stored = sum(
+    path.stat().st_size
+    for path in (base / "hub").glob("*/weights/**/*")
+    if path.name.endswith(provisioning.WEIGHTS)
+)
+assert entry["weights_mib"] == stored // 2**20
+assert entry["required_mib"] == math.ceil(provisioning.expected("llm", stored) / 2**20)
+# Without SGLang installed, a deployment would have to download that first.
+assert worker.library(base, [])["cards"]["llm"]["sglang_version"] is None
+for family, engines, found in (
+    ("llm", [("diffusion", "1.0.0")], None),
+    ("llm", [("sglang", "1.0.0"), ("sglang", "1.0.1"), ("sglang", "9.0.0")], "1.0.1"),
+    ("diffusion-media", [("diffusion", "1.0.0"), ("sglang", "1.0.1")], "1.0.0"),
+    ("tts", [("sglang", "1.0.1")], None),
+):
+    engines = [{"engine": e, "version": v} for e, v in engines]
+    assert worker.engine.usable(base, family, engines) == found, (family, engines)
 repos = {d["repo"] for d in listing["downloads"]}
 assert repos == {"org/llm", "org/draft", "org/a", "org/b"}
 cached = base / "staging" / "worker"

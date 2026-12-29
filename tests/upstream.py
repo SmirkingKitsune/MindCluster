@@ -94,7 +94,7 @@ node = Node(
     extract=False,
     workers=[dict(id="gpt-oss", url="http://127.0.0.1:" + str(server.server_port))],
 )
-wait(lambda: node.call("/v1/models/gpt-oss")["id"] == "gpt-oss")
+wait(lambda: "gpt-oss" in node.serving())
 base = {"model": "gpt-oss", "input": "first"}
 node.call(
     "/v1/responses",

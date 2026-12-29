@@ -2,6 +2,7 @@
 #include "attachments.hpp"
 #include "gateway.hpp"
 #include "intelligence.hpp"
+#include "loader.hpp"
 #include "scheduler.hpp"
 #include "state.hpp"
 #include <deque>
@@ -69,6 +70,7 @@ class Cluster {
     State state;
     Scheduler scheduler;
     Intelligence intelligence;
+    Loader loader;
     Attachments attachments;
     explicit Cluster(const Config &);
     ~Cluster();
@@ -85,6 +87,10 @@ class Cluster {
     void synchronize(const string &id);
     J group(J spec);
     J plan(const J &);
+    // Every machine's SGLang, or a change to one machine's.
+    J engine(const J &);
+    // Refuses a deployment with an SGLang the machine doesn't know how to install.
+    void installs(const J &nodes, const string &id, const string &version);
     J invite();
     J pair(J);
     Reply rpc(Request &, const Sink &);

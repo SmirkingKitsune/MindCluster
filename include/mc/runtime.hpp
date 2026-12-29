@@ -1,4 +1,5 @@
 #pragma once
+#include "engine.hpp"
 #include "performance.hpp"
 #include <set>
 #include <sys/types.h>
@@ -16,7 +17,10 @@ struct Runtime {
     J catalog(const string &action, const J &request);
     J worker_details(const J &request);
     void record_benchmark(const J &worker, J &sample);
-    static void deployment_defaults(J &);
+    // Whether a server could listen on this port now.
+    static bool bindable(int port);
+    // Fills in what a deployment leaves out. `release` is the SGLang it gets.
+    static void deployment_defaults(J &, const string &release);
     static string replica_key(const J &worker);
     J artifact(const J &);
     void artifact_data(const J &, const WireSink &);
@@ -30,6 +34,8 @@ struct Runtime {
     static int admission_limit(int capacity, bool extraction) {
         return extraction && capacity > 1 ? capacity / 2 : capacity;
     }
+    // This machine's SGLang.
+    Engine engine;
     J acquire(const string &, bool extraction = false);
     J worker_snapshot(const string &);
     void release(const string &);
@@ -49,7 +55,13 @@ struct Runtime {
     std::map<string, Activity> activity;
     std::mutex mu;
     J workers = J::object(), hw = J::object();
+    // What this machine could load without a download, from the monitor's helper.
+    J library = J::object();
     int64_t sampled_at = 0, started_at = now();
+    // When a deployment here last finished changing, which moves its memory.
+    int64_t changed_at = 0;
+    // How long a model here goes unused before it may be unloaded for another.
+    const int64_t evict_idle;
     int64_t requests = 0, failures = 0, output_tokens = 0, first_samples = 0;
     double first_total = 0;
     // The same counts for each worker since this daemon started.

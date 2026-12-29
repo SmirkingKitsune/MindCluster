@@ -249,7 +249,7 @@ c = Node(
     extract=False,
     workers=[dict(id="kept", url=f"http://127.0.0.1:{server.server_port}")],
 )
-wait(lambda: c.call("/v1/models/kept")["id"] == "kept")
+wait(lambda: "kept" in c.serving())
 for i in range(6):
     if i != 2:
         c.call("/v1/responses", {"model": "kept", "input": str(i)})

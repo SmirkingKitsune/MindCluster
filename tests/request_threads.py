@@ -20,7 +20,7 @@ def active(node, model, seen_by=None):
 def pair(a, b, model):
     b.admin("pair", a.admin("invite"))
     wait(lambda: online(a, b.id) and online(b, a.id))
-    wait(lambda: any(m["id"] == model for m in a.call("/v1/models")["data"]))
+    wait(lambda: model in a.serving())
 
 
 def stream(node, model, results, i):

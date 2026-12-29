@@ -732,13 +732,19 @@ function Machine({
 }: App & { theme: string; paint: (theme: string) => void }) {
   const [url, address] = useState<string>(status.endpoint);
   const [learn, extract] = useState<boolean>(status.options.extract);
+  // Daemons before 0.6.1 never look, and don't say.
+  const looks = status.options.engine_check_ms > 0;
+  const [releases, look] = useState<boolean>(looks);
   const [managed, know] = useState(true);
   const [saving, wait] = useState(false);
   useEffect(() => {
     call("daemon").then((d) => know(d.managed));
   }, [status]);
   const shaped = /^https:\/\/[a-z0-9.-]+:[0-9]+$/i.test(url);
-  const same = url === status.endpoint && learn === status.options.extract;
+  const same =
+    url === status.endpoint &&
+    learn === status.options.extract &&
+    releases === looks;
   return (
     <Section
       title="This machine"
@@ -779,6 +785,21 @@ function Machine({
           />
           Learn memories from saved chats
         </label>
+        <div className="stack tight">
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={releases}
+              disabled={!managed}
+              onChange={(e) => look(e.target.checked)}
+            />
+            Look for a newer SGLang once a day
+          </label>
+          <span className="muted">
+            Asks PyPI, the Python package index, for its list of SGLang
+            releases. Nothing about this machine or its models is sent.
+          </span>
+        </div>
         {managed && (
           <div className="row">
             <Button
@@ -789,6 +810,7 @@ function Machine({
                   advertise: url,
                   peer_bind: LOCAL.test(url) ? "127.0.0.1" : "0.0.0.0",
                   extract: learn,
+                  releases,
                 });
                 wait(false);
               }}

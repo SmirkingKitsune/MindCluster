@@ -59,6 +59,7 @@ async function main() {
     "main.cjs",
     "service.cjs",
     "tray.cjs",
+    "engine.cjs",
     "update.cjs",
     "dist/app.js",
     "dist/app.css",

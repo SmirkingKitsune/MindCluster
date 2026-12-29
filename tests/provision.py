@@ -8,10 +8,13 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+import tomllib
 import urllib.error
 import urllib.request
 import venv
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -245,6 +248,7 @@ with patch.object(native.platform, "machine", return_value="aarch64"):
         "lock": "sglang-1.0.0-aarch64-cuda13",
         "lock_sha256": edition,
         "resolved_before": cutoff,
+        "torch_index": None,
         "left_out": None,
         "extras": None,
     }
@@ -253,6 +257,7 @@ with patch.object(native.platform, "machine", return_value="aarch64"):
         "lock": None,
         "lock_sha256": None,
         "resolved_before": cutoff,
+        "torch_index": None,
         "left_out": None,
         "extras": None,
     }
@@ -261,15 +266,23 @@ with patch.object(native.platform, "machine", return_value="aarch64"):
         "lock": None,
         "lock_sha256": None,
         "resolved_before": None,
+        "torch_index": None,
         "left_out": ["pynini"],
         "extras": ["fishaudio"],
     }
-    assert native.policy("1.0.1", "sglang", "13.0")["resolved_before"] is None
+    # 1.0.1's kernels need PyTorch's CUDA 13.4 build, which PyPI doesn't have. It has no
+    # lock until it has been validated.
+    for variant in ("sglang", "diffusion"):
+        newer = native.policy("1.0.1", variant, "13.0")
+        assert newer["torch_index"] == "https://download.pytorch.org/whl/cu134"
+        assert newer["resolved_before"] and newer["lock"] is None
+    assert native.policy("1.0.2", "sglang", "13.0")["resolved_before"] is None
 with patch.object(native.platform, "machine", return_value="x86_64"):
     assert native.policy("1.0.0", "sglang", "13.1") == {
         "lock": None,
         "lock_sha256": None,
         "resolved_before": cutoff,
+        "torch_index": None,
         "left_out": None,
         "extras": None,
     }
@@ -328,12 +341,31 @@ with (
             else:
                 raise AssertionError("An install outside the lock must fail")
     # Without a lock or index time, uv resolves as before, but without prereleases.
-    with patch.object(native, "run", side_effect=frozen("sglang==1.0.1")) as run:
-        native.install(base, base, "1.0.1", "wheel", {})
+    with patch.object(native, "run", side_effect=frozen("sglang==1.0.2")) as run:
+        native.install(base, base, "1.0.2", "wheel", {})
     command = next(c.args[0] for c in run.call_args_list if "install" in c.args[0])
+    assert command[-1] == "sglang==1.0.2"
     assert not {"--prerelease", "--exclude-newer", "--constraint", "--excludes"} & set(
         command
     )
+    # 1.0.1 takes PyTorch's packages, and only those, from PyTorch's index.
+    for variant, package in (("sglang", "sglang"), ("diffusion", "sglang[diffusion]")):
+        with patch.object(native, "run", side_effect=frozen("sglang==1.0.1")) as run:
+            native.install(base, base, "1.0.1", "wheel", {}, variant)
+        command = next(c.args[0] for c in run.call_args_list if "install" in c.args[0])
+        project = tomllib.loads(
+            Path(command[command.index("--requirements") + 1]).read_text()
+        )
+        torch = {"torch==2.15.0", "torchvision==0.29.2", "torchaudio==2.11.1"}
+        assert set(project["project"]["dependencies"]) == torch | {package + "==1.0.1"}
+        (index,) = project["tool"]["uv"]["index"]
+        assert index["explicit"] and index["url"].endswith("/cu134")
+        assert set(project["tool"]["uv"]["sources"]) == {
+            "torch",
+            "torchvision",
+            "torchaudio",
+        }
+        assert ("--only-binary" in command) == (variant == "sglang")
     # A left-out package stays out of resolution, through a listing in the environment.
     # An extra is added afterwards, keeping the packages it would conflict on at the
     # versions the plain install chose.
@@ -398,6 +430,26 @@ with (
     assert native.prepare(policy_base, dict(spec, install="wheel")) == locked
     assert probe.call_count == 1
 
+# Two installs of the same release run one after the other, and the second uses the
+# environment of the first: an update can still run when a deployment starts.
+shared_base = base / "shared"
+
+
+def slowly(_base, root, version, method, _env, *_rules):
+    time.sleep(0.3)
+    return {"version": version, "method": method, "path": str(root.relative_to(_base))}
+
+
+with (
+    patch.object(native, "detect", return_value="13.0"),
+    patch.object(native, "probe"),
+    patch.object(native, "install", side_effect=slowly) as built,
+    ThreadPoolExecutor(2) as pool,
+):
+    wanted = dict(spec, sglang_version="1.0.1", install="wheel")
+    first, second = pool.map(lambda _: native.prepare(shared_base, wanted), range(2))
+    assert first == second and built.call_count == 1
+
 # Never signal a process when its recorded identity is stale.
 native.write_record(
     base / "process.json", {"pid": os.getpid(), "identity": ["stale", "0"]}
@@ -429,9 +481,10 @@ if not os.getenv("MC_TEST_UV_PYTHON"):
     print("Set MC_TEST_UV_PYTHON for the real uv integration.")
     sys.exit(0)
 assert shutil.which("uv")
+# 1.0.3 stands for a release without a lock, index time or PyTorch of its own.
 wheels = base / "wheels"
 wheels.mkdir()
-for version in ["1.0.0", "1.0.1"]:
+for version in ["1.0.0", "1.0.3"]:
     dist = "sglang-" + version + ".dist-info/"
     files = {
         dist + "METADATA": f"Metadata-Version: 2.1\nName: sglang\nVersion: {version}\n",
@@ -488,7 +541,7 @@ for version in ["1.0", "2.0", "2.1rc1"]:
 fixture(
     "sglang",
     "1.0.2",
-    {k: v for k, v in files.items() if not k.startswith("sglang-1.0.1.dist-info/")},
+    {k: v for k, v in files.items() if not k.startswith("sglang-1.0.3.dist-info/")},
     ["dep"],
 )
 
@@ -528,7 +581,7 @@ def fixture_source(path, version, env):
         + repr(files)
         + """
 def build_wheel(wheel_directory,config_settings=None,metadata_directory=None):
-    filename="sglang-1.0.1-py3-none-any.whl"
+    filename="sglang-1.0.3-py3-none-any.whl"
     with zipfile.ZipFile(os.path.join(wheel_directory,filename),"w") as archive:
         for name,data in files.items():
             archive.writestr(name,data)
@@ -539,7 +592,7 @@ def build_wheel(wheel_directory,config_settings=None,metadata_directory=None):
 
 
 with patch.object(native, "source_tree", side_effect=fixture_source):
-    built = native.prepare(n.root, dict(spec, sglang_version="1.0.1", install="source"))
+    built = native.prepare(n.root, dict(spec, sglang_version="1.0.3", install="source"))
     assert built["commit"] == "b" * 40 and built["method"] == "source"
 
 # Without a lock, a newer prerelease stays out. A lock installs its own versions, and an
@@ -644,7 +697,7 @@ try:
     n.stop()
     n.start()
     until("ready")
-    deploy("1.0.1")
+    deploy("1.0.3")
     assert status()["environment"] == built
     n.admin("worker", {"id": "qa", "action": "rollback"})
     until("ready")
@@ -660,7 +713,7 @@ try:
         {
             **spec,
             "action": "deploy",
-            "sglang_version": "1.0.1",
+            "sglang_version": "1.0.3",
             "import": True,
             "startup_seconds": 0,
         },

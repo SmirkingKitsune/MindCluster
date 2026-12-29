@@ -134,12 +134,7 @@ def last():
     return seen[-1][1]
 
 
-wait(
-    lambda: (
-        {m["id"] for m in door.call("/v1/models")["data"]}
-        >= {"coder", "looker", "vectors"}
-    )
-)
+wait(lambda: door.serving() >= {"coder", "looker", "vectors"})
 
 # Both ways an Anthropic client sends its key work.
 status, headers, reply = ask()

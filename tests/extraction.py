@@ -81,7 +81,7 @@ host = Node(
 ingress = Node(fake=False, extraction_concurrency=1)
 try:
     ingress.admin("pair", host.admin("invite"))
-    wait(lambda: ingress.call("/v1/models/test-model")["id"] == "test-model")
+    wait(lambda: "test-model" in ingress.serving())
     assert ingress.admin("status")["options"]["extraction_concurrency"] == 1
     first = ingress.respond("deleted", store=True)
     wait(lambda: calls["deleted"] == 1)
@@ -123,7 +123,7 @@ try:
             }
         ],
     )
-    wait(lambda: solo.call("/v1/models/test-model")["id"] == "test-model")
+    wait(lambda: "test-model" in solo.serving())
     with ThreadPoolExecutor(1) as pool:
         request = pool.submit(solo.respond, "hold")
         try:

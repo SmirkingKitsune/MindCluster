@@ -43,6 +43,8 @@ const listen = (server) =>
   new Promise((resolve) =>
     server.listen(0, "127.0.0.1", () => resolve(server.address().port)),
   );
+// Looking for SGLang releases stays on this machine, where nothing answers.
+process.env.MC_ENGINE_INDEX = "http://127.0.0.1:9/simple";
 async function freePort() {
   const server = net.createServer();
   const port = await listen(server);
@@ -63,6 +65,8 @@ async function machine(name, url, models) {
       peer_bind: "127.0.0.1",
       fake: true,
       extract: false,
+      // A simulated daemon looks for SGLang releases only when it's told how often.
+      engine_check_ms: 86400000,
       workers: models.map(([id, family]) => ({ id, family, url })),
     }),
   );
@@ -392,6 +396,33 @@ async function main() {
       fs.readFileSync(path.join(studio.home, "desktop.json"), "utf8"),
     );
     assert(!("api_address" in config) && config.name === "studio");
+
+    // --- Looking for a newer SGLang: on, off, and on again
+    const daily = p.getByRole("checkbox", { name: /^Look for a newer SGLang/ });
+    const stored = () =>
+      JSON.parse(
+        fs.readFileSync(path.join(studio.home, "desktop.json"), "utf8"),
+      ).engine_check_ms;
+    const restarts = async (wanted) => {
+      await button("Save and restart").click();
+      await until(() => stored() === wanted, "The setting isn’t saved");
+      // Its label says Restarting until the daemon is back.
+      await button("Save and restart").waitFor({ timeout: 30000 });
+      assert.equal(
+        (await studio.admin("status")).options.engine_check_ms,
+        0,
+        "The daemon still looks for releases",
+      );
+    };
+    await open("Settings");
+    assert(await daily.isChecked());
+    await shot("settings");
+    await daily.uncheck();
+    await restarts(0);
+    await until(async () => !(await daily.isChecked()), "It stays checked");
+    // Back to the default, which for a simulated daemon is not to look.
+    await daily.check();
+    await restarts(undefined);
 
     assert.deepEqual(errors, []);
     console.log("Machine names, users and Connect passed");

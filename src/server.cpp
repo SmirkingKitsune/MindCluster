@@ -168,10 +168,15 @@ static Request parse(http::request<http::string_body> &req, bool local, bool pee
             rest.remove_prefix(std::min(rest.size(), pair.size() + 1));
             if (pair.empty())
                 continue;
-            // A key without '=' has an empty value. A repeated key keeps its last value.
+            // A key without '=' has an empty value. A repeated key keeps its last value,
+            // unless its name ends in [], as in a list. Those are joined with commas.
             auto i = pair.find('=');
-            r.query[decode(pair.substr(0, i), true)] =
-                i == std::string_view::npos ? "" : decode(pair.substr(i + 1), true);
+            auto key = decode(pair.substr(0, i), true);
+            auto value = i == std::string_view::npos ? "" : decode(pair.substr(i + 1), true);
+            if (auto &kept = r.query[key]; key.ends_with("[]") && !kept.empty())
+                kept += "," + value;
+            else
+                kept = value;
         }
     }
     for (auto &h : req) {

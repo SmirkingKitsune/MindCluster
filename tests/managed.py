@@ -84,7 +84,7 @@ n = Node(
     compact_bytes=440,
     workers=[{"id": "test-model", "url": f"http://127.0.0.1:{server.server_port}"}],
 )
-wait(lambda: n.call("/v1/models/test-model")["id"] == "test-model")
+wait(lambda: "test-model" in n.serving())
 
 
 def memory():
@@ -239,7 +239,7 @@ peer.stop()
 peer.start()
 assert from_peer(conversation_path(local_chat))["memory_scope"] == "conversation"
 assert from_peer(conversation_path(global_chat))["memory_scope"] == "global"
-wait(lambda: from_peer("/v1/models/test-model")["id"] == "test-model")
+wait(lambda: from_peer("/v1/models/test-model")["lifecycle"] == "active")
 
 
 def scoped_turn(message, **flags):

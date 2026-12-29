@@ -193,6 +193,33 @@ export function WorkerRow({ w, app }: { w: Worker; app: App }) {
           </div>
         </details>
       )}
+      {alone && w.state === "stopped" && w.wakeable && (
+        <div className="row muted">
+          {w.stopped_by_hand
+            ? "Its scaling policy starts it when it’s needed."
+            : "Loads when a request names it."}
+          {!w.stopped_by_hand && (
+            <Button
+              variant="ghost"
+              title="Requests won’t load it until someone starts it"
+              onClick={act("stop")}
+            >
+              Keep off
+            </Button>
+          )}
+        </div>
+      )}
+      {alone &&
+        w.state === "stopped" &&
+        w.stopped_on &&
+        !w.wakeable &&
+        !w.error && (
+          <div className="muted">
+            {w.stopped_by_hand
+              ? "Stopped by hand. Requests don’t load it until someone starts it."
+              : `Stopped by hand on ${called(w.stopped_on)}. Requests don’t load this copy either, until someone starts one.`}
+          </div>
+        )}
       {w.online && w.state === "draining" && (
         <div className="muted">
           {w.active

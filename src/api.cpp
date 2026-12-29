@@ -289,17 +289,40 @@ J anthropic_model(const J &model) {
              {"display_name", model.at("id")},
              {"created_at", "1970-01-01T00:00:00Z"},
              {"max_input_tokens", nullptr},
-             {"max_tokens", nullptr}};
+             {"max_tokens", nullptr},
+             {"lifecycle", model.at("lifecycle")},
+             // Models change state as they load and unload, so no date is known ahead.
+             {"deprecated_at", nullptr},
+             {"retires_at", nullptr}};
     auto options = model.value("chat_options", J::object());
     if (options.contains("context") && options["context"].is_number_integer())
         out["max_input_tokens"] = options["context"];
     return out;
 }
+// Every model this cluster knows, by the names a request can use. Its `lifecycle` is
+// "active" when it's ready, "deprecated" when it's downloaded and a request loads it, and
+// "retired" when it's broken, not downloaded, stopped by hand, or can't be loaded by a
+// request.
 J model_list(Cluster &cluster) {
     J catalog = J::object();
+    auto rank = [](const string &availability) {
+        static const std::vector<string> order{"ready",          "loading", "sleeping",
+                                               "stopped",        "failed",  "unavailable",
+                                               "not_downloaded", "offline"};
+        return std::find(order.begin(), order.end(), availability) - order.begin();
+    };
+    // Returns whether this copy says something about the model's row.
     auto add = [&](const string &id, const J &supported, const string &availability) {
         if (supported.empty())
-            return;
+            return false;
+        auto lifecycle = Loader::lifecycle(availability);
+        // A copy that can't serve doesn't add to what one that can offers.
+        if (auto known = catalog.find(id); known != catalog.end()) {
+            if (lifecycle == "retired" && known->at("lifecycle") != "retired")
+                return false;
+            if (lifecycle != "retired" && known->at("lifecycle") == "retired")
+                catalog.erase(known);
+        }
         auto &row = catalog[id];
         if (row.is_null())
             row = {{"object", "model"},
@@ -307,79 +330,105 @@ J model_list(Cluster &cluster) {
                    {"created", 0},
                    {"owned_by", "mindcluster"},
                    {"endpoints", J::array()}};
-        if (!row.contains("availability") || availability == "ready" ||
-            (availability == "loading" && row.at("availability") == "sleeping"))
+        if (!row.contains("availability") ||
+            rank(availability) < rank(row.at("availability").get<string>())) {
             row["availability"] = availability;
+            row["lifecycle"] = lifecycle;
+        }
         auto &paths = row["endpoints"];
         for (const auto &path : supported)
             if (std::find(paths.begin(), paths.end(), path) == paths.end())
                 paths.push_back(path);
+        return true;
     };
     auto nodes = cluster.members();
-    J rules = J::object();
-    for (const auto &rule : cluster.state.list("scaling_policies", ""))
-        if (rule.value("enabled", false) &&
-            nodes.value(rule.at("owner").get<string>(), J::object()).value("online", false))
-            rules[rule.at("id").get<string>()] = rule;
-    for (auto &[node, m] : nodes.items())
-        if (m.at("online") == true && m.contains("workers"))
-            for (auto &[id, w] : m.at("workers").items())
-                if (w.value("rank", 0) == 0 &&
-                    (w["state"] == "ready" ||
-                     ((w["state"] == "stopped" || w["state"] == "updating" ||
-                       w["state"] == "starting") &&
-                      rules.contains(id) &&
-                      cluster.intelligence.governed(rules.at(id), node, w)))) {
-                    auto endpoints = m.value("gateway", false) ? gateway_endpoints(w)
-                                                               : (w.value("chat_capable", true)
-                                                                      ? J::array({"/v1/responses"})
-                                                                      : J::array());
-                    if (!m.value("messages", false))
-                        std::erase_if(endpoints.get_ref<J::array_t &>(), [](const J &path) {
-                            return messages_path(path.get<string>());
-                        });
-                    string availability = w["state"] == "ready"     ? "ready"
-                                          : w["state"] == "stopped" ? "sleeping"
-                                                                    : "loading";
-                    add(id, endpoints, availability);
-                    // The request fields and voices a speech model takes, which the
-                    // worker helper reads from its pipeline at launch.
-                    if (w.contains("speech") && catalog.contains(id) &&
-                        std::find(endpoints.begin(), endpoints.end(), "/v1/audio/speech") !=
-                            endpoints.end())
-                        catalog[id]["speech"] = w.at("speech");
-                    // The tasks and default settings of an image model, read the same way.
-                    // How a text model thinks, whether it calls tools or reads images, and
-                    // its context length.
-                    if (catalog.contains(id) && std::find(endpoints.begin(), endpoints.end(),
-                                                          "/v1/responses") != endpoints.end()) {
-                        auto options = w.value("chat_options", J::object());
-                        if (options.is_object()) {
-                            options["images"] = reads_images(w);
-                            catalog[id]["chat_options"] = std::move(options);
-                        }
-                    }
-                    if (w.contains("image_options") && catalog.contains(id) &&
-                        std::any_of(endpoints.begin(), endpoints.end(), [](const J &path) {
-                            return path.get<string>().starts_with("/v1/images/");
-                        }))
-                        catalog[id]["image_options"] = w.at("image_options");
-                    if (w.contains("card")) {
-                        J adapter_paths = J::array();
-                        for (const auto &path : endpoints)
-                            if (path == "/v1/responses" || path == "/v1/chat/completions" ||
-                                path == "/v1/completions" || messages_path(path.get<string>()))
-                                adapter_paths.push_back(path);
-                        for (auto &adapter : w.at("card").value("adapters", J::array()))
-                            add(id + ":" + adapter.get<string>(), adapter_paths, availability);
-                    }
-                }
+    auto rules = cluster.intelligence.rules(nodes);
+    auto include = [&](const J &m, const J &w, const string &availability) {
+        string id = w.at("id");
+        auto endpoints = m.value("gateway", false)       ? gateway_endpoints(w)
+                         : w.value("chat_capable", true) ? J::array({"/v1/responses"})
+                                                         : J::array();
+        if (!m.value("messages", false))
+            std::erase_if(endpoints.get_ref<J::array_t &>(),
+                          [](const J &path) { return messages_path(path.get<string>()); });
+        if (!add(id, endpoints, availability))
+            return;
+        auto serves = [&](const char *path) {
+            return std::find(endpoints.begin(), endpoints.end(), path) != endpoints.end();
+        };
+        // The request fields and voices a speech model takes, which the worker helper reads
+        // from its pipeline at launch.
+        if (w.contains("speech") && serves("/v1/audio/speech"))
+            catalog[id]["speech"] = w.at("speech");
+        // How a text model thinks, whether it calls tools or reads images, and its context
+        // length.
+        if (serves("/v1/responses")) {
+            auto options = w.value("chat_options", J::object());
+            if (options.is_object()) {
+                options["images"] = reads_images(w);
+                // A copy that never ran here knows less than one that did.
+                if (!catalog[id].contains("chat_options") ||
+                    options.size() >= catalog[id]["chat_options"].size())
+                    catalog[id]["chat_options"] = std::move(options);
+            }
+        }
+        // The tasks and default settings of an image model, read the same way.
+        if (w.contains("image_options") &&
+            std::any_of(endpoints.begin(), endpoints.end(), [](const J &path) {
+                return path.get<string>().starts_with("/v1/images/");
+            }))
+            catalog[id]["image_options"] = w.at("image_options");
+        if (w.contains("card")) {
+            J adapter_paths = J::array();
+            for (const auto &path : endpoints)
+                if (path == "/v1/responses" || path == "/v1/chat/completions" ||
+                    path == "/v1/completions" || messages_path(path.get<string>()))
+                    adapter_paths.push_back(path);
+            for (auto &adapter : w.at("card").value("adapters", J::array()))
+                add(id + ":" + adapter.get<string>(), adapter_paths, availability);
+        }
+    };
+    for (auto &[node, m] : nodes.items()) {
+        if (!m.contains("workers"))
+            continue;
+        bool online = m.at("online") == true;
+        for (auto &[id, w] : m.at("workers").items()) {
+            // The other parts of a split model don't answer for it.
+            if (w.value("rank", 0) != 0 || w.value("state", "") == "member")
+                continue;
+            auto availability = online ? Loader::availability(nodes, m, w) : "offline";
+            // Its scaling policy starts this one, even where loading on request is off.
+            if (online && w.value("state", "") == "stopped" && rules.contains(id) &&
+                cluster.intelligence.governed(rules.at(id), node, w))
+                availability = "sleeping";
+            include(m, w, availability);
+        }
+        if (online)
+            for (const auto &id : Loader::saved(nodes, m))
+                include(m, Loader::stand_in(m, id), Loader::card_availability(m, id));
+    }
     for (const auto &alias : cluster.state.list("model_aliases", "")) {
         string id = alias.at("id"), target = alias.value("target", "");
         if (!catalog.contains(id) && catalog.contains(target))
             add(id, catalog.at(target).at("endpoints"), catalog.at(target).at("availability"));
     }
     return catalog;
+}
+// The lifecycles a model list is asked for. Retired models are only listed by request.
+std::set<string> lifecycles(const Headers &query) {
+    std::set<string> wanted;
+    for (const auto *name : {"lifecycle[]", "lifecycle"})
+        if (auto asked = query.find(name); asked != query.end()) {
+            std::istringstream values(asked->second);
+            string value;
+            while (std::getline(values, value, ',')) {
+                if (value != "active" && value != "deprecated" && value != "retired")
+                    throw Error(400, "invalid_request",
+                                "lifecycle takes active, deprecated and retired", "lifecycle");
+                wanted.insert(value);
+            }
+        }
+    return wanted.empty() ? std::set<string>{"active", "deprecated"} : wanted;
 }
 // OpenAI's limits for metadata: at most 16 pairs, keys of up to 64 characters, and string
 // values of up to 512 characters.
@@ -1058,8 +1107,9 @@ J Api::endpoints(const J &q) {
                 continue;
             auto row = describe(record);
             for (const auto &name : {row.at("target"), row.at("model")})
-                if (models.contains(name.get<string>())) {
-                    row["routes"] = models[name.get<string>()].at("endpoints");
+                if (auto model = models.value(name.get<string>(), J::object());
+                    !model.empty() && model.at("lifecycle") != "retired") {
+                    row["routes"] = model.at("endpoints");
                     break;
                 }
             out.push_back(std::move(row));
@@ -1155,11 +1205,7 @@ J Api::admin(const string &path, const J &q) {
         return cluster.plan(q);
     if (path == "status") {
         auto nodes = cluster.members();
-        J rules = J::object();
-        for (const auto &rule : db.list("scaling_policies", ""))
-            if (rule.value("enabled", false) &&
-                nodes.value(rule.at("owner").get<string>(), J::object()).value("online", false))
-                rules[rule.at("id").get<string>()] = rule;
+        auto rules = cluster.intelligence.rules(nodes);
         int backlog = db.backlog();
         nodes[c.id]["extraction_backlog"] = backlog;
         auto active = db.extracting();
@@ -1169,8 +1215,15 @@ J Api::admin(const string &path, const J &q) {
             if (m.contains("workers"))
                 for (auto &[id, w] : m["workers"].items()) {
                     w.erase("key");
-                    if (rules.contains(id) && cluster.intelligence.governed(rules.at(id), node, w))
+                    // Whether a request for it loads it, or waits while it loads.
+                    if ((rules.contains(id) &&
+                         cluster.intelligence.governed(rules.at(id), node, w)) ||
+                        Loader::lifecycle(Loader::availability(nodes, m, w)) == "deprecated")
                         w["wakeable"] = true;
+                    else if (w.value("state", "") == "stopped")
+                        // Where someone stopped it, which can be another machine's copy.
+                        if (auto on = Loader::stopped_on(nodes, w); !on.empty())
+                            w["stopped_on"] = on;
                 }
         }
         J people = J::array();
@@ -1195,6 +1248,8 @@ J Api::admin(const string &path, const J &q) {
                   {"peer_port", c.peer_port},
                   // The address applications on other machines can use, if there is one.
                   {"network", network_listener()},
+                  // How often to ask PyPI for the newest SGLang, in ms. 0 is never.
+                  {"engine_check_ms", cluster.scheduler.runtime.engine.every},
                   {"extract", c.options.value("extract", true)},
                   {"extraction_concurrency", extractors.size()},
                   {"agent_concurrency", agents.concurrency()},
@@ -1252,10 +1307,15 @@ J Api::admin(const string &path, const J &q) {
         return path == "worker-benchmark" ? cluster.scheduler.benchmark(q)
                                           : cluster.scheduler.runtime.worker_details(q);
     }
+    if (path == "engine")
+        return cluster.engine(q);
     if (path == "worker") {
         string node = q.value("node", c.id);
-        if (node != c.id)
+        if (node != c.id) {
+            if (q.value("action", "") == "deploy" && q.contains("sglang_version"))
+                cluster.installs(cluster.members(), node, q.at("sglang_version"));
             return cluster.client(node).call("/manage", q);
+        }
         return cluster.scheduler.runtime.manage(q);
     }
     if (path == "transfer") {
@@ -1417,14 +1477,16 @@ Reply Api::handle(Request &r, const Sink &emit) {
             }
         }
         bool anthropic = r.headers.contains("anthropic-version");
+        auto wanted = lifecycles(r.query);
         J data = J::array();
         for (auto &[id, m] : catalog.items()) {
             if (anthropic && std::none_of(m.at("endpoints").begin(), m.at("endpoints").end(),
                                           [](const J &path) { return path == "/v1/messages"; }))
                 continue;
-            if (p.size() == 2)
-                data.push_back(anthropic ? anthropic_model(m) : m);
-            else if (p.size() == 3 && p[2] == id)
+            if (p.size() == 2) {
+                if (wanted.contains(m.at("lifecycle").get<string>()))
+                    data.push_back(anthropic ? anthropic_model(m) : m);
+            } else if (p.size() == 3 && p[2] == id)
                 return anthropic ? anthropic_model(m) : m;
         }
         if (p.size() == 2 && !anthropic)

@@ -209,7 +209,7 @@ url = f"http://127.0.0.1:{backend.server_port}"
 owner = Node(fake=False, workers=[{"id": "qa-model", "url": url, "capacity": 4}])
 peer = Node(fake=False, extract=False)
 peer.admin("pair", owner.admin("invite"))
-wait(lambda: peer.call("/v1/models/qa-model"))
+wait(lambda: "qa-model" in peer.serving())
 owner.call("/admin/agents", {"action": "list"}, status=401)
 
 first = call(
@@ -543,7 +543,7 @@ owner.stop()
 owner.cfg["agent_concurrency"] = 1
 owner.start()
 assert owner.admin("status")["options"]["agent_concurrency"] == 1
-wait(lambda: owner.call("/v1/models/qa-model"))
+wait(lambda: "qa-model" in owner.serving())
 slow, quick = overlap("serial")
 try:
     time.sleep(2)
@@ -566,7 +566,7 @@ for node in (owner, peer):
     node.cfg["agent_run_history"] = 20
     node.start()
     assert node.admin("status")["options"]["agent_run_history"] == 20
-wait(lambda: owner.call("/v1/models/qa-model"))
+wait(lambda: "qa-model" in owner.serving())
 
 
 def kept(node):

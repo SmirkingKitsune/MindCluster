@@ -15,6 +15,7 @@ const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
 const service = require("./service.cjs");
 const tray = require("./tray.cjs");
+const engine = require("./engine.cjs");
 const updates = require("./update.cjs");
 const home =
   process.env.MINDCLUSTER_HOME ||
@@ -48,6 +49,7 @@ const allowed = new Set([
   "applications",
   "users",
   "endpoints",
+  "engine",
   "issue",
   "limits",
   "revoke",
@@ -103,6 +105,8 @@ const IMAGE_EDIT = [
 ];
 // Requests that wait for a sleeping replica to load.
 const WAKES = new Set(["chat", "speech", "transcribe", "image", "image-edit"]);
+// How long those wait, in ms. A large model's first start can take over ten minutes.
+const LOADS = 15 * 60 * 1000;
 // Requests that can take longer than Node's fetch waits for a reply.
 const SLOW = new Set(["transfer", "speech", "image", "image-edit"]);
 // The pieces of a chat stream the window shows, and what it calls them.
@@ -510,13 +514,16 @@ async function invoke({ sender }, method, payload = {}) {
       if (api_address) saved.api_address = api_address;
       else delete saved.api_address;
     } else {
-      const { peer_bind, advertise, extract } = payload;
+      const { peer_bind, advertise, extract, releases } = payload;
       if (
         !["127.0.0.1", "0.0.0.0"].includes(peer_bind) ||
         !/^https:\/\/[a-z0-9.-]+:[0-9]+$/i.test(advertise)
       )
         throw Error("Use an HTTPS address with a port.");
       Object.assign(saved, { peer_bind, advertise, extract: !!extract });
+      // How often to look for a newer SGLang, kept if it was changed by hand.
+      if (!releases) saved.engine_check_ms = 0;
+      else if (!saved.engine_check_ms) delete saved.engine_check_ms;
     }
     fs.writeFileSync(configPath, JSON.stringify(saved), { mode: 0o600 });
     if (!daemonInfo.managed) {
@@ -760,7 +767,7 @@ async function request(sender, method, payload) {
       if (
         !WAKES.has(method) ||
         error?.code !== "model_loading" ||
-        Date.now() - started >= 90000
+        Date.now() - started >= LOADS
       )
         throw Error(
           error?.message ||
@@ -893,11 +900,29 @@ function menu(up, line) {
 // Updates the icon and its menu from the daemon's status, or null when the
 // daemon didn't answer.
 function showStatus(result) {
+  announce(result);
   const now = tray.describe(!!result, tray.summary(result));
   if (!topBar || now.line === shown) return;
   shown = now.line;
   topBar.setImage(icon(now.mark));
   menu(!!result, now.line);
+}
+// Says once that a newer SGLang can be installed, or was released.
+let notice = null;
+function announce(result) {
+  if (!result || !Notification.isSupported()) return;
+  const prefs = tray.readPrefs(prefsFile);
+  const told = Array.isArray(prefs.told) ? prefs.told : [];
+  const news = engine.news(result, told);
+  if (!news) return;
+  tray.writePrefs(prefsFile, { ...prefs, told: [...told, news.key] });
+  notice = new Notification({
+    title: news.title,
+    body: news.body,
+    icon: brand("MindCluster-256.png"),
+  });
+  notice.on("click", open);
+  notice.show();
 }
 // Asks for the status every 5 seconds after the last answer. While the window
 // polls too, the two share requests.

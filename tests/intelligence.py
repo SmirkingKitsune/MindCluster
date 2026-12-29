@@ -163,7 +163,12 @@ wait(
         for node in (a, b)
     )
 )
-ingress.call("/v1/models/autoscale", status=404)
+# Without a policy, requests leave a model alone that someone stopped.
+unscaled = ingress.call("/v1/models/autoscale")
+assert (unscaled["lifecycle"], unscaled["availability"]) == ("retired", "stopped")
+message = {"model": "autoscale", "input": "not now"}
+error = ingress.call("/v1/responses", message, status=503)["error"]
+assert "stopped by hand" in error["message"], error
 
 policy = intel(
     "save",

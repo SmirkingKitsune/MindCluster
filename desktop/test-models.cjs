@@ -427,6 +427,16 @@ function standIn({ ipcMain }, fixture) {
       return catalog();
     }
     if (/^worker-/.test(method)) return {};
+    if (method === "engine") {
+      if (data.action !== "install") return [];
+      if (world.broken) throw Error(world.broken);
+      world.peers[data.node].engine.job = {
+        version: data.version,
+        state: "installing",
+        started_at: Date.now() - 240000,
+      };
+      return {};
+    }
     return real(event, method, data);
   });
 }
@@ -701,6 +711,27 @@ async function main() {
     await button("Show as table").click();
     await p.getByRole("table").first().waitFor();
 
+    // One unloaded for another model loads again when it's used, unless it's kept off.
+    const voice = (change) =>
+      world(`Object.assign(world.peers["${ME}"].workers.voice, value)`, change);
+    await voice({ state: "stopped", wakeable: true });
+    await p.getByText("Loads when a request names it.").waitFor();
+    await button("Keep off").click();
+    await until(
+      async () => (await asked("worker", "stop")).at(-1)?.id === "voice",
+      "Keep off asks for nothing",
+    );
+    await voice({ wakeable: false, stopped_on: BENCH });
+    await p.getByText("Requests don’t load this copy either").waitFor();
+    await voice({ stopped_by_hand: true, stopped_on: ME });
+    await p.getByText("Requests don’t load it until someone starts").waitFor();
+    assert.equal(await button("Keep off").count(), 0);
+    // Its scaling policy still starts it.
+    await voice({ wakeable: true });
+    await p.getByText("Its scaling policy starts it").waitFor();
+    assert.equal(await button("Keep off").count(), 0);
+    await voice({ state: "ready", wakeable: false, stopped_by_hand: false });
+
     // With its only GPU taken, nothing else can deploy.
     await nav("Models");
     await p
@@ -965,6 +996,116 @@ async function main() {
       async () => (await p.locator(".figures .spark path").count()) === 4,
       "The figures have no lines",
     );
+    // SGLang: what each machine has, and a button that updates it from here. A machine
+    // that doesn’t say runs an older MindCluster.
+    const sglang = p.getByRole("region", { name: "SGLang", exact: true });
+    assert.equal(await sglang.count(), 0);
+    const engine = (extra) => ({
+      version: "1.0.0",
+      installed: [{ engine: "sglang", version: "1.0.0" }],
+      releases: ["1.0.0", "1.0.1"],
+      update: "1.0.1",
+      unsupported: null,
+      latest: "1.0.1",
+      published: "2026-12-19",
+      checked_at: Date.now() - 3 * 3600000,
+      job: null,
+      checking: false,
+      ...extra,
+    });
+    const has = (id, value) =>
+      world(`world.peers["${id}"].engine = value`, value);
+    const updated = engine({
+      version: "1.0.1",
+      installed: [
+        { engine: "sglang", version: "1.0.1" },
+        { engine: "sglang", version: "1.0.0" },
+      ],
+      update: null,
+    });
+    const badge = p.getByRole("navigation").getByText("SGLang update");
+    await has(ME, engine());
+    await has(BENCH, engine());
+    await sglang.getByText("checked 3 h ago", { exact: false }).waitFor();
+    await badge.waitFor();
+    const machine = (name) =>
+      sglang.getByRole("row", { name: "SGLang on " + name, exact: true });
+    await machine("aaaa1111").getByText("1.0.1 is available").waitFor();
+    await machine("cccc1111").getByText("Offline", { exact: false }).waitFor();
+    await sglang.scrollIntoViewIfNeeded();
+    await shoot("engine-update");
+    await button("Update SGLang on bbbb1111").click();
+    await machine("bbbb1111")
+      .getByText("Installing 1.0.1, 4 min so far")
+      .waitFor();
+    const request = (await asked("engine", "install")).at(-1);
+    assert.deepEqual([request.node, request.version], [BENCH, "1.0.1"]);
+    assert.equal(await button("Update SGLang on bbbb1111").count(), 0);
+    await has(
+      BENCH,
+      engine({
+        job: { version: "1.0.1", state: "failed", error: "No space left." },
+      }),
+    );
+    await machine("bbbb1111")
+      .getByText("1.0.1 wasn’t installed. No space left.")
+      .waitFor();
+    assert.equal(
+      await button("Update SGLang on bbbb1111").textContent(),
+      "Try again",
+    );
+    // Both at once. One that refuses says why.
+    await world(`world.broken = "This machine is already installing SGLang"`);
+    await button("Update 2 machines").click();
+    await sglang
+      .getByText("aaaa1111: This machine is already installing SGLang")
+      .waitFor();
+    await world(`world.broken = ""`);
+    await button("Update 2 machines").click();
+    await machine("aaaa1111")
+      .getByText("Installing 1.0.1", { exact: false })
+      .waitFor();
+    await until(async () => (await badge.count()) === 0, "The badge stays");
+    // Once a machine has it, new deployments there use it, and a model that runs the
+    // old one can be deployed again with the new one.
+    await world(
+      `world.peers["${ME}"].workers.writer = {
+        ...value, state: "ready", managed: true, runtime: "native", port: 30000,
+        profile: "card", sglang_version: "1.0.0", gpus: [0], active: 0, capacity: 4,
+      }`,
+      { card: { ...cards[0], parts: {} } },
+    );
+    await has(ME, { ...updated, unsupported: "1.0.2", latest: "1.0.2" });
+    await has(BENCH, engine());
+    await machine("aaaa1111")
+      .getByText("The newest this MindCluster")
+      .waitFor();
+    await sglang
+      .getByText("SGLang 1.0.2 was released on 19 Dec 2026", { exact: false })
+      .waitFor();
+    await shoot("engine-behind");
+    await button("Deploy writer with SGLang 1.0.1").click();
+    await p.getByText("SGLang 1.0.1, port 30000").waitFor();
+    // Elsewhere, Deploy starts with the version that machine has, and says when it
+    // would install another first.
+    await nav("Models");
+    await tile("Finder").click();
+    await deploy.click();
+    await says("Fits on bbbb1111, GPU 0");
+    await p.locator("summary", { hasText: "More settings" }).click();
+    const release = p.getByLabel("SGLang version");
+    assert.equal(await release.inputValue(), "1.0.0");
+    await release.fill("1.0.1");
+    await p
+      .getByText("bbbb1111 will install it first", { exact: false })
+      .waitFor();
+    await world(
+      `for (const n of Object.values(world.peers)) {
+        delete n.workers.writer;
+        delete n.engine;
+      }`,
+    );
+    await nav("Cluster");
     await button("Deploy a model to GPU 0 on bbbb1111").click();
     await p.getByText("Pick a model to deploy on bbbb1111, GPU 0.").waitFor();
     await p.locator(".tile", { hasText: "Finder" }).hover();

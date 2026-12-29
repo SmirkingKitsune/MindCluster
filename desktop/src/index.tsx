@@ -121,6 +121,9 @@ function App() {
       .filter((w) => w.state === "failed")
       .map((w) => w.group_id ?? w.node + "/" + w.id),
   ).size;
+  const outdated = online.some(
+    (p) => p.engine?.update && p.engine.job?.state !== "installing",
+  );
   const up = link === "up" && status;
 
   // Who this desktop belongs to. Until there are users, no one in particular.
@@ -180,6 +183,9 @@ function App() {
                   {name}
                   {name === "Models" && up && failed > 0 && (
                     <span className="label bad push">{failed} failed</span>
+                  )}
+                  {name === "Cluster" && up && outdated && (
+                    <span className="label muted push">SGLang update</span>
                   )}
                 </button>
               );

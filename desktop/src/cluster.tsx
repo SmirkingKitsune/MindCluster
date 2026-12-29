@@ -11,6 +11,7 @@ import {
   list,
   plural,
   called,
+  engineOf,
   shown,
   sum,
   word,
@@ -22,6 +23,7 @@ import {
 import { Spark, useHistory, type Sample } from "./charts";
 import { KINDS, kindOf } from "./flow-model";
 import type { Catalog } from "./lifecycle";
+import { Engines } from "./engine";
 import { Meter, holding } from "./memory-bar";
 import { NodeMap, barWidth, chip } from "./nodemap";
 import { Button, Setup, State } from "./ui";
@@ -390,6 +392,7 @@ export function Cluster(app: App) {
           </div>
         ))}
       </dl>
+      <Engines {...app} />
       {peers.some((p) => p.metrics) && (
         <section className="folds" aria-label="Machine details">
           {peers.map((p) => (
@@ -445,7 +448,7 @@ function FirstRun({ run, go, peers, status }: App) {
       revision: "main",
       runtime: "native",
       install: "auto",
-      sglang_version: "1.0.0",
+      sglang_version: engineOf(peers),
     });
     wait(false);
   }

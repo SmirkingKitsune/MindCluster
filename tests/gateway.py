@@ -233,7 +233,7 @@ wait(
 )
 wait(
     lambda: (
-        {m["id"] for m in ingress.call("/v1/models")["data"]}
+        ingress.serving()
         >= {
             "vectors",
             "vision",

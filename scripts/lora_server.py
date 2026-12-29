@@ -1,9 +1,10 @@
 """Entry point for native SGLang workers with LoRA cards.
 
-SGLang 1.0.0's Responses API accepts model:adapter but serves the base model.
-This adds the adapter to each request. It patches private SGLang code, so it
-first checks that the code has the shape the patch was written for, and stops
-the worker otherwise, rather than serve the base model under an adapter's name.
+The Responses API of SGLang 1.0.0 and 1.0.1 accepts model:adapter but serves
+the base model. This adds the adapter to each request. It patches private SGLang
+code, so it first checks that the code has the shape the patch was written for,
+and stops the worker otherwise, rather than serve the base model under an
+adapter's name.
 """
 
 import importlib.metadata
@@ -27,7 +28,7 @@ def check_responses(serving):
         source = inspect.getsource(serving.create_responses)
     except (AttributeError, OSError, TypeError):
         return "the source of create_responses can't be read"
-    # Every Responses request must reach the patched method, as in 1.0.0.
+    # Every Responses request must reach the patched method, as in 1.0.0 and 1.0.1.
     if (
         "self._generate_with_builtin_tools(" not in source
         or "generate_request(" in source
@@ -48,7 +49,7 @@ def bind_response_adapter(serving):
     if problem:
         raise RuntimeError(
             f"{release()} can't take MindCluster's LoRA fix for the Responses API: "
-            f"{problem}. Deploy LoRA cards with SGLang 1.0.0."
+            f"{problem}. Deploy LoRA cards with SGLang 1.0.0 or 1.0.1."
         )
     generate = serving._generate_with_builtin_tools
 
@@ -61,7 +62,7 @@ def bind_response_adapter(serving):
         raw_request=None,
         **kwargs,
     ):
-        # 1.0.0 parses model:adapter during validation but leaves the selection
+        # SGLang parses model:adapter during validation but leaves the selection
         # out of GenerateReqInput. Set it on this request only, before the
         # tokenizer manager resolves the name and partitions the prefix cache.
         # Keep an adapter SGLang chose itself, as a release that fixes this would.

@@ -3,6 +3,7 @@
 import base64
 import contextlib
 import ctypes
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -21,7 +22,11 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+# The release a machine deploys with until a newer one from RELEASES is installed there.
 VERSION = "1.0.0"
+# SGLang-Omni has releases of its own. The daemon deploys voice, music and omni models
+# with this one.
+OMNI_VERSION = "0.3.0"
 UV_VERSION = "0.13.15"
 # The SHA-256 of that release's wheel on PyPI for each processor, for a Python without pip.
 UV_WHEELS = {
@@ -29,11 +34,37 @@ UV_WHEELS = {
     "x86_64": "58264a947daa2a6da71cd7d63542c0cb3369e70aec905fa13d936d7c67c93b28",
 }
 REPOSITORY = "https://github.com/sgl-project/sglang.git"
-RELEASES = {"1.0.0": "168f85b3a1d85935da845cef2dd7fdd777329db1"}
+# The releases whose install this version knows, with the commit of each one's tag. A
+# release can need rules of its own, as 1.0.1 does (see TORCH), so a machine is offered
+# only these. A deployment can still name another.
+RELEASES = {
+    "1.0.0": "168f85b3a1d85935da845cef2dd7fdd777329db1",
+    "1.0.1": "48602b700b00aab999a28a1925c8012bec4c604a",
+}
 # Each SGLang release resolves its dependencies against the package index as it stood
 # at this time, so peers that install it at different times get the same versions.
 # 1.0.0's is the time of the install that ran its GPT-OSS validation.
-RESOLVED = {"1.0.0": "2026-12-16T07:31:37Z"}
+RESOLVED = {"1.0.0": "2026-12-16T07:31:37Z", "1.0.1": "2026-12-28T00:00:00Z"}
+# Releases whose kernels are built for another CUDA version than PyPI's PyTorch. SGLang
+# 1.0.1's need CUDA 13.4, and PyPI's PyTorch 2.15.0 is the CUDA 13.2 build. These
+# packages, at the versions the release pins, come from PyTorch's own index. Everything
+# else still comes from PyPI: uv takes a package from the first index that has it, and
+# PyTorch's also holds old copies of others, such as packaging.
+TORCH = {
+    "1.0.1": {
+        "cuda": "13.4",
+        "index": "https://download.pytorch.org/whl/cu134",
+        "packages": {
+            "torch": "2.15.0",
+            "torchaudio": "2.11.1",
+            "torchvision": "0.29.2",
+        },
+    }
+}
+# Releases that load FlashInfer's MoE kernel for the GB10, which takes long to compile.
+MOE_KERNEL = {"1.0.0", "1.0.1"}
+# Releases that fuse an adapter's attention weights. See check_lora_layout().
+LORA_FUSED = {"1.0.0", "1.0.1"}
 # Exact package sets, named variant-version-arch-cudaMAJOR.txt, for the releases and
 # platforms that were validated.
 LOCKS = Path(__file__).resolve().parent / "locks"
@@ -283,7 +314,19 @@ def source_tree(path, version, env):
     return commit
 
 
+def base_release(version):
+    """The release a post release belongs to, which shares its rules."""
+    return version.split(".post")[0]
+
+
+def torch_build(version, variant="sglang"):
+    """Where this release's PyTorch comes from, or None for PyPI."""
+    # Omni versions number sglang-omni instead.
+    return None if variant == "omni" else TORCH.get(base_release(version))
+
+
 def probe(root, version, env, variant="sglang"):
+    build = torch_build(version, variant)
     program = """
 import importlib.metadata as md, torch, sys, pathlib, sysconfig
 if sys.argv[3] == "omni":
@@ -296,6 +339,7 @@ else:
 package = "sglang-omni" if sys.argv[3] == "omni" else "sglang"
 assert md.version(package).split('+')[0] == sys.argv[1], 'Unexpected runtime version'
 assert (pathlib.Path(sysconfig.get_path('include'))/'Python.h').exists(), 'Missing Python headers'
+assert not sys.argv[4] or torch.version.cuda == sys.argv[4], f'PyTorch is built for CUDA {torch.version.cuda}, and this SGLang needs {sys.argv[4]}'
 assert torch.cuda.is_available(), 'PyTorch cannot access CUDA'
 assert torch.cuda.device_count() == int(sys.argv[2]), 'Unexpected number of visible GPUs'
 """
@@ -308,6 +352,7 @@ assert torch.cuda.device_count() == int(sys.argv[2]), 'Unexpected number of visi
             version,
             str(len(env["CUDA_VISIBLE_DEVICES"].split(","))),
             variant,
+            build["cuda"] if build else "",
         ],
         env,
         "Runtime validation",
@@ -316,8 +361,8 @@ assert torch.cuda.device_count() == int(sys.argv[2]), 'Unexpected number of visi
 
 
 def policy(version, variant, cuda):
-    """The lock, index time, left-out packages and extras of an install of this
-    release on this host."""
+    """The lock, index time, PyTorch index, left-out packages and extras of an install
+    of this release on this host."""
     name = f"{variant}-{version}-{platform.machine()}-cuda{cuda.split('.')[0]}"
     path = LOCKS / (name + ".txt")
     lock = digest = None
@@ -327,10 +372,12 @@ def policy(version, variant, cuda):
         lock, digest = name, hashlib.sha256(path.read_bytes()).hexdigest()
     # RESOLVED is keyed by SGLang release. Omni versions number sglang-omni instead.
     resolved = None if variant == "omni" else RESOLVED.get(version)
+    build = torch_build(version, variant)
     return {
         "lock": lock,
         "lock_sha256": digest,
         "resolved_before": resolved,
+        "torch_index": build and build["index"],
         "left_out": left_out(variant),
         "extras": sorted(EXTRAS.get(variant, {})) or None,
     }
@@ -368,6 +415,25 @@ def check_lock(frozen, lock):
         )
 
 
+def requirement(root, package, version, build):
+    """What to ask uv for: the package itself, or a project that also says which of its
+    packages come from PyTorch's index. uv has no option for that."""
+    if not build:
+        return [f"{package}=={version}"]
+    listed = [f"{package}=={version}"]
+    listed += [f"{name}=={pinned}" for name, pinned in build["packages"].items()]
+    project = root / "engine/pyproject.toml"
+    project.parent.mkdir(exist_ok=True)
+    project.write_text(
+        '[project]\nname = "mindcluster-engine"\nversion = "0"\n'
+        f'requires-python = ">=3.12"\ndependencies = {json.dumps(listed)}\n\n'
+        '[[tool.uv.index]]\nname = "pytorch"\n'
+        f"url = {json.dumps(build['index'])}\nexplicit = true\n\n[tool.uv.sources]\n"
+        + "".join(f'{name} = {{ index = "pytorch" }}\n' for name in build["packages"])
+    )
+    return ["--requirements", project]
+
+
 def install(
     base,
     root,
@@ -401,7 +467,8 @@ def install(
     commit = None
     if variant != "sglang":
         package = "sglang-omni" if variant == "omni" else "sglang[diffusion]"
-        run(pip + [package + "==" + version], env, package + " installation")
+        wanted = requirement(root, package, version, torch_build(version, variant))
+        run(pip + wanted, env, package + " installation")
         if extras:
             installed = pins(run(freeze, env, "Dependency inventory"))
             held = root / "held.txt"
@@ -421,11 +488,14 @@ def install(
             )
     elif method == "wheel":
         run(
-            pip + ["--only-binary", "sglang", "sglang==" + version],
+            pip
+            + ["--only-binary", "sglang"]
+            + requirement(root, "sglang", version, torch_build(version)),
             env,
             "SGLang wheel installation",
         )
     else:
+        # The project itself names the index its PyTorch comes from.
         checkout = root / "source"
         commit = source_tree(checkout, version, env)
         run(pip + [checkout / "python"], env, "SGLang source build", 7200)
@@ -440,6 +510,15 @@ def install(
         "commit": commit,
         "packages_sha256": hashlib.sha256(frozen.encode()).hexdigest(),
     }
+
+
+@contextlib.contextmanager
+def alone(family):
+    """Waits for another install of the same release, which this one can then use: a
+    deployment can start while the machine's SGLang is being updated."""
+    with (family / "install.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def prepare(base, spec):
@@ -462,13 +541,19 @@ def prepare(base, spec):
         family = family / variant
         mode = "wheel"
     family.mkdir(parents=True, exist_ok=True)
+    with alone(family):
+        return prepared(base, family, version, variant, mode, env, cuda)
+
+
+def prepared(base, family, version, variant, mode, env, cuda):
+    """An environment ready for this release, installed now unless there is one."""
     methods = ("wheel", "source") if mode == "auto" else (mode,)
     rules = policy(version, variant, cuda)
     # Do not rename a virtual environment. Its generated entry points use absolute paths.
     # Publish a ready marker only after the probe succeeds. Reuse only an environment
-    # installed with the same lock, index time, left-out packages and extras, so a peer
-    # that installed before them, or under other ones, matches the others after its
-    # next deployment.
+    # installed with the same lock, index time, PyTorch index, left-out packages and
+    # extras, so a peer that installed before them, or under other ones, matches the
+    # others after its next deployment.
     for method in methods:
         for marker in sorted(family.glob(method + "-*/ready.json"), reverse=True):
             try:
@@ -546,7 +631,7 @@ def prepare_kernels(base, spec, experts=False):
     if (
         not (experts or spec["profile"] == "gpt-oss")
         or info["arch"] != "aarch64"
-        or info["version"] != "1.0.0"
+        or base_release(info["version"]) not in MOE_KERNEL
     ):
         return
     root = (base / info["path"]).resolve()
@@ -830,19 +915,20 @@ LORA_ATTENTION = {"q_proj", "k_proj", "v_proj"}
 
 
 def check_lora_layout(key, config, version):
-    """Refuse an adapter SGLang 1.0.0 can't serve, from its adapter_config.json."""
-    # Post releases of 1.0.0 get the same limits: refusing an adapter one could
-    # serve is safer than serving one wrongly.
-    if version.split(".post")[0] != "1.0.0":
+    """Refuse an adapter this SGLang can't serve, from its adapter_config.json."""
+    # Post releases get the same limits: refusing an adapter one could serve is safer
+    # than serving one wrongly.
+    release = base_release(version)
+    if release not in LORA_FUSED:
         return
     name = "Adapter " + key
     if config.get("use_dora"):
-        raise ValueError(f"{name} uses DoRA, which SGLang 1.0.0 can’t serve.")
+        raise ValueError(f"{name} uses DoRA, which SGLang {release} can’t serve.")
     saved = config.get("modules_to_save")
     if saved:
         listed = ", ".join(map(str, saved)) if isinstance(saved, list) else saved
         raise ValueError(
-            f"{name} saves full copies of {listed}. SGLang 1.0.0 loads only LoRA "
+            f"{name} saves full copies of {listed}. SGLang {release} loads only LoRA "
             "weights, so it would serve the adapter without them."
         )
     modules = config.get("target_modules")
@@ -851,9 +937,9 @@ def check_lora_layout(key, config, version):
     if not isinstance(modules, list) or not all(isinstance(m, str) for m in modules):
         raise ValueError(
             f"{name} must name its target modules in a list, or use all-linear. "
-            "SGLang 1.0.0 can’t read a pattern."
+            f"SGLang {release} can’t read a pattern."
         )
-    # For every model, 1.0.0 fuses q_proj, k_proj and v_proj adapter weights into
+    # For every model, SGLang fuses q_proj, k_proj and v_proj adapter weights into
     # one layer, starting from q_proj and requiring v_proj (k_proj may be zero).
     # Without v_proj, loading fails. Without q_proj, the adapter loads, then the
     # first request that uses it stops the worker.
@@ -861,7 +947,7 @@ def check_lora_layout(key, config, version):
     if targets & LORA_ATTENTION and not {"q_proj", "v_proj"} <= targets:
         found = ", ".join(sorted(targets & LORA_ATTENTION))
         raise ValueError(
-            f"{name} targets {found}. SGLang 1.0.0 fuses an adapter’s attention "
+            f"{name} targets {found}. SGLang {release} fuses an adapter’s attention "
             "projections and needs both q_proj and v_proj."
         )
 

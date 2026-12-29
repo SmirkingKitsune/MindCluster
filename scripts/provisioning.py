@@ -706,6 +706,23 @@ def architecture(config):
     return names[0] if isinstance(names, list) and names else ""
 
 
+# Rerankers that read a query and a document as one pair, in both directions. SGLang
+# serves them only without its prefix cache and with whole prompts at a time: it stops
+# at the first pair that continues a cached one, as the second document of a request does.
+CROSS_ENCODERS = {
+    "BertForSequenceClassification",
+    "XLMRobertaForSequenceClassification",
+}
+CROSS_ENCODER_ARGS = [
+    "--is-embedding",
+    "--disable-radix-cache",
+    "--chunked-prefill-size",
+    "-1",
+    "--attention-backend",
+    "triton",
+]
+
+
 def request_tokens(family, config):
     """The most cache one request takes in this model's engine, or 0 if the engine sets
     its own request limit."""

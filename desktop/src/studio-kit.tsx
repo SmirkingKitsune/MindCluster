@@ -198,7 +198,7 @@ export function ModelPicker({
           <option key={m.id} value={m.id}>
             {m.id}
             {m.availability === "sleeping"
-              ? " (asleep, wakes when used)"
+              ? " (loads when used)"
               : m.availability === "loading"
                 ? " (loading)"
                 : ""}

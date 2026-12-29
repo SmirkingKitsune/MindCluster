@@ -33,7 +33,7 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 target = {"id": "target", "url": f"http://127.0.0.1:{server.server_port}"}
 target["card"] = {"adapters": ["lora"]}
 n = Node(extract=False, workers=[target])
-wait(lambda: "target:lora" in {m["id"] for m in n.call("/v1/models")["data"]})
+wait(lambda: "target:lora" in n.serving())
 
 # A path segment may be encoded: JavaScript's encodeURIComponent turns ':' into %3A.
 assert n.call("/v1/models/target%3Alora")["id"] == "target:lora"

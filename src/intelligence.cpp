@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <iostream>
 
 namespace mc {
 namespace {
@@ -18,6 +19,45 @@ const J *worker_at(const J &node, const string &name) {
     const auto &workers = node.at("workers");
     auto found = workers.find(name);
     return found == workers.end() ? nullptr : &*found;
+}
+// The reason can hold paths of that machine, so an application isn't told it.
+string not_loaded(const string &model) {
+    return model + " didn't load. Its page in Models says why.";
+}
+// Says why a model that isn't running can't be loaded for a request. Returns false where
+// the routing that follows has the better answer.
+bool refuse(const Loader::Choice &choice, const J &nodes, const string &model) {
+    if (!choice.known)
+        return false;
+    bool deployed = std::any_of(nodes.begin(), nodes.end(), [&](const J &node) {
+        return node.value("online", false) && worker_at(node, model);
+    });
+    if (!choice.accepted) {
+        require(deployed, "Model does not support this request", "unsupported_model");
+        return false;
+    }
+    if (!choice.loadable) {
+        require(!choice.off, model + " was stopped by hand. Start it in Models to use it again.",
+                "unavailable", 503);
+        require(choice.error.empty(), not_loaded(model), "unavailable", 503);
+        require(deployed, model + " isn't downloaded, or no machine can load it for a request",
+                "model_not_found", 404);
+        return false;
+    }
+    require(choice.error.empty(), not_loaded(model), "unavailable", 503);
+    Error full(503, "no_capacity",
+               choice.used ? "There's no room to load " + model +
+                                 " while other models are in use. Retry the request later."
+               : choice.changing
+                   ? "The machine that has room for " + model +
+                         " is loading or unloading another model. Retry the request shortly."
+               : choice.held
+                   ? "There's no room to load " + model +
+                         ". The models in its place are pinned, or can't be unloaded for a request."
+                   : "There isn't enough free memory to load " + model + ".");
+    if (choice.used || choice.changing)
+        full.retry_after = choice.used ? 30 : 5;
+    throw full;
 }
 int option(const J &q, const string &name, int fallback, int low, int high) {
     auto number = q.value(name, J(fallback));
@@ -98,6 +138,14 @@ void Intelligence::signal() {
 J Intelligence::policy(const string &id) {
     return cluster.state.get("scaling_policies", "", id, false);
 }
+J Intelligence::rules(const J &nodes) {
+    J found = J::object();
+    for (const auto &rule : cluster.state.list("scaling_policies", ""))
+        if (rule.value("enabled", false) &&
+            nodes.value(rule.at("owner").get<string>(), J::object()).value("online", false))
+            found[rule.at("id").get<string>()] = rule;
+    return found;
+}
 bool Intelligence::governed(const J &rule, const string &peer, const J &worker) const {
     if (rule.is_null() || !rule.value("enabled", false) ||
         Runtime::replica_key(worker) != rule.at("replica_key").get_ref<const string &>())
@@ -126,18 +174,29 @@ void Intelligence::request(const string &model, bool pressure) {
         row.windows.erase(row.windows.begin());
 }
 void Intelligence::warm(const string &model) {
-    auto rule = policy(model);
-    if (rule.is_null() || !rule.value("enabled", false))
-        return;
-    std::lock_guard lock(mu);
-    if (demand.size() < 128 || demand.contains(model)) {
-        auto &row = demand[model];
-        auto at = now();
-        if (row.warm_until <= at) {
-            pending = true;
-            wake.notify_one();
+    if (auto rule = policy(model); !rule.is_null() && rule.value("enabled", false)) {
+        std::lock_guard lock(mu);
+        if (demand.size() < 128 || demand.contains(model)) {
+            auto &row = demand[model];
+            auto at = now();
+            if (row.warm_until <= at) {
+                pending = true;
+                wake.notify_one();
+            }
+            row.warm_until = at + 10000;
         }
-        row.warm_until = at + 10000;
+    }
+    auto nodes = cluster.members();
+    for (const auto &peer : nodes)
+        if (auto worker = worker_at(peer, model);
+            worker && peer.value("online", false) && worker->at("state") == "ready")
+            return;
+    try {
+        string node;
+        begin(
+            nodes, model, [](const J &worker) { return worker.value("chat_capable", true); }, node);
+    } catch (const Error &) {
+        // The work stays due, and asks again.
     }
 }
 J Intelligence::summary() {
@@ -167,6 +226,51 @@ J Intelligence::summary() {
     return {{"demand", view}, {"decisions", decisions}, {"supported", true}};
 }
 
+bool Intelligence::begin(const J &nodes, const string &model,
+                         const std::function<bool(const J &)> &compatible, string &node) {
+    auto policies = rules(nodes);
+    if (policies.contains(model)) {
+        // The controller starts a replica only where there is room already.
+        const auto &rule = policies.at(model);
+        bool can_load = false;
+        for (const auto &[id, peer] : nodes.items())
+            if (auto w = worker_at(peer, model);
+                w && peer.value("online", false) && governed(rule, id, *w) && compatible(*w) &&
+                (w->at("state") == "updating" || w->at("state") == "starting" ||
+                 (w->at("state") == "stopped" && headroom(nodes, rule, peer, *w) >= 0)))
+                can_load = true;
+        if (can_load) {
+            if (rule.at("owner") == c.id.c_str())
+                signal();
+            return true;
+        }
+    }
+    auto choice = Loader::choose(nodes, model, compatible, policies);
+    if (choice.loading)
+        return true;
+    if (choice.node.empty())
+        return refuse(choice, nodes, model);
+    try {
+        if (choice.node == c.id)
+            cluster.loader.load({{"id", model}});
+        else {
+            auto peer = cluster.client(choice.node);
+            peer.timeout = 2500;
+            peer.call("/load", {{"id", model}});
+        }
+    } catch (const Error &e) {
+        // Usually something else changed there since its last heartbeat.
+        if (e.code != "busy")
+            std::cerr << cluster.called(choice.node) << " can't load " << model << ": " << e.what()
+                      << "\n";
+        Error busy(503, "no_capacity",
+                   "The machine chosen for " + model + " is busy. Retry the request shortly.");
+        busy.retry_after = 5;
+        throw busy;
+    }
+    node = choice.node;
+    return true;
+}
 bool Intelligence::load_on_demand(J &nodes, const string &model,
                                   const std::function<bool(const J &)> &compatible) {
     auto ready = [&](const J &members) {
@@ -177,24 +281,21 @@ bool Intelligence::load_on_demand(J &nodes, const string &model,
                 return true;
         return false;
     };
+    // When the last load for a request failed, by the clock of the machine it failed on.
+    auto failures = [&] {
+        J found = J::object();
+        for (const auto &[id, peer] : nodes.items()) {
+            auto errors = peer.value("loader", J::object()).value("errors", J::object());
+            found[id] = errors.value(model, J::object()).value("at", int64_t(0));
+        }
+        return found;
+    };
     if (ready(nodes))
         return false;
-    auto rule = policy(model);
-    if (rule.is_null() || !rule.value("enabled", false) ||
-        !nodes.contains(rule.at("owner").get<string>()) ||
-        !nodes.at(rule.at("owner").get<string>()).value("online", false))
+    string node;
+    auto before = failures();
+    if (!begin(nodes, model, compatible, node))
         return false;
-    bool can_load = false;
-    for (const auto &[id, peer] : nodes.items())
-        if (auto w = worker_at(peer, model);
-            w && peer.value("online", false) && governed(rule, id, *w) && compatible(*w) &&
-            (w->at("state") == "updating" || w->at("state") == "starting" ||
-             (w->at("state") == "stopped" && headroom(nodes, rule, peer, *w) >= 0)))
-            can_load = true;
-    if (!can_load)
-        return false;
-    if (rule.at("owner") == c.id.c_str())
-        signal();
     // Keep HTTP slots available when a cold GPU worker takes minutes to load.
     auto until = std::chrono::steady_clock::now() + 3s;
     do {
@@ -204,8 +305,12 @@ bool Intelligence::load_on_demand(J &nodes, const string &model,
         nodes = cluster.members();
         if (ready(nodes))
             return true;
+        require(node.empty() || failures().value(node, J()) == before.value(node, J()),
+                not_loaded(model), "unavailable", 503);
     } while (std::chrono::steady_clock::now() < until);
-    throw Error(503, "model_loading", "A replica is loading. Retry the request shortly.");
+    Error loading(503, "model_loading", model + " is loading. Retry the request shortly.");
+    loading.retry_after = 5;
+    throw loading;
 }
 
 void Intelligence::capture(const J &node) {
