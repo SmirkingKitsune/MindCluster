@@ -147,6 +147,19 @@ async function main() {
       assert(i < 100, "The daemon didn't start");
       await sleep(100);
     }
+    // Models are listed while the daemon still checks them, marked as loading.
+    const key = fs.readFileSync(path.join(home, "app.key"), "utf8").trim();
+    const models = ["narrator", "orator", "replica", "composer", "listener"];
+    for (let i = 0; ; i++) {
+      const reply = await fetch(
+        `http://127.0.0.1:${port}/v1/models?lifecycle[]=active`,
+        { headers: { Authorization: "Bearer " + key } },
+      );
+      const ready = (await reply.json()).data.map((m) => m.id);
+      if (models.every((id) => ready.includes(id))) break;
+      assert(i < 300, "The models didn't get ready");
+      await sleep(100);
+    }
     const flags = [
       ...(process.env.MC_HEADLESS ? ["--ozone-platform=headless"] : []),
       // A fake microphone and camera. Chromium's fake prompt would skip the

@@ -213,8 +213,14 @@ async function main() {
       pick("User for " + name)
         .locator("option:checked")
         .innerText();
-    assert.equal(await chosen("Editor"), "Sam");
-    assert.equal(await chosen("Desktop on studio"), "Robin");
+    // The menus show a change once the page has read it back from the daemon.
+    const belongs = (name, user) =>
+      until(
+        async () => (await chosen(name)) === user,
+        `The user for ${name} isn’t shown as ${user}`,
+      );
+    await belongs("Editor", "Sam");
+    await belongs("Desktop on studio", "Robin");
     // The other machine has a chat of its own, which Robin's would hide.
     await until(
       async () =>
@@ -231,7 +237,7 @@ async function main() {
       async () => (await attic.admin("history"))[0]?.id === saved.id,
       "The other machine didn’t show Robin’s chats",
     );
-    assert.equal(await chosen("Desktop on attic"), "Robin");
+    await belongs("Desktop on attic", "Robin");
     await shot("settings");
 
     // --- Switching users switches chats, memory and agents
@@ -278,7 +284,7 @@ async function main() {
       exact: false,
     });
     await banner.waitFor();
-    assert.equal(await chosen("Editor"), "Deleted user");
+    await belongs("Editor", "Deleted user");
     await open("Agents");
     assert(await button("New agent").isDisabled());
     await shot("choose-user");
