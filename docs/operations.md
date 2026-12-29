@@ -279,6 +279,19 @@ Submission queues a job. Watch `peers[peer_id].workers[alias].state` and the wor
 - Stopping or restarting the daemon ends a deployment in progress, including its downloads, installs and builds, and the worker reports why. Deploy again to continue. Downloaded weights are kept, and a partial file resumes. A download that drops mid-file resumes automatically while each attempt makes progress.
 - To upgrade the daemon, stop it, snapshot the entire data directory, replace the binaries and helper files together, and restart. `mindcluster update` replaces them together (see [Updates](#updates)). Restore the snapshot only with the corresponding daemon build. Do not run duplicate instances of an identity.
 
+### Copy weights between machines
+
+When a machine downloads or deploys a model it doesn't have, it first asks the other online machines of the cluster. If one has the same files at the same commit, they're copied from it when that is faster than Hugging Face:
+
+- Machines share the addresses and link speeds of their network ports. A machine tries the networks both are on, fastest port first, such as a ConnectX cable before the LAN, and the address they were paired at last. So a cluster paired over a VPN still copies over the cable.
+- A port's speed is only a limit. A 10 Gb/s port may sit behind a 2.5 Gb/s switch. For 64 MiB or more, each link that could be the fastest is timed for about two seconds, and so is Hugging Face, unless the link is already about as fast as the port that leads to the internet. What arrives meanwhile is kept. Hugging Face is used when it's at least a quarter faster. Less than 64 MiB is copied over a shared network without timing, or downloaded.
+- Four files are copied at once, and each is checked against Hugging Face's own hash. A damaged file is downloaded again from Hugging Face. If the other machine goes away, the next link or Hugging Face carries on from the same byte.
+- Copies use the peer port and its authentication. `peer_bind` has to include the faster network: `0.0.0.0` does, and one address allows only that one. A firewall must let `peer_port` through there.
+
+The file list and hashes still come from Hugging Face, so a machine needs to reach it, and a gated model needs a token on each machine. If no machine has all of a checkpoint yet, each one downloads it. A GGUF that was joined from several files is always downloaded. Every machine involved needs MindCluster 0.6.2 or later.
+
+The Models page and the deployment say which machine the files come from.
+
 ### Splitting a model across machines
 
 A model too big for one machine can run on two or more, each holding an equal share. In Deploy, turn on **Split the model across** under the map. When no single machine will do, Deploy turns it on by itself. Splitting is experimental and has these limits:
@@ -286,7 +299,7 @@ A model too big for one machine can run on two or more, each holding an equal sh
 - The machines need the same architecture and kind of GPU, and each uses the same GPU numbers, all of them free. They also need a private network between them that lets every port through, because SGLang's own traffic runs outside MindCluster's authenticated connection. That traffic stays on the network of the meeting address, and tensors use RDMA between the machines where NCCL finds it.
 - Every machine needs a MindCluster version that starts split models together (0.5.1 or later). Update any that Deploy names.
 - Voice, music, speech recognition, omni, image and video models run on one machine. Other library models and the built-in ones can be split.
-- Each machine downloads its own copy of the whole model. The model, its tokenizer, draft and adapters all use exact commits. Deploy pins them for you. For a built-in model, enter the commit under **More settings**.
+- Each machine gets its own copy of the whole model, from another machine that has it or from Hugging Face, [whichever is faster](#copy-weights-between-machines). The model, its tokenizer, draft and adapters all use exact commits. Deploy pins them for you. For a built-in model, enter the commit under **More settings**.
 
 The figures in Deploy are for one machine, the one with the least room.
 

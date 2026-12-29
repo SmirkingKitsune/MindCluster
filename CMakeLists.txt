@@ -43,7 +43,7 @@ target_compile_definitions(mindclusterd PRIVATE MC_VERSION="${PROJECT_VERSION}")
 # Keep build-tree helpers beside the daemon without embedding the checkout path.
 set(runtime_files
   scripts/cards.py scripts/diagnostics.py scripts/downloads.py scripts/engine.py scripts/gguf_join.py scripts/layouts.py scripts/lora_server.py
-  scripts/native.py scripts/provisioning.py scripts/serve.py scripts/update.py scripts/worker.py
+  scripts/native.py scripts/peers.py scripts/provisioning.py scripts/serve.py scripts/update.py scripts/worker.py
   scripts/locks/sglang-1.0.0-aarch64-cuda13.txt
   profiles/benchmarks.json profiles/cards.json profiles/models.json)
 foreach(resource IN LISTS runtime_files)
@@ -74,7 +74,7 @@ if(BUILD_TESTING)
   add_executable(loading_test tests/loading.cpp)
   target_link_libraries(loading_test PRIVATE cluster)
   add_test(NAME loading_rules COMMAND loading_test)
-  foreach(suite learning api managed extraction cluster intelligence loading runtime provision model_cards layouts gateway agents attachments chat_tools sdk upstream groups transfer transfer_stream lifetime jobs redeploy worker_keys responses_model key_limits url_decoding metadata_limits user_ids users machine_names messages memory_relearn monitor_helper job_files helper_sockets keep_alive local_routing request_threads resilience replication membership chains handoff worker_scope server_processes update engine gpu)
+  foreach(suite learning api managed extraction cluster intelligence loading runtime provision model_cards layouts gateway agents attachments chat_tools sdk upstream groups transfer transfer_stream lifetime jobs redeploy lending worker_keys responses_model key_limits url_decoding metadata_limits user_ids users machine_names messages memory_relearn monitor_helper job_files helper_sockets keep_alive local_routing request_threads resilience replication membership chains handoff worker_scope server_processes update engine gpu)
     add_test(NAME ${suite} COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/${suite}.py $<TARGET_FILE:mindclusterd>)
     set_tests_properties(${suite} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endforeach()

@@ -25,6 +25,7 @@ import engine
 import gguf_join
 import layouts
 import native
+import peers
 import provisioning
 
 PROFILES = json.loads(
@@ -91,7 +92,7 @@ def gpu_topology(output, gpus):
 
 
 # Host details that rarely change. The monitor copies them from its last full sample.
-STEADY = ("arch", "docker", "rdma", "rdma_ports", "native")
+STEADY = ("arch", "docker", "rdma", "rdma_ports", "networks", "native")
 # GPU details that only change with the hardware.
 WIRING = ("links", "cpu_affinity", "numa_node")
 
@@ -213,6 +214,7 @@ def steady(stats):
         stats["rdma"] = bool(stats["rdma_ports"])
     except OSError:
         pass
+    stats["networks"] = peers.networks()
     stats["native"] = {
         "uv_on_path": bool(shutil.which("uv")),
         "source_tools_missing": [
@@ -365,7 +367,67 @@ def verify(folder):
     return manifest
 
 
-def fetch(source, tmp, size, headers, name, tries=3, check=None):
+def hub_curl(source, tmp):
+    # curl reads the token from stdin, so it never appears in process listings.
+    return [
+        "curl",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--proto",
+        "=https",
+        "--retry",
+        "4",
+        "--continue-at",
+        "-",
+        "--output",
+        str(tmp),
+        "--header",
+        "@-",
+        source,
+    ]
+
+
+def header_lines(headers):
+    return "".join(f"{k}: {v}\n" for k, v in headers.items())
+
+
+class Hub:
+    """Hugging Face as a source of a checkpoint's files. See peers.Lending."""
+
+    def __init__(self, repo, revision, managed):
+        self.at = f"https://huggingface.co/{repo}/resolve/{revision}/"
+        self.headers = cards.headers()
+        # Whether someone can resume this download by itself.
+        self.managed = managed
+
+    def has(self, item):
+        return True
+
+    def ended(self, process, item):
+        """fetch() gives the reason when a download fails."""
+
+    def start(self, item, tmp):
+        process = subprocess.Popen(
+            hub_curl(self.at + item["rfilename"], tmp),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with contextlib.suppress(BrokenPipeError):
+            process.stdin.write(header_lines(self.headers).encode())
+        with contextlib.suppress(BrokenPipeError):
+            process.stdin.close()
+        return process
+
+    def fetch(self, item, tmp, check=None):
+        name = item["rfilename"]
+        options = {"check": check, "managed": self.managed} if check else {}
+        fetch(self.at + name, tmp, item["size"], self.headers, name, **options)
+
+
+def fetch(source, tmp, size, headers, name, tries=3, check=None, managed=True):
     """Download to tmp, resuming after dropped connections.
 
     curl retries timeouts and some HTTP errors itself, but not a connection that
@@ -385,27 +447,9 @@ def fetch(source, tmp, size, headers, name, tries=3, check=None):
             before = 0
         if before == size:
             return
-        # curl reads the token from stdin, so it never appears in process listings.
-        params = [
-            "curl",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--retry",
-            "4",
-            "--continue-at",
-            "-",
-            "--output",
-            str(tmp),
-            "--header",
-            "@-",
-            source,
-        ]
+        params = hub_curl(source, tmp)
         try:
-            header = "".join(f"{k}: {v}\n" for k, v in headers.items())
+            header = header_lines(headers)
             if not check:
                 subprocess.run(
                     params, input=header, text=True, check=True, capture_output=True
@@ -443,7 +487,7 @@ def fetch(source, tmp, size, headers, name, tries=3, check=None):
             if stalled >= tries:
                 lines = (exc.stderr or "").strip().splitlines()
                 detail = re.sub(r"https?://\S+", "[url]", lines[-1] if lines else "")
-                retry = "Resume" if check else "Deploy again"
+                retry = "Resume" if check and managed else "Deploy again"
                 raise RuntimeError(
                     f"Downloading {name} failed: {detail or f'curl exited with {exc.returncode}'}. "
                     f"{retry} to continue from where it stopped."
@@ -490,21 +534,26 @@ def snapshot(
         rev = inspected["revision"]
         cards.check(rev == revision, "Checkpoint revision changed after inspection")
         items = list(inspected["files"].values())
-    headers = cards.headers()
+    hub = Hub(repo, rev, bool(check))
     manifest = {"repo": repo, "revision": rev, "files": {}}
     marker = folder / "revision"
     if marker.exists() and marker.read_text() != rev:
         folder.rename(folder.with_name(folder.name + "-partial-" + str(time.time_ns())))
     folder.mkdir(parents=True, exist_ok=True)
     marker.write_text(rev)
+
     # The desktop app compares the weights that have arrived with this size.
-    native.write_record(
-        folder / "download.json", {"bytes": sum(item["size"] for item in items)}
-    )
+    size = {"bytes": sum(item["size"] for item in items)}
+
+    def note(machine=None):
+        origin = {"from": machine} if machine else {}
+        native.write_record(folder / "download.json", size | origin)
+
+    note()
     weights = folder / "weights"
     # A split GGUF is joined into one file once its files are verified, and they
     # are removed. A record of the join lets a resumed download skip them.
-    joined = None
+    joined = done = None
     if gguf and cards.gguf_split(gguf):
         joined = weights / safe_name(cards.gguf_joined(gguf))
         record = folder / "joined.json"
@@ -516,42 +565,68 @@ def snapshot(
             and joined.stat().st_size == done["size"]
         ):
             done = None
+    items = [i for i in items if not (done and i["rfilename"] in done["files"])]
+
+    def place(item):
+        return weights / safe_name(item["rfilename"])
+
+    def partial(item):
+        return place(item).with_suffix(place(item).suffix + ".part")
+
+    def arrived(item):
+        path = place(item)
+        return path.exists() and path.stat().st_size == item["size"]
+
     for item in items:
-        name = item["rfilename"]
-        if check:
-            check()
-        if joined and done and name in done["files"]:
-            continue
-        path = weights / safe_name(name)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".part")
-        expected = item.get("lfs", {}).get("sha256")
-        if not path.exists() or path.stat().st_size != item["size"]:
-            source = f"https://huggingface.co/{repo}/resolve/{rev}/{name}"
-            fetch(
-                source,
-                tmp,
-                item["size"],
-                headers,
-                name,
-                **({"check": check} if check else {}),
-            )
-            tmp.replace(path)
-        h = digest(path)
-        if expected:
-            valid = expected == h
-        else:
-            # Git tracks small files by the SHA-1 of a length-prefixed blob.
-            valid = (
-                hashlib.sha1(
-                    f"blob {path.stat().st_size}\0".encode() + path.read_bytes()
-                ).hexdigest()
-                == item["blobId"]
-            )
-        if not valid or path.stat().st_size != item["size"]:
+        place(item).parent.mkdir(parents=True, exist_ok=True)
+    missing = [item for item in items if not arrived(item)]
+    lending = None
+    if missing and peers.any_to_ask():
+        chosen = {"repo": repo, "revision": rev, "gguf": gguf, "folder": subfolder}
+        key = cards.part_key(chosen | {"tokenizer": tokenizer, "extra": extra})
+        lending = peers.Lending(key, hub, note)
+        lending.rank(missing, partial, check or native.stopped)
+
+    def install(item, check=check):
+        """Get one file and check it, and return its entry for the manifest."""
+        path, source = place(item), lending or hub
+        while True:
+            if not arrived(item):
+                source.fetch(item, partial(item), check)
+                partial(item).replace(path)
+            sha256 = digest(path)
+            expected = item.get("lfs", {}).get("sha256")
+            if expected:
+                valid = expected == sha256
+            else:
+                # Git tracks small files by the SHA-1 of a length-prefixed blob.
+                valid = (
+                    hashlib.sha1(
+                        f"blob {path.stat().st_size}\0".encode() + path.read_bytes()
+                    ).hexdigest()
+                    == item["blobId"]
+                )
+            if valid and arrived(item):
+                if lending:
+                    # A fast copy would fill the memory that a model needs to load.
+                    release_file(path)
+                return {"size": item["size"], "sha256": sha256}
             path.unlink()
-            raise ValueError("Model checksum mismatch: " + name)
-        manifest["files"][name] = {"size": item["size"], "sha256": h}
+            if source is hub:
+                raise ValueError("Model checksum mismatch: " + item["rfilename"])
+            source = hub
+
+    if lending and lending.streams > 1:
+        largest = sorted(items, key=lambda item: -item["size"])
+        streams = min(lending.streams, readers(weights))
+        entries = peers.together(install, largest, streams, check)
+        found = {i["rfilename"]: e for i, e in zip(largest, entries, strict=True)}
+        manifest["files"] = {i["rfilename"]: found[i["rfilename"]] for i in items}
+    else:
+        for item in items:
+            if check:
+                check()
+            manifest["files"][item["rfilename"]] = install(item)
     if joined:
         parts = cards.gguf_files(gguf)
         cards.check(
@@ -1442,9 +1517,13 @@ def release_files(folder):
     memory can fill it all, and CUDA then fails to start."""
     for path in folder.rglob("*"):
         if path.is_file():
-            with contextlib.suppress(OSError), path.open("rb") as f:
-                os.fsync(f.fileno())
-                os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            release_file(path)
+
+
+def release_file(path):
+    with contextlib.suppress(OSError), path.open("rb") as f:
+        os.fsync(f.fileno())
+        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
 
 def launch(spec, folder, name, shared=False, first=False):
@@ -1947,6 +2026,8 @@ def stage_card(base, card, stage, metadata=None):
 
 
 def worker(action, spec, base):
+    if action == "checkpoint":
+        return peers.lend(base, spec["key"], deployed_parts(base))
     if action == "download-run":
         downloads.run(base, spec["key"], cache_download)
         return {"done": True}
@@ -1999,16 +2080,16 @@ def worker(action, spec, base):
     if action == "card-plan":
         card = cards.deployment(spec["card"])
         cached = cached_parts(base, card)
-        peers = spec["peers"]
+        machines = spec["peers"]
         paths = cards.cache_paths(base, card) or {}
-        for peer in peers.values():
+        for peer in machines.values():
             # Other machines name the checkpoints they have by folder.
             stored = peer.get("stored") or []
             peer["cached"] = [key for key, path in paths.items() if path.name in stored]
-        if spec["local"] in peers:
-            peers[spec["local"]]["cached"] = list(cached)
+        if spec["local"] in machines:
+            machines[spec["local"]]["cached"] = list(cached)
         return provisioning.plan(
-            card, provisioning.inspect(card, cached, spec=spec), spec, peers
+            card, provisioning.inspect(card, cached, spec=spec), spec, machines
         )
     if action == "validate-card":
         return cards.deployment(spec)
@@ -2280,7 +2361,9 @@ def main(argv):
     job = Path(argv[2])
     try:
         cards.use_token(job.parent)
-        answer(job, worker(argv[1], json.loads(job.read_text()), job.parent))
+        spec = json.loads(job.read_text())
+        peers.use(job.parent, spec.pop("lenders", None))
+        answer(job, worker(argv[1], spec, job.parent))
     except Exception as exc:  # noqa: BLE001 - return a sanitized error through the private job file
         msg = failure_message(exc, argv[1])
         invalid = argv[1] in (

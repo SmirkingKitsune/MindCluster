@@ -343,13 +343,14 @@ async function main() {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, data);
     };
-    const record = (folder, bytes) =>
-      put(path.join(folder, "download.json"), JSON.stringify({ bytes }));
+    const record = (folder, bytes, from) =>
+      put(path.join(folder, "download.json"), JSON.stringify({ bytes, from }));
     const card = path.join(staging, "probe-card-0123456789abcdef");
     record(card, 1000);
     put(path.join(card, "weights/model.safetensors"), Buffer.alloc(600));
     put(path.join(card, "weights/sub/next.safetensors.part"), Buffer.alloc(90));
-    record(path.join(card, "parts/draft"), 300);
+    // Copied from another machine.
+    record(path.join(card, "parts/draft"), 300, "bbbb1111");
     put(path.join(card, "parts/draft/weights/draft.bin"), Buffer.alloc(50));
     // Linked from the cache, so not downloaded.
     put(path.join(card, "parts/adapter-a/weights/a.bin"), Buffer.alloc(7000));
@@ -371,7 +372,11 @@ async function main() {
       recursive: true,
     });
     const sizes = await p.evaluate(() => window.mind.invoke("progress"));
-    assert.deepEqual(sizes["probe-card"], { bytes: 740, total: 1300 });
+    assert.deepEqual(sizes["probe-card"], {
+      bytes: 740,
+      total: 1300,
+      from: "bbbb1111",
+    });
     assert.deepEqual(sizes["probe-plain"], { bytes: 42 });
     assert.equal(sizes["probe-card-retired"], undefined);
     for (const folder of [card, older, plain, "probe-card-retired"])

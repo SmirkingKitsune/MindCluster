@@ -227,7 +227,10 @@ function standIn({ ipcMain }, fixture) {
             complete: true,
             download: loaded,
             remaining:
-              node === me && ["writer", "voice"].includes(c.id) ? 0 : loaded,
+              (node === me && ["writer", "voice"].includes(c.id)) ||
+              world.stored[node]?.includes(c.id)
+                ? 0
+                : loaded,
             ...(c.id === "voice" && node === me
               ? { measured: 41 * GIB, startup_ms: 150000 }
               : {}),
@@ -806,6 +809,14 @@ async function main() {
     await button("Keep going in the background").click();
     await p.getByRole("heading", { name: "Deployments" }).waitFor();
 
+    // A download says which machine its files come from.
+    await world(
+      `world.jobs = [{ key: "one", card_id: "other", name: "Lent 8B", repo: "org/lent", state: "downloading", error: "", bytes: 3e9, total: 9e9, from: "${BENCH}" }]`,
+    );
+    await nav("Models");
+    await p.getByText("3.0 GB of 9.0 GB from bbbb1111").waitFor();
+    await world(`world.jobs = []`);
+
     // A model bigger than every machine, and settings the daemon refuses.
     await world(`delete world.peers["${BENCH}"].workers.writer`);
     await nav("Models");
@@ -839,6 +850,13 @@ async function main() {
     await deploy.click();
     await says("Fits across aaaa1111 and bbbb1111");
     await says("aaaa1111 downloads 150.0 GB first.");
+    // The other machine has it. One with an older version can't send it.
+    const lent = "bbbb1111 has the files, so they come from there unless";
+    assert(!(await verdict.innerText()).includes(lent));
+    await world(
+      `world.peers["${BENCH}"].lends = { port: 9092, bind: "0.0.0.0" }`,
+    );
+    await says(lent);
     assert(await across.isChecked());
     await p.getByRole("heading", { name: "Memory on each machine" }).waitFor();
     await gpu(ME)

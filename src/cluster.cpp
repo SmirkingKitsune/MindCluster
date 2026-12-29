@@ -37,6 +37,7 @@ Cluster::Cluster(const Config &cfg)
         removed = J::parse(read_file(c.dir / "removed.json"));
     for (auto &[id, _] : removed.items())
         peers.erase(id);
+    scheduler.runtime.lenders = [this] { return lenders(); };
     monitor = std::jthread([this](std::stop_token stop) {
         std::map<string, int64_t> missing;
         while (!stop.stop_requested()) {
@@ -143,6 +144,25 @@ string Cluster::called(const string &id) {
     for (auto &peer : peers)
         same += peer.value("name", "") == name;
     return same > 1 ? name + " (" + id.substr(0, 8) + ")" : name;
+}
+J Cluster::lenders() {
+    J out = J::array();
+    std::lock_guard l(mu);
+    for (auto &[id, peer] : peers.items()) {
+        auto host = live.value(id, J::object());
+        auto lends = host.value("lends", J());
+        if (now() - seen[id] >= liveness || !lends.is_object())
+            continue;
+        out.push_back(
+            {{"id", id},
+             {"url", peer.at("url")},
+             {"pin", peer.at("pin")},
+             {"token", peer.at("token")},
+             {"port", lends.at("port")},
+             {"bind", lends.at("bind")},
+             {"networks", host.value("hardware", J::object()).value("networks", J::array())}});
+    }
+    return out;
 }
 Client Cluster::client(const string &id) {
     std::lock_guard l(mu);
@@ -964,6 +984,12 @@ Reply Cluster::rpc(Request &r, const Sink &emit) {
         return scheduler.runtime.artifact(q);
     if (r.path == "/artifact-data") {
         scheduler.runtime.artifact_data(q, r.wire);
+        return J::object();
+    }
+    if (r.path == "/checkpoint")
+        return scheduler.runtime.checkpoint(q);
+    if (r.path == "/checkpoint-data") {
+        scheduler.runtime.checkpoint_data(q, r.wire);
         return J::object();
     }
     if (r.path == "/engine")

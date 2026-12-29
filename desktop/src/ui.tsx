@@ -6,7 +6,15 @@ import {
   type ReactNode,
 } from "react";
 import { LoaderCircle, Minus, Square, X } from "lucide-react";
-import { PROFILES, STATES, call, poll, size, type Worker } from "./data";
+import {
+  PROFILES,
+  STATES,
+  call,
+  called,
+  poll,
+  size,
+  type Worker,
+} from "./data";
 
 const cx = (...names: (string | false | undefined)[]) =>
   names.filter(Boolean).join(" ");
@@ -106,8 +114,9 @@ const duration = (seconds: number) => {
 };
 
 // A deployment's download as the main process measures it: the bytes in its
-// staging folder, and the size it expects when the download recorded one.
-export type Download = { bytes: number; total?: number };
+// staging folder, and the size it expects when the download recorded one. `from`
+// is the machine it copies them from, unless they come from Hugging Face.
+export type Download = { bytes: number; total?: number; from?: string };
 
 // What Setup says. `download` is undefined while nothing is staged: before
 // the download starts and once the weights have moved into place. `total` is
@@ -124,14 +133,17 @@ export function setupText(
   const approximate = !total && PROFILES[profile]?.gib;
   const expected = total || (approximate ? approximate * GIB : 0);
   if (expected && download) {
-    const { bytes } = download;
+    const { bytes, from } = download;
     if (bytes >= expected * (approximate ? 0.97 : 1))
       return "Checking the downloaded weights.";
     const [first, last] = [samples[0], samples.at(-1)];
     const span = first && last ? (last[0] - first[0]) / 1000 : 0;
     const rate = first && last && span >= 10 ? (last[1] - first[1]) / span : 0;
     return (
-      `Downloading the weights: ${size(bytes)} of ` +
+      (from
+        ? `Copying the weights from ${called(from)}: `
+        : "Downloading the weights: ") +
+      `${size(bytes)} of ` +
       `${approximate ? "about " : ""}${size(expected)}` +
       (rate > 0 ? `, ${duration((expected - bytes) / rate)} left.` : ".")
     );

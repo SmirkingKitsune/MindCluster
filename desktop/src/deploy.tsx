@@ -437,14 +437,28 @@ function Form({
   const fetches = members
     .map((id): [string, number] => [id, place?.fetches?.[id] ?? remaining])
     .filter(([, bytes]) => bytes > 0);
+  // The machines that have all of it and let others copy it.
+  const holders = online
+    .filter(
+      (p) =>
+        p.lends &&
+        plan?.candidates.some(
+          (c) => c.node === p.id && !c.members && !c.remaining,
+        ),
+    )
+    .map((p) => called(p.id));
+  const copied = holders.length
+    ? ` ${list(holders)} ${holders.length > 1 ? "have" : "has"} the files, so they come from there unless Hugging Face is faster.`
+    : "";
   const download = !fetches.length
     ? ""
-    : !split
-      ? `Downloads ${gigabytes(remaining)} first.`
-      : fetches.length === members.length &&
-          fetches.every(([, bytes]) => bytes === remaining)
-        ? `Each machine downloads ${gigabytes(remaining)} first.`
-        : `${list(fetches.map(([id, bytes]) => `${called(id)} downloads ${gigabytes(bytes)}`))} first.`;
+    : (!split
+        ? `Downloads ${gigabytes(remaining)} first.`
+        : fetches.length === members.length &&
+            fetches.every(([, bytes]) => bytes === remaining)
+          ? `Each machine downloads ${gigabytes(remaining)} first.`
+          : `${list(fetches.map(([id, bytes]) => `${called(id)} downloads ${gigabytes(bytes)}`))} first.`) +
+      copied;
   // The machines whose part isn't ready to load yet. None loads before the others.
   const behind = sent
     ? machines(sent).filter(

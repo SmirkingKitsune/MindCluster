@@ -54,6 +54,8 @@ export type Job = {
   total: number;
   state: string;
   error: string;
+  // The machine it copies from, unless the files come from Hugging Face.
+  from?: string;
 };
 export type Jobs = {
   jobs: Job[];

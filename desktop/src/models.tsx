@@ -736,7 +736,8 @@ function Running({
               </span>
               <span className="numeric muted">
                 {job.total > 0
-                  ? `${gigabytes(job.bytes) || "0 GB"} of ${gigabytes(job.total)}`
+                  ? `${gigabytes(job.bytes) || "0 GB"} of ${gigabytes(job.total)}` +
+                    (job.from ? ` from ${called(job.from)}` : "")
                   : "Reading the file list"}
               </span>
               {job.error && <span className="bad wrap">{job.error}</span>}

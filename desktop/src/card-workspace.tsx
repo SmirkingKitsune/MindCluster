@@ -1014,7 +1014,7 @@ function Notices({
       "job",
       JOB_WORDS[job.state],
       job.total
-        ? `${gigabytes(job.bytes) || "0 GB"} of ${gigabytes(job.total)} on this machine.`
+        ? `${gigabytes(job.bytes) || "0 GB"} of ${gigabytes(job.total)} on this machine${job.from ? `, copied from ${called(job.from)}` : ""}.`
         : "Reading the file list from Hugging Face.",
       <>
         {["starting", "downloading"].includes(job.state) && (

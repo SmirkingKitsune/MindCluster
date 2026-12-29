@@ -182,7 +182,7 @@ def listing(base, active):
         paths = cards.cache_paths(base, card) or {}
         if state == "completed" and not all(p.is_dir() for p in paths.values()):
             continue
-        received = 0
+        received, origin = 0, None
         # Before a download starts, or for one from an older version, count every
         # unfinished part.
         names = job.get("parts") or [p.name for p in paths.values() if not p.is_dir()]
@@ -192,6 +192,9 @@ def listing(base, active):
                     received += read(hub / name / "source.json")["bytes"]
                     continue
             partial = hub / (name + ".partial")
+            if state in ACTIVE:
+                with contextlib.suppress(FileNotFoundError, ValueError):
+                    origin = read(partial / "download.json").get("from", origin)
             for file in partial.rglob("*"):
                 # A split GGUF being joined is written out again, not received.
                 if file.suffix == ".joining":
@@ -209,8 +212,11 @@ def listing(base, active):
                     choice = read(control_path)
                     if choice in ("pause", "cancel"):
                         state = "pausing" if choice == "pause" else "cancelling"
+        # The machine of the cluster its files are coming from.
+        source = {"from": origin} if origin and state == "downloading" else {}
         jobs.append(
-            {
+            source
+            | {
                 "key": key,
                 "card_id": card["id"],
                 "name": card["name"],

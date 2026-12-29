@@ -25,6 +25,11 @@ struct Runtime {
     J artifact(const J &);
     void artifact_data(const J &, const WireSink &);
     void transfer(const Client &, const string &);
+    // The machines a download here may copy a checkpoint from, for the helper.
+    std::function<J()> lenders;
+    // The files of a checkpoint this machine has, by its key, for another one to copy.
+    J checkpoint(const J &);
+    void checkpoint_data(const J &, const WireSink &);
     void probe();
     void confirm_member(const string &id, const string &group);
     // Gives up on this machine's part of a split model that isn't running yet, because
@@ -76,6 +81,9 @@ struct Runtime {
     std::mutex download_mu;
     string active_download;
     std::jthread download_task;
+    // The checkpoints other machines asked for: the folder and files of each, by its key.
+    std::mutex lent_mu;
+    std::map<string, J> lent;
     std::mutex kids_mu;
     std::set<pid_t> kids; // helper processes running now
     // The helper of each lifecycle job, and the jobs told to stop: the state each worker

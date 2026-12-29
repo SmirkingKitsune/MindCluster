@@ -43,6 +43,9 @@ class Cluster {
                          const J &worker = J::object());
     std::jthread heart, monitor;
     J self();
+    // The online machines that let others copy the checkpoints they have, with the
+    // networks each is on and what this one calls them with.
+    J lenders();
     // Enrolls a peer, or updates its address. `told` is what another peer calls it, kept
     // only until the machine gives its own name.
     void add(const J &, const string &told = "");

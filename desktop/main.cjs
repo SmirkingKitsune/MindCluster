@@ -272,6 +272,7 @@ function boot() {
 // weights/ and a draft or adapter in parts/<name>/weights/, has a
 // download.json with its size. Parts linked from the cache have none and are
 // left out. A folder from before those records counts just the model's weights.
+// `from` is the machine of the cluster that sends the files, if one does.
 function progress() {
   const sizes = {};
   const seen = {};
@@ -307,10 +308,12 @@ function progress() {
     let bytes = 0;
     let total = 0;
     let changed = 0;
+    let from;
     for (const folder of [stage, ...parts]) {
       try {
         const record = path.join(folder, "download.json");
-        const size = JSON.parse(fs.readFileSync(record, "utf8")).bytes;
+        const saved = JSON.parse(fs.readFileSync(record, "utf8"));
+        const size = saved.bytes;
         if (!Number.isFinite(size)) continue;
         total += size;
         changed = Math.max(changed, fs.statSync(record).mtimeMs);
@@ -318,7 +321,9 @@ function progress() {
         const info = fs.statSync(weights, { throwIfNoEntry: false });
         if (!info) continue;
         changed = Math.max(changed, info.mtimeMs);
-        bytes += measure(weights);
+        const got = measure(weights);
+        bytes += got;
+        if (got < size) from = saved.from ?? from;
       } catch {}
     }
     if (!changed)
@@ -332,7 +337,7 @@ function progress() {
     // An older download of another revision can sit beside the current one.
     if (changed < (seen[alias] ?? 0)) continue;
     seen[alias] = changed;
-    sizes[alias] = total ? { bytes, total } : { bytes };
+    sizes[alias] = { bytes, ...(total && { total }), ...(from && { from }) };
   }
   return sizes;
 }

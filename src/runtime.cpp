@@ -10,6 +10,7 @@
 #include <regex>
 #include <spawn.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 // glibc 2.34 can close every descriptor from a number up in a spawned process.
@@ -99,6 +100,9 @@ J Runtime::invoke(const string &cmd, J spec, const string &job) {
             fs::remove(path, ignored);
         }
     } remove{input};
+    // What a download needs to copy from other machines, which it doesn't have to.
+    if ((cmd == "deploy" || cmd == "download-run") && lenders && !exiting)
+        spec["lenders"] = lenders();
     save(input, spec.dump());
     auto script = (tools() / "scripts/worker.py").string();
     const char *args[] = {"python3", script.c_str(), cmd.c_str(), input.c_str(), nullptr};
@@ -503,6 +507,8 @@ J Runtime::status() {
             {"application", c.application},
             // Keeps each user's data apart, whichever machine an application calls.
             {"users", true},
+            // Sends the checkpoints it has to other machines, on these addresses.
+            {"lends", {{"port", c.peer_port}, {"bind", c.options.value("peer_bind", "127.0.0.1")}}},
             // Serves the Anthropic Messages API.
             {"messages", true},
             // Loads its models when a request names them, and which ones it has.
@@ -1118,6 +1124,63 @@ void Runtime::artifact_data(const J &q, const WireSink &out) {
         require(n > 0, "File read failed");
         out(200, type, std::string_view(buf.data(), n));
         left -= n;
+    }
+}
+J Runtime::checkpoint(const J &q) {
+    string key = q.at("key");
+    require(std::regex_match(key, std::regex("[a-f0-9]{64}")), "Invalid checkpoint");
+    auto found = invoke("checkpoint", {{"key", key}});
+    require(found.contains("folder"), "This machine doesn't have that checkpoint", "not_found",
+            404);
+    J files = found.at("files");
+    std::lock_guard l(lent_mu);
+    lent[key] = std::move(found);
+    return {{"files", files}};
+}
+// Sends a file of a checkpoint from `offset` to its end, raw, as it is read.
+void Runtime::checkpoint_data(const J &q, const WireSink &out) {
+    string key = q.at("key"), name = q.at("file");
+    fs::path path;
+    int64_t size = 0, offset = q.at("offset");
+    {
+        // Only the files that the helper listed can be read.
+        std::lock_guard l(lent_mu);
+        auto entry = lent.find(key);
+        require(entry != lent.end() && entry->second.at("files").contains(name), "Unknown file",
+                "not_found", 404);
+        path = c.dir / entry->second.at("folder").get<string>() / "weights" / name;
+        size = entry->second.at("files").at(name).at("size");
+    }
+    require(offset >= 0 && offset < size, "Invalid file range");
+    struct File {
+        int fd;
+        ~File() {
+            if (fd >= 0)
+                close(fd);
+        }
+    } file{open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+    // It may have been removed or replaced since it was listed.
+    struct stat info {};
+    require(file.fd >= 0 && fstat(file.fd, &info) == 0 && info.st_size == size, "Unknown file",
+            "not_found", 404);
+    posix_fadvise(file.fd, offset, 0, POSIX_FADV_SEQUENTIAL);
+    string buf(1024 * 1024, 0);
+    const Headers type{{"Content-Type", "application/octet-stream"}};
+    for (int64_t kept = offset; offset < size;) {
+        if (exiting)
+            throw Error(503, "stopping", "Stopped because the daemon exited");
+        auto n = pread(file.fd, buf.data(), buf.size(), offset);
+        if (n < 0 && errno == EINTR)
+            continue;
+        // An error after the first bytes ends the stream without its last chunk.
+        require(n > 0, "File read failed");
+        out(200, type, std::string_view(buf.data(), n));
+        offset += n;
+        // Copies of a whole model in memory would crowd out one that's running here.
+        if (offset - kept >= (64 << 20) || offset == size) {
+            posix_fadvise(file.fd, kept, offset - kept, POSIX_FADV_DONTNEED);
+            kept = offset;
+        }
     }
 }
 void Runtime::transfer(const Client &client, const string &id) {

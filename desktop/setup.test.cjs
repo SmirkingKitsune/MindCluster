@@ -54,6 +54,17 @@ assert.equal(
   setupText("card", { bytes: 300 * MIB, total: 1.2 * GIB }, 1.2 * GIB, 0, []),
   "Downloading the weights: 300.0 MiB of 1.2 GiB.",
 );
+// The files come from another machine of the cluster.
+assert.equal(
+  setupText(
+    "card",
+    { bytes: 300 * MIB, total: 1.2 * GIB, from: "bbbb1111cccc2222" },
+    1.2 * GIB,
+    0,
+    [],
+  ),
+  "Copying the weights from bbbb1111: 300.0 MiB of 1.2 GiB.",
+);
 // Every byte has arrived, so the last file is being checked.
 assert.equal(
   setupText("card", { bytes: total, total }, total, total, []),
