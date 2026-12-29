@@ -2059,6 +2059,8 @@ def worker(action, spec, base):
             "NVIDIA GPU unavailable. Check nvidia-smi and the NVIDIA driver."
         )
     shared, first = host.get("unified", False), spec.pop("first_launch", False)
+    # Whether the deployment this one replaces can run, if this one doesn't start.
+    restore = spec.pop("restore", True)
     split = spec.get("nodes", 1) > 1
     if spec.get("card") and action in ("deploy", "start", "load", "rollback"):
         (base / "logs" / (alias + ".log")).unlink(missing_ok=True)
@@ -2227,13 +2229,22 @@ def worker(action, spec, base):
                 folder.rename(stage)
             if had_old:
                 backup.rename(folder)
-        if had_old:
+        if had_old and restore:
             # The daemon drained this worker before the swap. Report the state
             # of the restarted deployment, including the failed upgrade reason.
-            launch(old_spec, folder, name, shared)
-            old_spec["error"] = (
-                f"{failure_message(exc, action)}. Previous deployment restored."
-            )
+            reason = failure_message(exc, action).rstrip(".")
+            try:
+                launch(old_spec, folder, name, shared)
+            except native.Stopped:
+                raise
+            except Exception as again:  # noqa: BLE001 - report both failures
+                old_spec["state"] = "failed"
+                old_spec["error"] = (
+                    f"{reason}. The previous deployment didn’t start again either: "
+                    f"{failure_message(again, 'start')}"
+                )
+                return old_spec
+            old_spec["error"] = f"{reason}. Previous deployment restored."
             return old_spec
         raise
     with native.shielded():

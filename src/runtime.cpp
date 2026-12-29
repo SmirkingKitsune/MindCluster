@@ -917,6 +917,11 @@ J Runtime::change(J spec) {
         spec["key"] = random_id("", 32);
         spec["active"] = 0;
         spec["capacity"] = capacity;
+        // The helper goes by the card's own limit, so the record says the same if it fails.
+        if (auto tuning = spec.value("tuning", J::object()); profile == "card")
+            if (auto most = tuning.find("concurrency");
+                most != tuning.end() && most->is_number_integer() && *most > 0 && *most <= 256)
+                spec["capacity"] = *most;
         spec["gpus"] = spec.value("gpus", J::array({0}));
         if (profile == "card")
             spec["replacing_live"] =
@@ -1000,16 +1005,31 @@ J Runtime::change(J spec) {
     // Other machines go by the state of this part, so a failure can't bring back the
     // stopped deployment it was replacing.
     bool part = spec.value("nodes", 1) > 1 && launches;
+    // A deployment that fails goes back to the one it replaces only if that one can run.
+    // One that never started, that has failed or that needs other machines can't, and then
+    // the record keeps the settings just tried.
+    bool split = prev.value("nodes", 1) > 1;
+    bool broken = !prev.empty() && prev["state"] == "failed" && !prev.value("interrupted", false);
+    bool own = prev.empty() || part ||
+               (cmd == "deploy" && unloaded &&
+                (split || broken || !fs::exists(c.dir / "models" / id / "deployment.json")));
+    // One that ended after it had been running may still start again.
+    bool restore = !split && (!broken || prev.value("ran", false));
     // A finished helper for this worker has left the lock, so replacing it joins at once.
-    tasks[id] = std::jthread([this, spec, cmd, id, prev, first, part] {
+    tasks[id] = std::jthread([this, spec, cmd, id, prev, first, own, restore] {
         J result;
         try {
             J job = spec;
             if (first)
                 job["first_launch"] = true;
+            // A stop hands the record back as it was sent.
+            if (!restore && cmd != "stop")
+                job["restore"] = false;
             result = invoke(cmd, std::move(job), id);
+            // The one it replaced didn't start again either.
+            if (own && result.value("state", "") == "failed")
+                throw std::runtime_error(result.value("error", ""));
         } catch (const std::exception &e) {
-            bool own = prev.empty() || part;
             result = own ? spec : prev;
             result.erase("interrupted");
             result["error"] = e.what();

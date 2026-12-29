@@ -1086,6 +1086,24 @@ async function main() {
     await shoot("engine-behind");
     await button("Deploy writer with SGLang 1.0.1").click();
     await p.getByText("SGLang 1.0.1, port 30000").waitFor();
+    // Changing the settings of one that failed starts from what it was tried with, not
+    // from what a new deployment there would get.
+    await world(
+      `Object.assign(world.peers["${ME}"].workers.writer, {
+        state: "failed", error: "SGLang exited", capacity: 3,
+        tuning: { preset: "latency", context_length: 6144, concurrency: 3 },
+      })`,
+    );
+    await nav("Models");
+    await tile("Writer 27B").click();
+    // One that runs has this button too, so wait for the failure to show.
+    await p.getByText("SGLang exited").first().waitFor();
+    await button("Change settings").first().click();
+    await p.getByText("SGLang 1.0.0, port 30000").waitFor();
+    await p.locator("summary", { hasText: "More settings" }).click();
+    assert.equal(await p.getByLabel("SGLang version").inputValue(), "1.0.0");
+    assert.equal(await p.getByLabel("Context length").inputValue(), "6144");
+    assert.equal(await p.locator("#requests").inputValue(), "3");
     // Elsewhere, Deploy starts with the version that machine has, and says when it
     // would install another first.
     await nav("Models");
